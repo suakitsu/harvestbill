@@ -1,0 +1,2 @@
+# harvestbill
+由kotlin开发的Android自动记账app,支持多热门平台支付后自动识别记账,支持离线ocr自动识别记账和ai辅助记账,支持自定义第三方接口ai  保护隐私,完全离线
