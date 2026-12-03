@@ -1,0 +1,117 @@
+package com.pocket.autoledger.util
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.pocket.autoledger.MainActivity
+import com.pocket.autoledger.R
+import com.pocket.autoledger.data.model.MoneyFormat
+import com.pocket.autoledger.data.model.PaymentChannel
+import com.pocket.autoledger.data.model.TransactionType
+
+object NotificationHelper {
+
+    const val CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive"
+    const val CHANNEL_AUTO_RECORD = "auto_ledger_records"
+    const val KEEP_ALIVE_NOTIF_ID = 1001
+
+    fun ensureChannels(context: Context) {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val keepAlive = NotificationChannel(
+            CHANNEL_KEEP_ALIVE,
+            "自动记账运行守护",
+            NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            description = "用于保持小米 HyperOS 后台无障碍服务稳定运行，可折叠隐藏"
+            setShowBadge(false)
+        }
+
+        val records = NotificationChannel(
+            CHANNEL_AUTO_RECORD,
+            "自动记账入账提醒",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "静默自动记账完成后的金额与分类摘要提醒"
+        }
+
+        manager.createNotificationChannel(keepAlive)
+        manager.createNotificationChannel(records)
+    }
+
+    fun buildKeepAliveNotification(context: Context, accessibilityAlive: Boolean): Notification {
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val statusText = if (accessibilityAlive) {
+            "无障碍与通知双引擎守护中（微信 / 支付宝）"
+        } else {
+            "无障碍服务未开启或已休眠，点击前往一键检查"
+        }
+        return NotificationCompat.Builder(context, CHANNEL_KEEP_ALIVE)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("HarvestBill 运行中")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    fun showSilentRecordedNotification(
+        context: Context,
+        txId: Long,
+        amountCents: Long,
+        type: TransactionType,
+        categoryName: String,
+        merchant: String,
+        channel: PaymentChannel
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("open_tx_id", txId)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            (txId % Int.MAX_VALUE).toInt(),
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val amountStr = MoneyFormat.centsToDisplay(amountCents, type)
+        val notif = NotificationCompat.Builder(context, CHANNEL_AUTO_RECORD)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("已自动记账 $amountStr · $categoryName")
+            .setContentText("${channel.shortLabel} | $merchant（点击可修改分类）")
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify((2000 + (txId % 10000)).toInt(), notif)
+        }
+    }
+}

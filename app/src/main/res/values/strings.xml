@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HarvestBill</string>
+    <string name="accessibility_service_label">HarvestBill · 自动支付识别</string>
+    <string name="accessibility_service_description">仅监听微信、支付宝、京东、美团等支付结果页面，在本地自动提取金额与商户并分类记账，不上传任何账单隐私。</string>
+    <string name="notification_service_label">HarvestBill · 通知与银行短信识别</string>
+</resources>

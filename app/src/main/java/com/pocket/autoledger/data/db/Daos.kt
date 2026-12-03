@@ -1,0 +1,161 @@
+package com.pocket.autoledger.data.db
+
+import androidx.room.Dao
+import androidx.room.Delete
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+data class CategoryTotal(
+    val categoryId: Long,
+    val categoryName: String,
+    val totalCents: Long,
+    val count: Int
+)
+
+@Dao
+interface CategoryDao {
+    @Query("SELECT * FROM categories ORDER BY type ASC, sortOrder ASC, id ASC")
+    fun observeAll(): Flow<List<CategoryEntity>>
+
+    @Query("SELECT * FROM categories WHERE type = :type ORDER BY sortOrder ASC, id ASC")
+    fun observeByType(type: String): Flow<List<CategoryEntity>>
+
+    @Query("SELECT * FROM categories ORDER BY sortOrder ASC, id ASC")
+    suspend fun getAll(): List<CategoryEntity>
+
+    @Query("SELECT * FROM categories WHERE type = :type ORDER BY sortOrder ASC, id ASC")
+    suspend fun getByType(type: String): List<CategoryEntity>
+
+    @Query("SELECT * FROM categories WHERE name = :name AND type = :type LIMIT 1")
+    suspend fun findByNameAndType(name: String, type: String): CategoryEntity?
+
+    @Query("SELECT COUNT(*) FROM categories")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(category: CategoryEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAll(categories: List<CategoryEntity>)
+
+    @Delete
+    suspend fun delete(category: CategoryEntity)
+}
+
+@Dao
+interface TransactionDao {
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE timestamp >= :startMs AND timestamp < :endMs
+        ORDER BY timestamp DESC, id DESC
+        """
+    )
+    fun observeInRange(startMs: Long, endMs: Long): Flow<List<TransactionEntity>>
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE (merchant LIKE '%' || :query || '%' OR categoryName LIKE '%' || :query || '%' OR note LIKE '%' || :query || '%')
+        ORDER BY timestamp DESC, id DESC
+        LIMIT 200
+        """
+    )
+    fun search(query: String): Flow<List<TransactionEntity>>
+
+    @Query("SELECT * FROM transactions ORDER BY timestamp DESC, id DESC")
+    suspend fun getAll(): List<TransactionEntity>
+
+    @Query("SELECT * FROM transactions WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): TransactionEntity?
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE fingerprint = :fingerprint AND timestamp >= :sinceMs
+        ORDER BY timestamp DESC
+        LIMIT 1
+        """
+    )
+    suspend fun findRecentByFingerprint(fingerprint: String, sinceMs: Long): TransactionEntity?
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE type = :type AND amountCents = :amountCents AND timestamp >= :sinceMs
+        ORDER BY timestamp DESC
+        LIMIT 1
+        """
+    )
+    suspend fun findRecentByAmountAndType(type: String, amountCents: Long, sinceMs: Long): TransactionEntity?
+
+    @Query(
+        """
+        SELECT categoryId, categoryName, SUM(amountCents) AS totalCents, COUNT(*) AS count
+        FROM transactions
+        WHERE type = :type AND timestamp >= :startMs AND timestamp < :endMs
+        GROUP BY categoryId, categoryName
+        ORDER BY totalCents DESC
+        """
+    )
+    fun observeCategoryTotals(type: String, startMs: Long, endMs: Long): Flow<List<CategoryTotal>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(transaction: TransactionEntity): Long
+
+    @Update
+    suspend fun update(transaction: TransactionEntity)
+
+    @Delete
+    suspend fun delete(transaction: TransactionEntity)
+}
+
+@Dao
+interface MerchantRuleDao {
+    @Query("SELECT * FROM merchant_rules ORDER BY priority DESC, hitCount DESC, updatedAt DESC")
+    fun observeAll(): Flow<List<MerchantRuleEntity>>
+
+    @Query("SELECT * FROM merchant_rules WHERE transactionType = :type ORDER BY priority DESC, hitCount DESC")
+    suspend fun getByType(type: String): List<MerchantRuleEntity>
+
+    @Query("SELECT * FROM merchant_rules ORDER BY priority DESC, hitCount DESC")
+    suspend fun getAll(): List<MerchantRuleEntity>
+
+    @Query("SELECT COUNT(*) FROM merchant_rules")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(rule: MerchantRuleEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAllIgnore(rules: List<MerchantRuleEntity>)
+
+    @Query("UPDATE merchant_rules SET hitCount = hitCount + 1, updatedAt = :now WHERE id = :ruleId")
+    suspend fun incrementHit(ruleId: Long, now: Long = System.currentTimeMillis())
+
+    @Delete
+    suspend fun delete(rule: MerchantRuleEntity)
+}
+
+@Dao
+interface CaptureLogDao {
+    @Query("SELECT * FROM capture_logs ORDER BY timestamp DESC, id DESC LIMIT 120")
+    fun observeRecent(): Flow<List<CaptureLogEntity>>
+
+    @Insert
+    suspend fun insert(log: CaptureLogEntity): Long
+
+    @Query("DELETE FROM capture_logs")
+    suspend fun clearAll()
+
+    @Query(
+        """
+        DELETE FROM capture_logs
+        WHERE id NOT IN (SELECT id FROM capture_logs ORDER BY timestamp DESC LIMIT 200)
+        """
+    )
+    suspend fun trimOld()
+}

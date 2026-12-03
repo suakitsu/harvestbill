@@ -1,0 +1,112 @@
+package com.pocket.autoledger.data.prefs
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.pocket.autoledger.classifier.AiCategoryClient
+import com.pocket.autoledger.data.model.RecordMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "auto_ledger_settings")
+
+data class AppSettings(
+    val autoLedgerEnabled: Boolean = true,
+    val listenWechat: Boolean = true,
+    val listenAlipay: Boolean = true,
+    val listenEcommerce: Boolean = true,
+    val listenNotifications: Boolean = true,
+    val autoOcrFallbackEnabled: Boolean = true,
+    val shakeToOcrEnabled: Boolean = false,
+    val recordTransfers: Boolean = true,
+    val recordBillDetailPage: Boolean = false,
+    val recordMode: RecordMode = RecordMode.FLOATING_CONFIRM,
+    val overlayCountdownSeconds: Int = 5,
+    val keepAliveNotification: Boolean = true,
+    val debugDumpOverlayEnabled: Boolean = false,
+    val aiEnabled: Boolean = false,
+    val aiUseCustomProvider: Boolean = false,
+    val aiBaseUrl: String = AiCategoryClient.DEFAULT_BASE_URL,
+    val aiApiKey: String = "",
+    val aiModel: String = AiCategoryClient.DEFAULT_MODEL
+)
+
+class SettingsStore(private val context: Context) {
+
+    private object Keys {
+        val AUTO_LEDGER_ENABLED = booleanPreferencesKey("auto_ledger_enabled")
+        val LISTEN_WECHAT = booleanPreferencesKey("listen_wechat")
+        val LISTEN_ALIPAY = booleanPreferencesKey("listen_alipay")
+        val LISTEN_ECOMMERCE = booleanPreferencesKey("listen_ecommerce")
+        val LISTEN_NOTIFICATIONS = booleanPreferencesKey("listen_notifications")
+        val AUTO_OCR_FALLBACK = booleanPreferencesKey("auto_ocr_fallback")
+        val SHAKE_TO_OCR = booleanPreferencesKey("shake_to_ocr")
+        val RECORD_TRANSFERS = booleanPreferencesKey("record_transfers")
+        val RECORD_BILL_DETAIL = booleanPreferencesKey("record_bill_detail")
+        val RECORD_MODE = stringPreferencesKey("record_mode")
+        val OVERLAY_COUNTDOWN = intPreferencesKey("overlay_countdown")
+        val KEEP_ALIVE_NOTIFICATION = booleanPreferencesKey("keep_alive_notification")
+        val DEBUG_DUMP_OVERLAY = booleanPreferencesKey("debug_dump_overlay")
+        val AI_ENABLED = booleanPreferencesKey("ai_enabled")
+        val AI_USE_CUSTOM = booleanPreferencesKey("ai_use_custom")
+        val AI_BASE_URL = stringPreferencesKey("ai_base_url")
+        val AI_API_KEY = stringPreferencesKey("ai_api_key")
+        val AI_MODEL = stringPreferencesKey("ai_model")
+    }
+
+    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+        AppSettings(
+            autoLedgerEnabled = prefs[Keys.AUTO_LEDGER_ENABLED] ?: true,
+            listenWechat = prefs[Keys.LISTEN_WECHAT] ?: true,
+            listenAlipay = prefs[Keys.LISTEN_ALIPAY] ?: true,
+            listenEcommerce = prefs[Keys.LISTEN_ECOMMERCE] ?: true,
+            listenNotifications = prefs[Keys.LISTEN_NOTIFICATIONS] ?: true,
+            autoOcrFallbackEnabled = prefs[Keys.AUTO_OCR_FALLBACK] ?: true,
+            shakeToOcrEnabled = prefs[Keys.SHAKE_TO_OCR] ?: false,
+            recordTransfers = prefs[Keys.RECORD_TRANSFERS] ?: true,
+            recordBillDetailPage = prefs[Keys.RECORD_BILL_DETAIL] ?: false,
+            recordMode = RecordMode.fromName(prefs[Keys.RECORD_MODE] ?: RecordMode.FLOATING_CONFIRM.name),
+            overlayCountdownSeconds = prefs[Keys.OVERLAY_COUNTDOWN] ?: 5,
+            keepAliveNotification = prefs[Keys.KEEP_ALIVE_NOTIFICATION] ?: true,
+            debugDumpOverlayEnabled = prefs[Keys.DEBUG_DUMP_OVERLAY] ?: false,
+            aiEnabled = prefs[Keys.AI_ENABLED] ?: false,
+            aiUseCustomProvider = prefs[Keys.AI_USE_CUSTOM] ?: false,
+            aiBaseUrl = prefs[Keys.AI_BASE_URL] ?: AiCategoryClient.DEFAULT_BASE_URL,
+            aiApiKey = prefs[Keys.AI_API_KEY] ?: "",
+            aiModel = prefs[Keys.AI_MODEL] ?: AiCategoryClient.DEFAULT_MODEL
+        )
+    }
+
+    suspend fun current(): AppSettings = settingsFlow.first()
+
+    suspend fun update(transform: (AppSettings) -> AppSettings) {
+        val current = current()
+        val updated = transform(current)
+        context.dataStore.edit { prefs ->
+            prefs[Keys.AUTO_LEDGER_ENABLED] = updated.autoLedgerEnabled
+            prefs[Keys.LISTEN_WECHAT] = updated.listenWechat
+            prefs[Keys.LISTEN_ALIPAY] = updated.listenAlipay
+            prefs[Keys.LISTEN_ECOMMERCE] = updated.listenEcommerce
+            prefs[Keys.LISTEN_NOTIFICATIONS] = updated.listenNotifications
+            prefs[Keys.AUTO_OCR_FALLBACK] = updated.autoOcrFallbackEnabled
+            prefs[Keys.SHAKE_TO_OCR] = updated.shakeToOcrEnabled
+            prefs[Keys.RECORD_TRANSFERS] = updated.recordTransfers
+            prefs[Keys.RECORD_BILL_DETAIL] = updated.recordBillDetailPage
+            prefs[Keys.RECORD_MODE] = updated.recordMode.name
+            prefs[Keys.OVERLAY_COUNTDOWN] = updated.overlayCountdownSeconds
+            prefs[Keys.KEEP_ALIVE_NOTIFICATION] = updated.keepAliveNotification
+            prefs[Keys.DEBUG_DUMP_OVERLAY] = updated.debugDumpOverlayEnabled
+            prefs[Keys.AI_ENABLED] = updated.aiEnabled
+            prefs[Keys.AI_USE_CUSTOM] = updated.aiUseCustomProvider
+            prefs[Keys.AI_BASE_URL] = updated.aiBaseUrl.trim()
+            prefs[Keys.AI_API_KEY] = updated.aiApiKey.trim()
+            prefs[Keys.AI_MODEL] = updated.aiModel.trim()
+        }
+    }
+}

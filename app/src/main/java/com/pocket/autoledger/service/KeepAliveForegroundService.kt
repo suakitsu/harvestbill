@@ -1,0 +1,66 @@
+package com.pocket.autoledger.service
+
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.content.ContextCompat
+import com.pocket.autoledger.AutoLedgerApp
+import com.pocket.autoledger.util.NotificationHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+class KeepAliveForegroundService : Service() {
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val notification = NotificationHelper.buildKeepAliveNotification(
+            context = this,
+            accessibilityAlive = AutoLedgerAccessibilityService.isRunning
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NotificationHelper.KEEP_ALIVE_NOTIF_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NotificationHelper.KEEP_ALIVE_NOTIF_ID, notification)
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        fun syncState(context: Context, enabled: Boolean) {
+            val intent = Intent(context, KeepAliveForegroundService::class.java)
+            if (enabled) {
+                runCatching { ContextCompat.startForegroundService(context, intent) }
+            } else {
+                runCatching { context.stopService(intent) }
+            }
+        }
+
+        fun refreshIfNeeded(context: Context) {
+            val app = context.applicationContext as? AutoLedgerApp ?: return
+            CoroutineScope(Dispatchers.IO).launch {
+                val settings = app.settingsStore.current()
+                if (settings.keepAliveNotification && settings.autoLedgerEnabled) {
+                    syncState(context, true)
+                }
+            }
+        }
+    }
+}
+
+class BootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action == Intent.ACTION_BOOT_COMPLETED) {
+            KeepAliveForegroundService.refreshIfNeeded(context)
+        }
+    }
+}

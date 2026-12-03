@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="150"
+    android:packageNames="com.tencent.mm,com.eg.android.AlipayGphone,com.jingdong.app.mall,com.jd.jrapp,com.taobao.taobao,com.tmall.wireless,com.sankuai.meituan,com.sankuai.meituan.takeoutnew,com.ss.android.ugc.aweme,com.ss.android.ugc.aweme.lite,com.xunmeng.pinduoduo,com.unionpay,cn.gov.pbc.dcep,com.xingin.xhs,com.wudaokou.hippo,cn.samsclub.app,me.ele,com.sdu.didi.psnger,com.autonavi.minimap,ctrip.android.view,com.MobileTicket"
+    android:settingsActivity="com.pocket.autoledger.MainActivity" />

@@ -1,0 +1,229 @@
+package com.pocket.autoledger.parser
+
+import com.pocket.autoledger.data.model.CaptureSource
+import com.pocket.autoledger.data.model.PaymentChannel
+import com.pocket.autoledger.data.model.TransactionType
+
+/**
+ * Semantic screen parser for in-app direct payments inside Chinese super-apps:
+ * - 京东 / 京东金融 (京东支付、京东白条、小金库、银行卡快捷支付)
+ * - 淘宝 / 天猫 (先用后付、淘宝快捷银行卡、花呗内嵌支付)
+ * - 美团 / 美团外卖 (美团月付、美团极速支付、银行卡快捷支付)
+ * - 抖音 / 抖音极速版 (抖音月付、抖音支付、银行卡快捷支付)
+ * - 拼多多 (多多支付、先用后付、银行卡快捷支付)
+ * - 云闪付 (银行卡扫码/快捷支付)
+ */
+object EcommerceScreenParser {
+
+    val SUPPORTED_PACKAGES: Map<String, PaymentChannel> = mapOf(
+        "com.jingdong.app.mall" to PaymentChannel.JD,
+        "com.jd.jrapp" to PaymentChannel.JD,
+        "com.taobao.taobao" to PaymentChannel.TAOBAO,
+        "com.tmall.wireless" to PaymentChannel.TAOBAO,
+        "com.sankuai.meituan" to PaymentChannel.MEITUAN,
+        "com.sankuai.meituan.takeoutnew" to PaymentChannel.MEITUAN,
+        "com.ss.android.ugc.aweme" to PaymentChannel.DOUYIN,
+        "com.ss.android.ugc.aweme.lite" to PaymentChannel.DOUYIN,
+        "com.xunmeng.pinduoduo" to PaymentChannel.PDD,
+        "com.unionpay" to PaymentChannel.UNIONPAY,
+        "cn.gov.pbc.dcep" to PaymentChannel.BANK,
+        "com.xingin.xhs" to PaymentChannel.OTHER,
+        "com.wudaokou.hippo" to PaymentChannel.OTHER,
+        "cn.samsclub.app" to PaymentChannel.OTHER,
+        "me.ele" to PaymentChannel.OTHER,
+        "com.sdu.didi.psnger" to PaymentChannel.OTHER,
+        "com.autonavi.minimap" to PaymentChannel.OTHER,
+        "ctrip.android.view" to PaymentChannel.OTHER,
+        "com.MobileTicket" to PaymentChannel.OTHER
+    )
+
+    // Cut off node list before product recommendation feeds so their prices never pollute extraction
+    private val FEED_CUTOFF_MARKERS = listOf(
+        "猜你喜欢", "为你推荐", "你可能还喜欢", "热卖推荐", "看了又看",
+        "附近好店", "逛一逛", "精选推荐", "好物推荐", "大家都在买"
+    )
+
+    private val SUCCESS_TRIGGERS = listOf(
+        "支付成功", "付款成功", "订单支付成功", "下单成功", "拼单成功",
+        "白条支付成功", "月付支付成功", "极速支付成功", "先用后付成功",
+        "先用后付下单成功", "已先用后付", "交易成功"
+    )
+
+    private val NON_PAYMENT_PAGE_GUARDS = listOf(
+        "确认订单", "提交订单", "立即支付", "去结算", "确认付款", "输入支付密码", "指纹支付"
+    )
+
+    private val PAID_AMOUNT_HINTS = listOf(
+        "实付", "实付款", "已支付", "支付金额", "付款金额", "消费金额", "订单金额", "合计实付"
+    )
+
+    private val BANK_CARD_REGEX = Regex(
+        """[\u4e00-\u9fa5]{2,8}银行(?:储蓄卡|信用卡|借记卡|贷记卡)?(?:[（(][0-9]{4}[)）]|尾号[0-9]{4})?"""
+    )
+
+    private val CREDIT_METHODS = listOf(
+        "京东白条", "白条", "京东小金库", "小金库", "京东支付",
+        "美团月付", "美团极速支付", "美团支付",
+        "抖音月付", "抖音支付", "放心借",
+        "多多支付", "先用后付", "花呗", "余额宝", "云闪付"
+    )
+
+    private val NOISE_EXACT = setOf(
+        "完成", "返回", "返回首页", "查看订单", "订单详情", "继续逛逛", "再买一单",
+        "再来一单", "支付成功", "付款成功", "订单支付成功", "下单成功", "拼单成功",
+        "支付方式", "付款方式", "收款方", "实付", "实付款", "订单金额", "分享给好友",
+        "去评价", "申请发票", "联系客服", "¥", "￥"
+    )
+
+    private val NOISE_CONTAINS = listOf(
+        "优惠", "立减", "返现", "京豆", "积分", "红包", "券", "抽奖", "免息", "分期",
+        "开通", "升级", "广告", "立即", "查看", "返回", "订单号", "配送", "预计",
+        "收货人", "地址", "送达", "好评", "客服", "售后", "满减", "抵扣", "202"
+    )
+
+    fun isSupportedPackage(packageName: String): Boolean = SUPPORTED_PACKAGES.containsKey(packageName)
+
+    fun parse(
+        packageName: String,
+        rawTexts: List<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): BillCandidate? {
+        val channel = SUPPORTED_PACKAGES[packageName] ?: return null
+        val cleaned = ParserUtils.cleanTexts(rawTexts)
+        if (cleaned.size < 2) return null
+
+        // Truncate right before "猜你喜欢 / 为你推荐" recommendation feeds
+        val cutoffIndex = cleaned.indexOfFirst { line ->
+            FEED_CUTOFF_MARKERS.any { marker -> line.contains(marker) }
+        }
+        val headerLines = if (cutoffIndex > 0) cleaned.subList(0, cutoffIndex) else cleaned.take(36)
+
+        // Ensure we are on a completed payment result screen, NOT checkout/confirm-order screen
+        val hasSuccessTrigger = headerLines.any { line ->
+            SUCCESS_TRIGGERS.any { trigger -> line == trigger || line.contains(trigger) }
+        }
+        if (!hasSuccessTrigger) return null
+        if (headerLines.any { line -> NON_PAYMENT_PAGE_GUARDS.any { guard -> line == guard } }) {
+            return null
+        }
+
+        val amountCents = extractPaidAmount(headerLines) ?: return null
+        val paymentMethod = extractPaymentMethod(headerLines, channel)
+        val merchant = extractMerchant(headerLines, channel, paymentMethod)
+
+        return BillCandidate(
+            amountCents = amountCents,
+            type = TransactionType.EXPENSE,
+            merchant = merchant,
+            channel = channel,
+            paymentMethod = paymentMethod,
+            timestamp = nowMs,
+            source = CaptureSource.ACCESSIBILITY,
+            rawSummary = headerLines.take(10).joinToString(" | "),
+            confidence = if (paymentMethod.isNotBlank()) 90 else 80
+        )
+    }
+
+    private fun extractPaidAmount(lines: List<String>): Long? {
+        // 1. Prefer explicitly labeled paid amount ("实付 ¥89.00" or ["实付款", "¥89.00"])
+        for (i in lines.indices) {
+            val line = lines[i]
+            if (PAID_AMOUNT_HINTS.any { line.contains(it) } && !ParserUtils.isDiscountLine(line)) {
+                ParserUtils.extractAmountCentsFromLine(line)?.let { return it }
+                if (i + 1 < lines.size) {
+                    val next = lines[i + 1]
+                    if ((next == "¥" || next == "￥") && i + 2 < lines.size) {
+                        ParserUtils.parsePlainDecimal(lines[i + 2])?.let { return it }
+                    }
+                    ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
+                }
+            }
+        }
+        // 2. Fallback to primary non-discount currency amount in header section
+        return ParserUtils.extractPrimaryAmountCents(lines)?.first
+    }
+
+    private fun extractPaymentMethod(lines: List<String>, channel: PaymentChannel): String {
+        // Prefer exact bank card match (e.g. 招商银行储蓄卡(1234))
+        for (line in lines) {
+            BANK_CARD_REGEX.find(line)?.value?.let { return it }
+        }
+        // Next check labeled "支付方式 / 付款方式"
+        for (i in lines.indices) {
+            val line = lines[i]
+            if (line == "支付方式" || line == "付款方式") {
+                val next = lines.getOrNull(i + 1).orEmpty()
+                if (next.length in 2..26 && !NOISE_EXACT.contains(next)) return next
+            } else if (line.startsWith("支付方式：") || line.startsWith("支付方式:") ||
+                line.startsWith("付款方式：") || line.startsWith("付款方式:")
+            ) {
+                val v = line.substringAfter('：').substringAfter(':').trim()
+                if (v.length in 2..26) return v
+            }
+        }
+        // Next check known built-in credit/wallet methods (白条/月付/先用后付)
+        for (line in lines) {
+            CREDIT_METHODS.firstOrNull { line.contains(it) }?.let { return it }
+        }
+        return when (channel) {
+            PaymentChannel.JD -> "京东快捷支付"
+            PaymentChannel.TAOBAO -> "淘宝快捷支付"
+            PaymentChannel.MEITUAN -> "美团快捷支付"
+            PaymentChannel.DOUYIN -> "抖音快捷支付"
+            PaymentChannel.PDD -> "多多支付"
+            PaymentChannel.UNIONPAY -> "云闪付"
+            else -> ""
+        }
+    }
+
+    private fun extractMerchant(
+        lines: List<String>,
+        channel: PaymentChannel,
+        paymentMethod: String
+    ): String {
+        val labeledKeys = listOf("收款方", "商家", "商户", "店铺", "门店", "商品")
+        for (i in lines.indices) {
+            val line = lines[i]
+            for (k in labeledKeys) {
+                if (line == k || line == "$k:" || line == "$k：") {
+                    val next = lines.getOrNull(i + 1).orEmpty()
+                    if (isPlausibleMerchant(next, paymentMethod)) return next
+                } else if (line.startsWith("$k:") || line.startsWith("$k：")) {
+                    val v = line.substringAfter(':').substringAfter('：').trim()
+                    if (isPlausibleMerchant(v, paymentMethod)) return v
+                }
+            }
+        }
+
+        // Look for store/shop-looking name in header lines
+        val shopLike = lines.firstOrNull { line ->
+            isPlausibleMerchant(line, paymentMethod) &&
+                (line.contains("店") || line.contains("自营") || line.contains("旗舰") ||
+                    line.contains("餐厅") || line.contains("超市") || line.contains("外卖") ||
+                    line.contains("咖啡") || line.contains("茶"))
+        }
+        if (shopLike != null) return shopLike
+
+        return when (channel) {
+            PaymentChannel.JD -> "京东购物"
+            PaymentChannel.TAOBAO -> "淘宝购物"
+            PaymentChannel.MEITUAN -> "美团消费"
+            PaymentChannel.DOUYIN -> "抖音消费"
+            PaymentChannel.PDD -> "拼多多购物"
+            PaymentChannel.UNIONPAY -> "云闪付消费"
+            else -> channel.label
+        }
+    }
+
+    private fun isPlausibleMerchant(text: String, paymentMethod: String): Boolean {
+        val t = text.trim()
+        if (t.length < 2 || t.length > 36) return false
+        if (NOISE_EXACT.contains(t)) return false
+        if (t == paymentMethod || CREDIT_METHODS.any { t == it }) return false
+        if (BANK_CARD_REGEX.matches(t)) return false
+        if (ParserUtils.extractAmountCentsFromLine(t) != null) return false
+        if (NOISE_CONTAINS.any { t.contains(it) }) return false
+        if (t.all { it.isDigit() || it == '.' || it == '-' || it == ':' || it == ' ' }) return false
+        return true
+    }
+}

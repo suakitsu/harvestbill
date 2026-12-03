@@ -1,0 +1,319 @@
+package com.pocket.autoledger.service
+
+import android.content.Context
+import android.provider.Settings
+import com.pocket.autoledger.classifier.BillClassifier
+import com.pocket.autoledger.classifier.ClassificationResult
+import com.pocket.autoledger.data.db.CategoryEntity
+import com.pocket.autoledger.data.db.TransactionEntity
+import com.pocket.autoledger.data.model.CaptureSource
+import com.pocket.autoledger.data.model.CaptureStatus
+import com.pocket.autoledger.data.model.MoneyFormat
+import com.pocket.autoledger.data.model.PaymentChannel
+import com.pocket.autoledger.data.model.RecordMode
+import com.pocket.autoledger.data.model.RuleSource
+import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.data.prefs.SettingsStore
+import com.pocket.autoledger.data.repository.LedgerRepository
+import com.pocket.autoledger.overlay.ConfirmOverlayManager
+import com.pocket.autoledger.parser.BillCandidate
+import com.pocket.autoledger.parser.BillDeduplicator
+import com.pocket.autoledger.parser.DedupDecision
+import com.pocket.autoledger.util.NotificationHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+class BillCaptureCoordinator(
+    private val context: Context,
+    private val repository: LedgerRepository,
+    private val settingsStore: SettingsStore,
+    private val classifier: BillClassifier
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val deduplicator = BillDeduplicator(windowMs = 15_000L)
+    private val overlayManager = ConfirmOverlayManager(context)
+
+    fun onCandidateCaptured(candidate: BillCandidate, sourcePackage: String, bypassEnabledCheck: Boolean = false) {
+        scope.launch {
+            processCandidate(candidate, sourcePackage, bypassEnabledCheck)
+        }
+    }
+
+    suspend fun processCandidate(
+        candidate: BillCandidate,
+        sourcePackage: String,
+        bypassEnabledCheck: Boolean = false
+    ) {
+        repository.ensureInitialized()
+        val settings = settingsStore.current()
+        if (!bypassEnabledCheck) {
+            if (!settings.autoLedgerEnabled) return
+            if (candidate.channel == PaymentChannel.WECHAT && !settings.listenWechat) return
+            if (candidate.channel == PaymentChannel.ALIPAY && !settings.listenAlipay) return
+            if (candidate.channel in setOf(
+                    PaymentChannel.JD, PaymentChannel.TAOBAO, PaymentChannel.MEITUAN,
+                    PaymentChannel.DOUYIN, PaymentChannel.PDD, PaymentChannel.UNIONPAY
+                ) && candidate.source == CaptureSource.ACCESSIBILITY && !settings.listenEcommerce
+            ) return
+            if (candidate.source == CaptureSource.NOTIFICATION && !settings.listenNotifications) return
+            if (candidate.type == TransactionType.TRANSFER && !settings.recordTransfers) return
+        }
+
+        val decision = deduplicator.evaluate(
+            candidate = candidate,
+            findDbRecent = { fp, win -> repository.findRecentDuplicate(fp, win) },
+            findDbRecentCrossChannel = { type, amount, win ->
+                repository.findRecentByAmountAndType(type, amount, win)
+            }
+        )
+
+        when (decision) {
+            is DedupDecision.DropDuplicate -> {
+                repository.logCapture(
+                    source = candidate.source.name,
+                    packageName = sourcePackage,
+                    status = CaptureStatus.IGNORED_DUPLICATE,
+                    summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)} (${decision.reason})",
+                    rawText = candidate.rawSummary
+                )
+                return
+            }
+
+            is DedupDecision.MergeIntoExisting -> {
+                val existing = repository.getTransactionById(decision.existingTransactionId)
+                if (existing != null) {
+                    val newMerchant = decision.betterMerchant ?: existing.merchant
+                    val newMethod = decision.betterPaymentMethod ?: existing.paymentMethod
+                    val reClassified = if (decision.betterMerchant != null) {
+                        classifier.classify(
+                            merchant = newMerchant,
+                            rawSummary = candidate.rawSummary,
+                            amountCents = existing.amountCents,
+                            type = TransactionType.fromName(existing.type),
+                            settings = settings
+                        )
+                    } else null
+
+                    repository.updateTransaction(
+                        existing.copy(
+                            merchant = newMerchant,
+                            paymentMethod = newMethod,
+                            categoryId = reClassified?.categoryId ?: existing.categoryId,
+                            categoryName = reClassified?.categoryName ?: existing.categoryName
+                        ),
+                        learnMerchant = false
+                    )
+                    repository.logCapture(
+                        source = candidate.source.name,
+                        packageName = sourcePackage,
+                        status = CaptureStatus.MERGED,
+                        summary = "合并补全：商户=$newMerchant / 方式=$newMethod",
+                        rawText = candidate.rawSummary
+                    )
+                }
+                return
+            }
+
+            DedupDecision.AcceptNew -> Unit
+        }
+
+        val classification = classifier.classify(
+            merchant = candidate.merchant,
+            rawSummary = candidate.rawSummary,
+            amountCents = candidate.amountCents,
+            type = candidate.type,
+            settings = settings
+        )
+
+        val categoriesForType = repository.getCategoriesByType(candidate.type)
+        val canDrawOverlay = Settings.canDrawOverlays(context)
+
+        if (settings.recordMode == RecordMode.FLOATING_CONFIRM && canDrawOverlay) {
+            showFloatingConfirm(
+                candidate = candidate,
+                sourcePackage = sourcePackage,
+                classification = classification,
+                categories = categoriesForType,
+                countdownSeconds = settings.overlayCountdownSeconds
+            )
+        } else {
+            saveDirectly(
+                candidate = candidate,
+                sourcePackage = sourcePackage,
+                categoryId = classification.categoryId,
+                categoryName = classification.categoryName,
+                note = "",
+                amountCents = candidate.amountCents,
+                merchant = candidate.merchant,
+                classificationTag = classification.matchedTier.label,
+                notifyUser = true
+            )
+        }
+    }
+
+    private fun showFloatingConfirm(
+        candidate: BillCandidate,
+        sourcePackage: String,
+        classification: ClassificationResult,
+        categories: List<CategoryEntity>,
+        countdownSeconds: Int
+    ) {
+        overlayManager.show(
+            candidate = candidate,
+            initialClassification = classification,
+            categories = categories,
+            countdownSeconds = countdownSeconds,
+            onConfirm = { chosenCat, editedAmountCents, editedMerchant, note, userChangedCategory ->
+                scope.launch {
+                    saveDirectly(
+                        candidate = candidate,
+                        sourcePackage = sourcePackage,
+                        categoryId = chosenCat.id,
+                        categoryName = chosenCat.name,
+                        note = note,
+                        amountCents = editedAmountCents,
+                        merchant = editedMerchant,
+                        classificationTag = if (userChangedCategory) "手动微调" else classification.matchedTier.label,
+                        notifyUser = false
+                    )
+                    if (userChangedCategory && editedMerchant.isNotBlank()) {
+                        repository.learnMerchantRule(
+                            merchant = editedMerchant,
+                            categoryId = chosenCat.id,
+                            categoryName = chosenCat.name,
+                            type = candidate.type,
+                            source = RuleSource.USER_LEARNED
+                        )
+                    }
+                }
+            },
+            onIgnore = {
+                scope.launch {
+                    repository.logCapture(
+                        source = candidate.source.name,
+                        packageName = sourcePackage,
+                        status = CaptureStatus.IGNORED_USER,
+                        summary = "用户忽略：${candidate.merchant} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)}",
+                        rawText = candidate.rawSummary
+                    )
+                }
+            }
+        )
+    }
+
+    private suspend fun saveDirectly(
+        candidate: BillCandidate,
+        sourcePackage: String,
+        categoryId: Long,
+        categoryName: String,
+        note: String,
+        amountCents: Long,
+        merchant: String,
+        classificationTag: String,
+        notifyUser: Boolean
+    ) {
+        val entity = TransactionEntity(
+            amountCents = amountCents,
+            type = candidate.type.name,
+            categoryId = categoryId,
+            categoryName = categoryName,
+            merchant = merchant,
+            paymentChannel = candidate.channel.name,
+            paymentMethod = candidate.paymentMethod,
+            note = note,
+            timestamp = candidate.timestamp,
+            captureSource = candidate.source.name,
+            rawSummary = candidate.rawSummary,
+            fingerprint = candidate.fingerprint
+        )
+        val newId = repository.insertTransaction(entity)
+        deduplicator.markSaved(candidate.fingerprint, newId)
+
+        repository.logCapture(
+            source = candidate.source.name,
+            packageName = sourcePackage,
+            status = CaptureStatus.RECORDED,
+            summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(amountCents, candidate.type)} · $merchant → $categoryName ($classificationTag)",
+            rawText = candidate.rawSummary
+        )
+
+        if (notifyUser) {
+            NotificationHelper.showSilentRecordedNotification(
+                context = context,
+                txId = newId,
+                amountCents = amountCents,
+                type = candidate.type,
+                categoryName = categoryName,
+                merchant = merchant,
+                channel = candidate.channel
+            )
+        }
+    }
+
+    fun simulatePayment(channel: PaymentChannel) {
+        val (sample, pkg) = when (channel) {
+            PaymentChannel.WECHAT -> BillCandidate(
+                amountCents = (1200..4800).random().toLong(),
+                type = TransactionType.EXPENSE,
+                merchant = listOf("瑞幸咖啡(软件园店)", "美团外卖", "老乡鸡餐厅", "滴滴出行", "全家便利店").random(),
+                channel = PaymentChannel.WECHAT,
+                paymentMethod = "零钱",
+                timestamp = System.currentTimeMillis(),
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = "模拟测试 · 微信支付成功页",
+                confidence = 95
+            ) to "com.tencent.mm"
+
+            PaymentChannel.ALIPAY -> BillCandidate(
+                amountCents = (1500..8900).random().toLong(),
+                type = TransactionType.EXPENSE,
+                merchant = listOf("星巴克咖啡", "盒马鲜生", "霸王茶姬", "高德打车", "淘宝购物").random(),
+                channel = PaymentChannel.ALIPAY,
+                paymentMethod = "花呗",
+                timestamp = System.currentTimeMillis(),
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = "模拟测试 · 支付宝付款成功页",
+                confidence = 95
+            ) to "com.eg.android.AlipayGphone"
+
+            PaymentChannel.JD -> BillCandidate(
+                amountCents = (3900..29900).random().toLong(),
+                type = TransactionType.EXPENSE,
+                merchant = listOf("京东自营超市", "京东数码旗舰店", "京东生鲜自营").random(),
+                channel = PaymentChannel.JD,
+                paymentMethod = listOf("京东白条", "招商银行储蓄卡(1234)").random(),
+                timestamp = System.currentTimeMillis(),
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = "模拟测试 · 京东白条/快捷支付成功页",
+                confidence = 92
+            ) to "com.jingdong.app.mall"
+
+            PaymentChannel.MEITUAN -> BillCandidate(
+                amountCents = (1800..6500).random().toLong(),
+                type = TransactionType.EXPENSE,
+                merchant = listOf("美团外卖 · 袁记云饺", "美团优选", "肯德基宅急送").random(),
+                channel = PaymentChannel.MEITUAN,
+                paymentMethod = "美团月付",
+                timestamp = System.currentTimeMillis(),
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = "模拟测试 · 美团月付支付成功页",
+                confidence = 92
+            ) to "com.sankuai.meituan"
+
+            else -> BillCandidate(
+                amountCents = 2990L,
+                type = TransactionType.EXPENSE,
+                merchant = "抖音精选旗舰店",
+                channel = PaymentChannel.DOUYIN,
+                paymentMethod = "抖音月付",
+                timestamp = System.currentTimeMillis(),
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = "模拟测试 · 抖音月付支付成功页",
+                confidence = 92
+            ) to "com.ss.android.ugc.aweme"
+        }
+        onCandidateCaptured(candidate = sample, sourcePackage = pkg, bypassEnabledCheck = true)
+    }
+}

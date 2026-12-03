@@ -1,0 +1,430 @@
+package com.pocket.autoledger.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Backspace
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.pocket.autoledger.data.db.CategoryEntity
+import com.pocket.autoledger.data.db.TransactionEntity
+import com.pocket.autoledger.data.model.MoneyFormat
+import com.pocket.autoledger.data.model.PaymentChannel
+import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.ui.theme.ExpenseRed
+import com.pocket.autoledger.ui.theme.GlassCanvasBg
+import com.pocket.autoledger.ui.theme.GlassCardSolid
+import com.pocket.autoledger.ui.theme.GlassPrimary
+import com.pocket.autoledger.ui.theme.GlassPrimarySoft
+import com.pocket.autoledger.ui.theme.GlassStrokeSoft
+import com.pocket.autoledger.ui.theme.InkPrimary
+import com.pocket.autoledger.ui.theme.InkSecondary
+import com.pocket.autoledger.ui.theme.categoryIconForKey
+import kotlin.math.roundToLong
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun QuickRecordSheet(
+    initialTx: TransactionEntity?,
+    categories: List<CategoryEntity>,
+    onDismiss: () -> Unit,
+    onSave: (
+        amountCents: Long,
+        type: TransactionType,
+        category: CategoryEntity,
+        merchant: String,
+        channel: PaymentChannel,
+        paymentMethod: String,
+        note: String,
+        timestamp: Long
+    ) -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    var type by remember {
+        mutableStateOf(initialTx?.let { TransactionType.fromName(it.type) } ?: TransactionType.EXPENSE)
+    }
+    var expr by remember {
+        mutableStateOf(initialTx?.let { MoneyFormat.centsToYuanString(it.amountCents) } ?: "")
+    }
+    var merchant by remember { mutableStateOf(initialTx?.merchant ?: "") }
+    var note by remember { mutableStateOf(initialTx?.note ?: "") }
+    var channel by remember {
+        mutableStateOf(initialTx?.let { PaymentChannel.fromName(it.paymentChannel) } ?: PaymentChannel.WECHAT)
+    }
+    val paymentMethod = initialTx?.paymentMethod ?: ""
+
+    val filteredCategories = remember(categories, type) {
+        categories.filter { it.type == type.name }
+    }
+    var selectedCategory by remember(filteredCategories) {
+        mutableStateOf(
+            filteredCategories.firstOrNull { it.id == initialTx?.categoryId }
+                ?: filteredCategories.firstOrNull()
+        )
+    }
+
+    val evaluatedCents = remember(expr) { evaluateExpressionToCents(expr) }
+    val hasOperator = expr.drop(1).any { it == '+' || it == '-' }
+
+    fun pressKey(key: String) {
+        when (key) {
+            "DEL" -> if (expr.isNotEmpty()) expr = expr.dropLast(1)
+            "C" -> expr = ""
+            "+", "-" -> {
+                if (expr.isEmpty()) return
+                val last = expr.last()
+                expr = if (last == '+' || last == '-') expr.dropLast(1) + key else expr + key
+            }
+            "." -> {
+                val currentNum = expr.substringAfterLast('+').substringAfterLast('-')
+                if (!currentNum.contains('.')) {
+                    expr += if (currentNum.isEmpty()) "0." else "."
+                }
+            }
+            else -> {
+                val currentNum = expr.substringAfterLast('+').substringAfterLast('-')
+                val dotIdx = currentNum.indexOf('.')
+                if (dotIdx >= 0 && currentNum.length - dotIdx > 2) return
+                if (expr.length < 18) expr += key
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = GlassCanvasBg
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GlassBrandLogo(size = 34.dp)
+                Spacer(Modifier.width(10.dp))
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(GlassCardSolid)
+                        .border(1.dp, GlassStrokeSoft, RoundedCornerShape(16.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    TransactionType.entries.forEach { t ->
+                        val active = type == t
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(if (active) GlassPrimary else Color.Transparent)
+                                .clickable { type = t }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = t.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) Color.White else InkSecondary
+                            )
+                        }
+                    }
+                }
+                if (onDelete != null) {
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = ExpenseRed)
+                    }
+                }
+            }
+
+            // 4-Column Category Grid
+            val rows = filteredCategories.chunked(4)
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                rows.forEach { rowCats ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        rowCats.forEach { cat ->
+                            val selected = selectedCategory?.id == cat.id
+                            val catColor = Color(cat.colorHex)
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(if (selected) GlassPrimarySoft else GlassCardSolid)
+                                    .border(
+                                        width = if (selected) 1.5.dp else 0.8.dp,
+                                        color = if (selected) GlassPrimary else GlassStrokeSoft,
+                                        shape = RoundedCornerShape(15.dp)
+                                    )
+                                    .clickable { selectedCategory = cat }
+                                    .padding(vertical = 8.dp, horizontal = 3.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Icon(
+                                    imageVector = categoryIconForKey(cat.iconKey),
+                                    contentDescription = cat.name,
+                                    tint = if (selected) GlassPrimary else catColor,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = cat.name,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (selected) GlassPrimary else InkSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        repeat(4 - rowCats.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+            }
+
+            // Amount + Merchant/Note + Channel strip
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = GlassCardSolid,
+                border = BorderStroke(1.dp, GlassStrokeSoft),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = selectedCategory?.name ?: "选择分类",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = GlassPrimary
+                        )
+                        Text(
+                            text = if (expr.isEmpty()) "¥ 0.00" else "¥ $expr",
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = InkPrimary
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = merchant,
+                            onValueChange = { merchant = it },
+                            placeholder = { Text("商户名（如瑞幸）", fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = note,
+                            onValueChange = { note = it },
+                            placeholder = { Text("备注（可选）", fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            PaymentChannel.WECHAT,
+                            PaymentChannel.ALIPAY,
+                            PaymentChannel.JD,
+                            PaymentChannel.MEITUAN,
+                            PaymentChannel.TAOBAO,
+                            PaymentChannel.DOUYIN,
+                            PaymentChannel.BANK,
+                            PaymentChannel.MANUAL
+                        ).forEach { ch ->
+                            val picked = channel == ch
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (picked) GlassPrimarySoft else GlassCanvasBg,
+                                border = BorderStroke(0.8.dp, if (picked) GlassPrimary else GlassStrokeSoft),
+                                modifier = Modifier.clickable { channel = ch }
+                            ) {
+                                Text(
+                                    text = ch.shortLabel,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (picked) GlassPrimary else InkSecondary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Calculator Keypad
+            val keyRows = listOf(
+                listOf("7", "8", "9", "DEL"),
+                listOf("4", "5", "6", "+"),
+                listOf("1", "2", "3", "-"),
+                listOf("C", "0", ".", "DONE")
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                keyRows.forEach { row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        row.forEach { key ->
+                            val isDone = key == "DONE"
+                            val isOp = key in setOf("+", "-", "DEL", "C")
+                            val bgColor = when {
+                                isDone -> GlassPrimary
+                                isOp -> GlassPrimarySoft
+                                else -> GlassCardSolid
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(15.dp),
+                                color = bgColor,
+                                border = BorderStroke(0.8.dp, if (isDone) GlassPrimary else GlassStrokeSoft),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clickable {
+                                        if (isDone) {
+                                            if (hasOperator) {
+                                                val res = evaluateExpressionToCents(expr)
+                                                if (res != null) expr = MoneyFormat.centsToYuanString(res)
+                                            } else {
+                                                val cents = evaluatedCents ?: return@clickable
+                                                val cat = selectedCategory ?: return@clickable
+                                                onSave(
+                                                    cents,
+                                                    type,
+                                                    cat,
+                                                    merchant.trim(),
+                                                    channel,
+                                                    paymentMethod.trim(),
+                                                    note.trim(),
+                                                    initialTx?.timestamp ?: System.currentTimeMillis()
+                                                )
+                                            }
+                                        } else {
+                                            pressKey(key)
+                                        }
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    when (key) {
+                                        "DEL" -> Icon(
+                                            Icons.AutoMirrored.Rounded.Backspace,
+                                            contentDescription = "删除",
+                                            tint = InkPrimary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        "DONE" -> Text(
+                                            text = if (hasOperator) "=" else "完成",
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                        else -> Text(
+                                            text = key,
+                                            fontSize = 18.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = InkPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun evaluateExpressionToCents(expr: String): Long? {
+    val clean = expr.trim()
+    if (clean.isEmpty()) return null
+    var total = 0.0
+    var currentSign = 1.0
+    val token = StringBuilder()
+
+    fun flush() {
+        if (token.isNotEmpty()) {
+            val v = token.toString().toDoubleOrNull() ?: return
+            total += currentSign * v
+            token.clear()
+        }
+    }
+
+    for (ch in clean) {
+        when (ch) {
+            '+' -> {
+                flush()
+                currentSign = 1.0
+            }
+            '-' -> {
+                flush()
+                currentSign = -1.0
+            }
+            else -> token.append(ch)
+        }
+    }
+    flush()
+    if (total <= 0.0 || total > 10_000_000.0) return null
+    return (total * 100.0).roundToLong()
+}

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- HarvestBill Bespoke Geometric Emblem (all within 66dp safe zone 21..87):
+         Frosted layered bill sheet + sculpted 'H' monogram + golden harvest grain/leaf -->
+
+    <!-- Frosted translucent rear bill sheet -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.16"
+        android:pathData="M34,24 L74,24 C78.4,24 82,27.6 82,32 L82,76 C82,80.4 78.4,84 74,84 L34,84 C29.6,84 26,80.4 26,76 L26,32 C26,27.6 29.6,24 34,24 Z" />
+
+    <!-- Subtle glass rim highlight -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.45"
+        android:strokeWidth="1.2"
+        android:pathData="M34,24.6 L74,24.6 C78.1,24.6 81.4,27.9 81.4,32 L81.4,76 C81.4,80.1 78.1,83.4 74,83.4 L34,83.4 C29.9,83.4 26.6,80.1 26.6,76 L26.6,32 C26.6,27.9 29.9,24.6 34,24.6 Z" />
+
+    <!-- Left pillar of geometric 'H' (clean white bill column) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M39,34 L43,34 C45.2,34 47,35.8 47,38 L47,70 C47,72.2 45.2,74 43,74 L39,74 C36.8,74 35,72.2 35,70 L35,38 C35,35.8 36.8,34 39,34 Z" />
+
+    <!-- Right lower pillar of 'H' -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M65,48 L69,48 C71.2,48 73,49.8 73,52 L73,70 C73,72.2 71.2,74 69,74 L65,74 C62.8,74 61,72.2 61,70 L61,52 C61,49.8 62.8,48 65,48 Z" />
+
+    <!-- Flowing crossbar connecting 'H' (bill ledger bar) -->
+    <path
+        android:fillColor="#E0F2FE"
+        android:pathData="M44,50 L64,50 C66.2,50 68,51.8 68,54 L68,56 C68,58.2 66.2,60 64,60 L44,60 C41.8,60 40,58.2 40,56 L40,54 C40,51.8 41.8,50 44,50 Z" />
+
+    <!-- Golden Harvest Grain / Sprout Leaf rising from top-right of 'H' -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M61.5,45.5 C61.5,36 66.5,30 74.5,29.5 C74.5,38.5 69.5,44.8 61.5,45.5 Z" />
+
+    <!-- Secondary subtle wheat kernel accent -->
+    <path
+        android:fillColor="#FDE68A"
+        android:pathData="M58.5,44 C53.5,41.5 51,37 52,32 C56.8,33.5 59.5,38.2 58.5,44 Z" />
+</vector>
