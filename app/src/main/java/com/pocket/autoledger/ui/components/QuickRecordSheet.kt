@@ -1,5 +1,13 @@
 package com.pocket.autoledger.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -53,8 +61,10 @@ import com.pocket.autoledger.ui.theme.GlassCardSolid
 import com.pocket.autoledger.ui.theme.GlassPrimary
 import com.pocket.autoledger.ui.theme.GlassPrimarySoft
 import com.pocket.autoledger.ui.theme.GlassStrokeSoft
+import com.pocket.autoledger.ui.theme.IncomeGreen
 import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
+import com.pocket.autoledger.ui.theme.TransferSlate
 import com.pocket.autoledger.ui.theme.categoryIconForKey
 import kotlin.math.roundToLong
 
@@ -147,35 +157,24 @@ fun QuickRecordSheet(
             ) {
                 GlassBrandLogo(size = 34.dp)
                 Spacer(Modifier.width(10.dp))
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(GlassCardSolid)
-                        .border(1.dp, GlassStrokeSoft, RoundedCornerShape(16.dp))
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    TransactionType.entries.forEach { t ->
-                        val active = type == t
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(13.dp))
-                                .background(if (active) GlassPrimary else Color.Transparent)
-                                .clickable { type = t }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = t.label,
-                                fontSize = 13.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                color = if (active) Color.White else InkSecondary
-                            )
+                GlassSegmentedControl(
+                    items = TransactionType.entries,
+                    selectedItem = type,
+                    labelProvider = { it.label },
+                    activeColorProvider = { t ->
+                        when (t) {
+                            TransactionType.INCOME -> IncomeGreen
+                            TransactionType.TRANSFER -> TransferSlate
+                            TransactionType.EXPENSE -> GlassPrimary
                         }
-                    }
-                }
+                    },
+                    onSelect = { type = it },
+                    height = 38.dp,
+                    containerColor = GlassCardSolid,
+                    borderColor = GlassStrokeSoft,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f)
+                )
                 if (onDelete != null) {
                     IconButton(onClick = onDelete) {
                         Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = ExpenseRed)
@@ -183,49 +182,67 @@ fun QuickRecordSheet(
                 }
             }
 
-            // 4-Column Category Grid
-            val rows = filteredCategories.chunked(4)
-            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                rows.forEach { rowCats ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(7.dp)
-                    ) {
-                        rowCats.forEach { cat ->
-                            val selected = selectedCategory?.id == cat.id
-                            val catColor = Color(cat.colorHex)
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(15.dp))
-                                    .background(if (selected) GlassPrimarySoft else GlassCardSolid)
-                                    .border(
-                                        width = if (selected) 1.5.dp else 0.8.dp,
-                                        color = if (selected) GlassPrimary else GlassStrokeSoft,
-                                        shape = RoundedCornerShape(15.dp)
+            // 4-Column Category Grid with directional cushioned slide + fade transition
+            AnimatedContent(
+                targetState = type,
+                transitionSpec = {
+                    val forward = targetState.ordinal >= initialState.ordinal
+                    val enterSlide = slideInHorizontally(
+                        animationSpec = tween(220, easing = FastOutSlowInEasing)
+                    ) { w -> if (forward) w / 6 else -w / 6 }
+                    val exitSlide = slideOutHorizontally(
+                        animationSpec = tween(180, easing = FastOutSlowInEasing)
+                    ) { w -> if (forward) -w / 8 else w / 8 }
+                    (enterSlide + fadeIn(tween(200))) togetherWith (exitSlide + fadeOut(tween(140)))
+                },
+                label = "quick_record_category_grid"
+            ) { activeType ->
+                val gridCats = remember(categories, activeType) {
+                    categories.filter { it.type == activeType.name }
+                }
+                val rows = gridCats.chunked(4)
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    rows.forEach { rowCats ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            rowCats.forEach { cat ->
+                                val selected = selectedCategory?.id == cat.id
+                                val catColor = Color(cat.colorHex)
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(15.dp))
+                                        .background(if (selected) GlassPrimarySoft else GlassCardSolid)
+                                        .border(
+                                            width = if (selected) 1.5.dp else 0.8.dp,
+                                            color = if (selected) GlassPrimary else GlassStrokeSoft,
+                                            shape = RoundedCornerShape(15.dp)
+                                        )
+                                        .clickable { selectedCategory = cat }
+                                        .padding(vertical = 8.dp, horizontal = 3.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Icon(
+                                        imageVector = categoryIconForKey(cat.iconKey),
+                                        contentDescription = cat.name,
+                                        tint = if (selected) GlassPrimary else catColor,
+                                        modifier = Modifier.size(19.dp)
                                     )
-                                    .clickable { selectedCategory = cat }
-                                    .padding(vertical = 8.dp, horizontal = 3.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Icon(
-                                    imageVector = categoryIconForKey(cat.iconKey),
-                                    contentDescription = cat.name,
-                                    tint = if (selected) GlassPrimary else catColor,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = cat.name,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (selected) GlassPrimary else InkSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = cat.name,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selected) GlassPrimary else InkSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
+                            repeat(4 - rowCats.size) { Spacer(Modifier.weight(1f)) }
                         }
-                        repeat(4 - rowCats.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
             }

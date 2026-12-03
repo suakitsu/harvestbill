@@ -66,6 +66,7 @@ import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.ui.BillTypeFilter
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.GlassBrandLogo
+import com.pocket.autoledger.ui.components.GlassSegmentedControl
 import com.pocket.autoledger.ui.components.QuickRecordSheet
 import com.pocket.autoledger.ui.theme.GlassAccent
 import com.pocket.autoledger.ui.theme.GlassCardBg
@@ -297,55 +298,34 @@ fun LedgerScreen(
             }
         }
 
-        // 4-Way Bill Type Filter Bar: 全部 / 收入 / 支出 / 其他
+        // 4-Way Silky Gliding Pill Filter Bar: 全部 / 收入 / 支出 / 其他
         item {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = GlassCardBg,
-                border = BorderStroke(1.dp, GlassCardBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    BillTypeFilter.entries.forEach { filter ->
-                        val active = ledgerFilter == filter
-                        val activeBg = when (filter) {
-                            BillTypeFilter.INCOME -> IncomeGreen
-                            BillTypeFilter.OTHER -> TransferSlate
-                            else -> GlassPrimary
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(13.dp))
-                                .background(if (active) activeBg else Color.Transparent)
-                                .clickable { viewModel.setLedgerFilter(filter) }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = filter.label,
-                                fontSize = 12.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                color = if (active) Color.White else InkSecondary
-                            )
-                        }
+            GlassSegmentedControl(
+                items = BillTypeFilter.entries,
+                selectedItem = ledgerFilter,
+                labelProvider = { it.label },
+                activeColorProvider = { filter ->
+                    when (filter) {
+                        BillTypeFilter.INCOME -> IncomeGreen
+                        BillTypeFilter.OTHER -> TransferSlate
+                        else -> GlassPrimary
                     }
-                }
-            }
+                },
+                onSelect = { viewModel.setLedgerFilter(it) },
+                height = 38.dp,
+                fontSize = 12.sp
+            )
         }
 
         if (transactions.isEmpty()) {
-            item {
+            item(key = "empty_ledger_${ledgerFilter.name}") {
                 Card(
                     shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(containerColor = GlassCardBg),
                     border = BorderStroke(1.dp, GlassCardBorder),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateItem()
                 ) {
                     Column(
                         modifier = Modifier
@@ -392,6 +372,7 @@ fun LedgerScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .animateItem()
                             .padding(top = 4.dp, bottom = 1.dp, start = 4.dp, end = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -422,7 +403,8 @@ fun LedgerScreen(
                         tx = tx,
                         category = cat,
                         timeText = timeFmt.format(Date(tx.timestamp)),
-                        onClick = { editingTx = tx }
+                        onClick = { editingTx = tx },
+                        modifier = Modifier.animateItem()
                     )
                 }
             }
@@ -604,7 +586,8 @@ private fun TransactionRowCard(
     tx: TransactionEntity,
     category: CategoryEntity?,
     timeText: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val txType = TransactionType.fromName(tx.type)
     val channel = PaymentChannel.fromName(tx.paymentChannel)
@@ -617,7 +600,7 @@ private fun TransactionRowCard(
         colors = CardDefaults.cardColors(containerColor = GlassCardBg),
         border = BorderStroke(0.9.dp, GlassCardBorder),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
     ) {

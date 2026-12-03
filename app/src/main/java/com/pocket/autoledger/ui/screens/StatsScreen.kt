@@ -1,5 +1,15 @@
 package com.pocket.autoledger.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -31,6 +41,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +67,7 @@ import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.ui.BillTypeFilter
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.GlassBrandLogo
+import com.pocket.autoledger.ui.components.GlassSegmentedControl
 import com.pocket.autoledger.ui.theme.GlassCardBg
 import com.pocket.autoledger.ui.theme.GlassCardBorder
 import com.pocket.autoledger.ui.theme.GlassPrimary
@@ -98,11 +110,25 @@ fun StatsScreen(viewModel: MainViewModel) {
         arr.toList()
     }
 
-    val accentColor = when (statsFilter) {
-        BillTypeFilter.ALL -> GlassPrimary
-        BillTypeFilter.INCOME -> IncomeGreen
-        BillTypeFilter.EXPENSE -> GlassPrimary
-        BillTypeFilter.OTHER -> TransferSlate
+    val accentColor by animateColorAsState(
+        targetValue = when (statsFilter) {
+            BillTypeFilter.ALL -> GlassPrimary
+            BillTypeFilter.INCOME -> IncomeGreen
+            BillTypeFilter.EXPENSE -> GlassPrimary
+            BillTypeFilter.OTHER -> TransferSlate
+        },
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        label = "stats_accent_color"
+    )
+
+    // Smooth GPU sweep/growth reveal whenever user switches filter or month
+    val chartReveal = remember { Animatable(0f) }
+    LaunchedEffect(statsFilter, selectedMonth, grandTotal) {
+        chartReveal.snapTo(0.08f)
+        chartReveal.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing)
+        )
     }
 
     LazyColumn(
@@ -157,46 +183,23 @@ fun StatsScreen(viewModel: MainViewModel) {
             }
         }
 
-        // 4-way Segmented Type Switcher: 全部 / 收入 / 支出 / 其他
+        // 4-way Silky Gliding Pill Switcher: 全部 / 收入 / 支出 / 其他
         item {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = GlassCardBg,
-                border = BorderStroke(1.dp, GlassCardBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    BillTypeFilter.entries.forEach { filter ->
-                        val active = statsFilter == filter
-                        val activeBg = when (filter) {
-                            BillTypeFilter.INCOME -> IncomeGreen
-                            BillTypeFilter.OTHER -> TransferSlate
-                            else -> GlassPrimary
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (active) activeBg else Color.Transparent)
-                                .clickable { viewModel.setStatsFilter(filter) }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = filter.label,
-                                fontSize = 13.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                color = if (active) Color.White else InkSecondary
-                            )
-                        }
+            GlassSegmentedControl(
+                items = BillTypeFilter.entries,
+                selectedItem = statsFilter,
+                labelProvider = { it.label },
+                activeColorProvider = { filter ->
+                    when (filter) {
+                        BillTypeFilter.INCOME -> IncomeGreen
+                        BillTypeFilter.OTHER -> TransferSlate
+                        else -> GlassPrimary
                     }
-                }
-            }
+                },
+                onSelect = { viewModel.setStatsFilter(it) },
+                height = 40.dp,
+                fontSize = 13.sp
+            )
         }
 
         // 2x2 Frosted KPI Summary Grid: 总支出 / 总收入 / 其他 / 月结余
@@ -291,34 +294,48 @@ fun StatsScreen(viewModel: MainViewModel) {
                             BillTypeFilter.EXPENSE -> "总支出"
                             BillTypeFilter.OTHER -> "其他合计"
                         }
-                        val centerColor = when (focused?.let { TransactionType.fromName(it.type) }) {
-                            TransactionType.INCOME -> IncomeGreen
-                            TransactionType.TRANSFER -> TransferSlate
-                            TransactionType.EXPENSE -> InkPrimary
-                            null -> when (statsFilter) {
-                                BillTypeFilter.INCOME -> IncomeGreen
-                                BillTypeFilter.OTHER -> TransferSlate
-                                BillTypeFilter.ALL -> GlassPrimary
-                                BillTypeFilter.EXPENSE -> InkPrimary
-                            }
-                        }
+                        val centerColor by animateColorAsState(
+                            targetValue = when (focused?.let { TransactionType.fromName(it.type) }) {
+                                TransactionType.INCOME -> IncomeGreen
+                                TransactionType.TRANSFER -> TransferSlate
+                                TransactionType.EXPENSE -> InkPrimary
+                                null -> when (statsFilter) {
+                                    BillTypeFilter.INCOME -> IncomeGreen
+                                    BillTypeFilter.OTHER -> TransferSlate
+                                    BillTypeFilter.ALL -> GlassPrimary
+                                    BillTypeFilter.EXPENSE -> InkPrimary
+                                }
+                            },
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            label = "donut_center_color"
+                        )
                         Box(modifier = Modifier.size(196.dp), contentAlignment = Alignment.Center) {
                             DonutChart(
                                 totals = totals,
                                 categoryMap = categoryMap,
                                 grandTotal = grandTotal,
                                 highlightedCategoryId = highlightedCategoryId,
+                                sweepProgress = chartReveal.value,
                                 modifier = Modifier.fillMaxSize()
                             )
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(centerLabel, fontSize = 12.sp, color = InkSecondary)
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = "¥${MoneyFormat.centsToYuanString(focused?.totalCents ?: grandTotal)}",
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = centerColor
-                                )
+                            AnimatedContent(
+                                targetState = centerLabel to (focused?.totalCents ?: grandTotal),
+                                transitionSpec = {
+                                    (fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.94f)) togetherWith
+                                        fadeOut(tween(130))
+                                },
+                                label = "donut_center_value"
+                            ) { (labelText, centsVal) ->
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(labelText, fontSize = 12.sp, color = InkSecondary)
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = "¥${MoneyFormat.centsToYuanString(centsVal)}",
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = centerColor
+                                    )
+                                }
                             }
                         }
                     }
@@ -345,6 +362,7 @@ fun StatsScreen(viewModel: MainViewModel) {
                     DailyBarChart(
                         dailyCents = dailyTotals,
                         barColor = accentColor,
+                        growthProgress = chartReveal.value,
                         modifier = Modifier.fillMaxWidth().height(128.dp)
                     )
                     Spacer(Modifier.height(6.dp))
@@ -373,15 +391,31 @@ fun StatsScreen(viewModel: MainViewModel) {
                 val txType = TransactionType.fromName(item.type)
                 val color = Color(cat?.colorHex ?: 0xFF2563EB)
                 val ratio = if (grandTotal > 0L) item.totalCents.toFloat() / grandTotal.toFloat() else 0f
+                val animatedRatio by animateFloatAsState(
+                    targetValue = ratio.coerceIn(0f, 1f),
+                    animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing),
+                    label = "rank_bar_ratio"
+                )
                 val pct = String.format("%.1f%%", ratio * 100f)
                 val isSelected = highlightedCategoryId == item.categoryId
+                val cardBg by animateColorAsState(
+                    targetValue = if (isSelected) GlassPrimarySoft else GlassCardBg,
+                    animationSpec = tween(200),
+                    label = "rank_card_bg"
+                )
+                val cardBorder by animateColorAsState(
+                    targetValue = if (isSelected) GlassPrimary else GlassCardBorder,
+                    animationSpec = tween(200),
+                    label = "rank_card_border"
+                )
 
                 Card(
                     shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = if (isSelected) GlassPrimarySoft else GlassCardBg),
-                    border = BorderStroke(if (isSelected) 1.3.dp else 0.9.dp, if (isSelected) GlassPrimary else GlassCardBorder),
+                    colors = CardDefaults.cardColors(containerColor = cardBg),
+                    border = BorderStroke(if (isSelected) 1.3.dp else 0.9.dp, cardBorder),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .animateItem()
                         .clickable { highlightedCategoryId = if (isSelected) null else item.categoryId }
                 ) {
                     Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
@@ -431,7 +465,7 @@ fun StatsScreen(viewModel: MainViewModel) {
                         }
                         Spacer(Modifier.height(8.dp))
                         LinearProgressIndicator(
-                            progress = { ratio.coerceIn(0f, 1f) },
+                            progress = { animatedRatio },
                             color = color,
                             trackColor = color.copy(alpha = 0.14f),
                             modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
@@ -452,10 +486,20 @@ private fun KpiMiniCard(
     onClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val bgColor by animateColorAsState(
+        targetValue = if (highlighted) GlassPrimarySoft else GlassCardBg,
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "kpi_bg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (highlighted) GlassPrimary.copy(alpha = 0.45f) else GlassCardBorder,
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "kpi_border"
+    )
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = if (highlighted) GlassPrimarySoft else GlassCardBg,
-        border = BorderStroke(if (highlighted) 1.2.dp else 1.dp, if (highlighted) GlassPrimary.copy(alpha = 0.45f) else GlassCardBorder),
+        color = bgColor,
+        border = BorderStroke(if (highlighted) 1.2.dp else 1.dp, borderColor),
         modifier = modifier.clickable(onClick = onClick)
     ) {
         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
@@ -479,6 +523,7 @@ private fun DonutChart(
     categoryMap: Map<Long, CategoryEntity>,
     grandTotal: Long,
     highlightedCategoryId: Long?,
+    sweepProgress: Float = 1f,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier.padding(12.dp)) {
@@ -489,7 +534,7 @@ private fun DonutChart(
 
         var startAngle = -90f
         totals.forEach { item ->
-            val sweep = (item.totalCents.toFloat() / grandTotal.toFloat()) * 360f
+            val sweep = (item.totalCents.toFloat() / grandTotal.toFloat()) * 360f * sweepProgress
             val baseColor = Color(categoryMap[item.categoryId]?.colorHex ?: 0xFF2563EB)
             val isHighlighted = highlightedCategoryId == null || highlightedCategoryId == item.categoryId
             drawArc(
@@ -513,6 +558,7 @@ private fun DonutChart(
 private fun DailyBarChart(
     dailyCents: List<Long>,
     barColor: Color,
+    growthProgress: Float = 1f,
     modifier: Modifier = Modifier
 ) {
     val maxVal = (dailyCents.maxOrNull() ?: 0L).coerceAtLeast(100L)
@@ -521,7 +567,7 @@ private fun DailyBarChart(
         val slotWidth = size.width / count
         val barWidth = (slotWidth * 0.62f).coerceAtLeast(2.dp.toPx())
         dailyCents.forEachIndexed { index, cents ->
-            val ratio = (cents.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
+            val ratio = (cents.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f) * growthProgress
             val barHeight = (size.height * ratio).coerceAtLeast(if (cents > 0) 5.dp.toPx() else 2.dp.toPx())
             val x = index * slotWidth + (slotWidth - barWidth) / 2f
             val y = size.height - barHeight

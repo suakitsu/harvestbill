@@ -1,6 +1,7 @@
 package com.pocket.autoledger.overlay
 
 import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -207,18 +208,49 @@ class ConfirmOverlayManager(private val context: Context) {
                 progressFill.animate().alpha(0.35f).setDuration(150L).start()
             }
 
-            // 2. Segmented Type Switcher (支出 / 收入 / 其他)
+            // 2. Silky Gliding Segmented Type Switcher (支出 / 收入 / 其他)
+            fun colorForType(t: TransactionType): Int = when (t) {
+                TransactionType.INCOME -> Color.parseColor("#10B981")
+                TransactionType.TRANSFER -> Color.parseColor("#64748B")
+                TransactionType.EXPENSE -> Color.parseColor("#2563EB")
+            }
+
+            var currentIndicatorColor = colorForType(selectedType)
+            val indicatorDrawable = GradientDrawable().apply {
+                setColor(currentIndicatorColor)
+                cornerRadius = dp(14).toFloat()
+            }
+            val typeIndicator = View(context).apply {
+                background = indicatorDrawable
+                elevation = dp(2).toFloat()
+            }
             val typeRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
+            }
+            val typeSegmentFrame = FrameLayout(context).apply {
                 setPadding(dp(3), dp(3), dp(3), dp(3))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#F1F5F9"))
-                    cornerRadius = dp(12).toFloat()
+                    cornerRadius = dp(17).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+                    dp(34)
                 ).apply { topMargin = dp(10) }
+                addView(
+                    typeIndicator,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+                addView(
+                    typeRow,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
             }
 
             val signPrefix = TextView(context).apply {
@@ -337,49 +369,80 @@ class ConfirmOverlayManager(private val context: Context) {
                 }
             }
 
-            val typeBindings = mutableListOf<Triple<TransactionType, TextView, GradientDrawable>>()
-            fun refreshTypeTabs() {
-                typeBindings.forEach { (t, tv, bg) ->
+            val typeBindings = mutableListOf<Pair<TransactionType, TextView>>()
+            fun refreshTypeTabs(animate: Boolean) {
+                val activeIndex = TransactionType.entries.indexOf(selectedType).coerceAtLeast(0)
+                val targetColor = colorForType(selectedType)
+
+                typeBindings.forEach { (t, tv) ->
                     val active = t == selectedType
-                    val activeBg = when (t) {
-                        TransactionType.INCOME -> Color.parseColor("#10B981")
-                        TransactionType.TRANSFER -> Color.parseColor("#64748B")
-                        TransactionType.EXPENSE -> Color.parseColor("#2563EB")
-                    }
                     tv.setTextColor(if (active) Color.WHITE else Color.parseColor("#64748B"))
                     tv.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
-                    bg.setColor(if (active) activeBg else Color.TRANSPARENT)
+                }
+
+                fun positionIndicator() {
+                    val innerWidth = typeSegmentFrame.width - typeSegmentFrame.paddingLeft - typeSegmentFrame.paddingRight
+                    if (innerWidth <= 0) return
+                    val slotWidth = innerWidth / TransactionType.entries.size
+                    if (typeIndicator.layoutParams.width != slotWidth) {
+                        typeIndicator.layoutParams = typeIndicator.layoutParams.apply { width = slotWidth }
+                    }
+                    val targetX = (slotWidth * activeIndex).toFloat()
+                    if (animate) {
+                        typeIndicator.animate()
+                            .translationX(targetX)
+                            .setDuration(220L)
+                            .setInterpolator(enterInterpolator)
+                            .start()
+                        if (currentIndicatorColor != targetColor) {
+                            ValueAnimator.ofArgb(currentIndicatorColor, targetColor).apply {
+                                duration = 220L
+                                addUpdateListener { indicatorDrawable.setColor(it.animatedValue as Int) }
+                                start()
+                            }
+                            currentIndicatorColor = targetColor
+                        }
+                    } else {
+                        typeIndicator.translationX = targetX
+                        indicatorDrawable.setColor(targetColor)
+                        currentIndicatorColor = targetColor
+                    }
+                }
+
+                if (typeSegmentFrame.width > 0) {
+                    positionIndicator()
+                } else {
+                    typeSegmentFrame.post { positionIndicator() }
                 }
             }
 
             TransactionType.entries.forEach { t ->
-                val tabBg = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
-                }
                 val tab = TextView(context).apply {
                     text = t.label
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     gravity = Gravity.CENTER
-                    setPadding(0, dp(6), 0, dp(6))
-                    background = tabBg
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        1f
+                    )
                     setOnClickListener {
                         pauseCountdown()
                         if (selectedType != t) {
                             selectedType = t
                             userChangedCategory = true
-                            refreshTypeTabs()
+                            refreshTypeTabs(animate = true)
                             refreshAmountStyle()
                             rebuildCategoryChips(animate = true)
                         }
                     }
                 }
-                typeBindings += Triple(t, tab, tabBg)
+                typeBindings += t to tab
                 typeRow.addView(tab)
             }
-            refreshTypeTabs()
+            refreshTypeTabs(animate = false)
             refreshAmountStyle()
-            container.addView(typeRow)
+            container.addView(typeSegmentFrame)
 
             // 3. Editable Amount + Editable Merchant Row
             val editRow = LinearLayout(context).apply {
