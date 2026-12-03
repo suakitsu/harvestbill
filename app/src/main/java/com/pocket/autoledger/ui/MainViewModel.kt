@@ -33,11 +33,20 @@ import kotlinx.coroutines.launch
 import java.time.YearMonth
 import java.time.ZoneId
 
+enum class BillTypeFilter(val label: String, val txType: TransactionType?) {
+    ALL("全部", null),
+    INCOME("收入", TransactionType.INCOME),
+    EXPENSE("支出", TransactionType.EXPENSE),
+    OTHER("其他", TransactionType.TRANSFER)
+}
+
 data class MonthlySummary(
     val expenseCents: Long = 0L,
-    val incomeCents: Long = 0L
+    val incomeCents: Long = 0L,
+    val otherCents: Long = 0L
 ) {
     val balanceCents: Long get() = incomeCents - expenseCents
+    val totalAllCents: Long get() = expenseCents + incomeCents + otherCents
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -53,8 +62,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    private val _statsType = MutableStateFlow(TransactionType.EXPENSE)
-    val statsType: StateFlow<TransactionType> = _statsType.asStateFlow()
+    private val _ledgerFilter = MutableStateFlow(BillTypeFilter.ALL)
+    val ledgerFilter: StateFlow<BillTypeFilter> = _ledgerFilter.asStateFlow()
+
+    private val _statsFilter = MutableStateFlow(BillTypeFilter.ALL)
+    val statsFilter: StateFlow<BillTypeFilter> = _statsFilter.asStateFlow()
 
     private val _permissionHealth = MutableStateFlow(HyperOsHelper.inspectHealth(application))
     val permissionHealth: StateFlow<PermissionHealth> = _permissionHealth.asStateFlow()
@@ -89,14 +101,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val displayedTransactions: StateFlow<List<TransactionEntity>> = combine(
         _searchQuery,
+        _ledgerFilter,
         monthlyTransactions
-    ) { q, monthly ->
-        q.trim() to monthly
-    }.flatMapLatest { (q, monthly) ->
-        if (q.isEmpty()) {
+    ) { q, filter, monthly ->
+        Triple(q.trim(), filter, monthly)
+    }.flatMapLatest { (q, filter, monthly) ->
+        val baseFlow = if (q.isEmpty()) {
             MutableStateFlow(monthly)
         } else {
             repository.searchTransactions(q)
+        }
+        combine(baseFlow, MutableStateFlow(filter)) { list, f ->
+            val targetType = f.txType?.name
+            if (targetType == null) list else list.filter { it.type == targetType }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -104,22 +121,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .combine(_selectedMonth) { list, _ ->
             var expense = 0L
             var income = 0L
+            var other = 0L
             list.forEach { tx ->
                 when (TransactionType.fromName(tx.type)) {
                     TransactionType.EXPENSE -> expense += tx.amountCents
                     TransactionType.INCOME -> income += tx.amountCents
-                    TransactionType.TRANSFER -> Unit
+                    TransactionType.TRANSFER -> other += tx.amountCents
                 }
             }
-            MonthlySummary(expenseCents = expense, incomeCents = income)
+            MonthlySummary(expenseCents = expense, incomeCents = income, otherCents = other)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MonthlySummary())
 
-    val categoryTotals: StateFlow<List<CategoryTotal>> = combine(_selectedMonth, _statsType) { ym, t ->
-        ym to t
-    }.flatMapLatest { (ym, t) ->
+    val categoryTotals: StateFlow<List<CategoryTotal>> = combine(_selectedMonth, _statsFilter) { ym, filter ->
+        ym to filter
+    }.flatMapLatest { (ym, filter) ->
         val (start, end) = monthRangeMillis(ym)
-        repository.observeCategoryTotals(t, start, end)
+        val targetType = filter.txType
+        if (targetType == null) {
+            repository.observeAllCategoryTotals(start, end)
+        } else {
+            repository.observeCategoryTotals(targetType, start, end)
+        }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
@@ -152,8 +175,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _searchQuery.value = query
     }
 
-    fun setStatsType(type: TransactionType) {
-        _statsType.value = type
+    fun setLedgerFilter(filter: BillTypeFilter) {
+        _ledgerFilter.value = filter
+    }
+
+    fun setStatsFilter(filter: BillTypeFilter) {
+        _statsFilter.value = filter
     }
 
     fun saveTransaction(

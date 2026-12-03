@@ -46,12 +46,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.CategoryTotal
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.ui.BillTypeFilter
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.GlassBrandLogo
 import com.pocket.autoledger.ui.theme.GlassCardBg
@@ -62,32 +64,45 @@ import com.pocket.autoledger.ui.theme.GlassStrokeSoft
 import com.pocket.autoledger.ui.theme.IncomeGreen
 import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
+import com.pocket.autoledger.ui.theme.TransferSlate
 import java.time.Instant
 import java.time.ZoneId
 
 @Composable
 fun StatsScreen(viewModel: MainViewModel) {
     val selectedMonth by viewModel.selectedMonth.collectAsState()
-    val statsType by viewModel.statsType.collectAsState()
+    val statsFilter by viewModel.statsFilter.collectAsState()
     val summary by viewModel.monthlySummary.collectAsState()
     val totals by viewModel.categoryTotals.collectAsState()
     val categories by viewModel.categories.collectAsState()
     val transactions by viewModel.monthlyTransactions.collectAsState()
 
-    var highlightedCategoryId by remember(selectedMonth, statsType) { mutableStateOf<Long?>(null) }
+    var highlightedCategoryId by remember(selectedMonth, statsFilter) { mutableStateOf<Long?>(null) }
 
     val categoryMap = remember(categories) { categories.associateBy { it.id } }
     val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
 
-    val dailyTotals = remember(transactions, statsType, selectedMonth) {
+    val filteredTransactions = remember(transactions, statsFilter) {
+        val targetType = statsFilter.txType?.name
+        if (targetType == null) transactions else transactions.filter { it.type == targetType }
+    }
+
+    val dailyTotals = remember(filteredTransactions, selectedMonth) {
         val daysInMonth = selectedMonth.lengthOfMonth()
         val arr = LongArray(daysInMonth)
         val zone = ZoneId.systemDefault()
-        transactions.filter { it.type == statsType.name }.forEach { tx ->
+        filteredTransactions.forEach { tx ->
             val day = Instant.ofEpochMilli(tx.timestamp).atZone(zone).dayOfMonth
             if (day in 1..daysInMonth) arr[day - 1] += tx.amountCents
         }
         arr.toList()
+    }
+
+    val accentColor = when (statsFilter) {
+        BillTypeFilter.ALL -> GlassPrimary
+        BillTypeFilter.INCOME -> IncomeGreen
+        BillTypeFilter.EXPENSE -> GlassPrimary
+        BillTypeFilter.OTHER -> TransferSlate
     }
 
     LazyColumn(
@@ -95,6 +110,7 @@ fun StatsScreen(viewModel: MainViewModel) {
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 122.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Header: Month Selector + Monthly Total Count
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -127,40 +143,105 @@ fun StatsScreen(viewModel: MainViewModel) {
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = GlassCardBg,
-                    border = BorderStroke(1.dp, GlassCardBorder)
+                    color = GlassPrimarySoft,
+                    border = BorderStroke(0.8.dp, GlassCardBorder)
                 ) {
-                    Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        listOf(TransactionType.EXPENSE to "支出", TransactionType.INCOME to "收入").forEach { (t, label) ->
-                            val active = statsType == t
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(13.dp))
-                                    .background(if (active) GlassPrimary else Color.Transparent)
-                                    .clickable { viewModel.setStatsType(t) }
-                                    .padding(horizontal = 14.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = label,
-                                    fontSize = 12.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (active) Color.White else InkSecondary
-                                )
-                            }
+                    Text(
+                        text = "${statsFilter.label} · ${filteredTransactions.size}笔",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GlassPrimary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        // 4-way Segmented Type Switcher: 全部 / 收入 / 支出 / 其他
+        item {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = GlassCardBg,
+                border = BorderStroke(1.dp, GlassCardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    BillTypeFilter.entries.forEach { filter ->
+                        val active = statsFilter == filter
+                        val activeBg = when (filter) {
+                            BillTypeFilter.INCOME -> IncomeGreen
+                            BillTypeFilter.OTHER -> TransferSlate
+                            else -> GlassPrimary
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) activeBg else Color.Transparent)
+                                .clickable { viewModel.setStatsFilter(filter) }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = filter.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) Color.White else InkSecondary
+                            )
                         }
                     }
                 }
             }
         }
 
+        // 2x2 Frosted KPI Summary Grid: 总支出 / 总收入 / 其他 / 月结余
         item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                KpiMiniCard("总支出", "¥${MoneyFormat.centsToYuanString(summary.expenseCents)}", InkPrimary, Modifier.weight(1f))
-                KpiMiniCard("总收入", "¥${MoneyFormat.centsToYuanString(summary.incomeCents)}", IncomeGreen, Modifier.weight(1f))
-                KpiMiniCard("月结余", "¥${MoneyFormat.centsToYuanString(summary.balanceCents)}", GlassPrimary, Modifier.weight(1f))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KpiMiniCard(
+                        title = "总支出",
+                        value = "¥${MoneyFormat.centsToYuanString(summary.expenseCents)}",
+                        valueColor = InkPrimary,
+                        highlighted = statsFilter == BillTypeFilter.EXPENSE,
+                        onClick = { viewModel.setStatsFilter(BillTypeFilter.EXPENSE) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    KpiMiniCard(
+                        title = "总收入",
+                        value = "+¥${MoneyFormat.centsToYuanString(summary.incomeCents)}",
+                        valueColor = IncomeGreen,
+                        highlighted = statsFilter == BillTypeFilter.INCOME,
+                        onClick = { viewModel.setStatsFilter(BillTypeFilter.INCOME) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    KpiMiniCard(
+                        title = "其他记录",
+                        value = "¥${MoneyFormat.centsToYuanString(summary.otherCents)}",
+                        valueColor = TransferSlate,
+                        highlighted = statsFilter == BillTypeFilter.OTHER,
+                        onClick = { viewModel.setStatsFilter(BillTypeFilter.OTHER) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    KpiMiniCard(
+                        title = "月结余",
+                        value = "¥${MoneyFormat.centsToYuanString(summary.balanceCents)}",
+                        valueColor = GlassPrimary,
+                        highlighted = statsFilter == BillTypeFilter.ALL,
+                        onClick = { viewModel.setStatsFilter(BillTypeFilter.ALL) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
 
+        // Donut Structure Card
         item {
             Card(
                 shape = RoundedCornerShape(24.dp),
@@ -179,7 +260,7 @@ fun StatsScreen(viewModel: MainViewModel) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("${statsType.label}分类结构", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
+                        Text("${statsFilter.label}分类结构", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
                         if (highlightedCategoryId != null) {
                             Text(
                                 text = "显示全部",
@@ -200,10 +281,27 @@ fun StatsScreen(viewModel: MainViewModel) {
                         ) {
                             GlassBrandLogo(size = 48.dp)
                             Spacer(Modifier.height(8.dp))
-                            Text("本月暂无${statsType.label}数据", fontSize = 13.sp, color = InkSecondary)
+                            Text("本月暂无${statsFilter.label}数据", fontSize = 13.sp, color = InkSecondary)
                         }
                     } else {
                         val focused = totals.firstOrNull { it.categoryId == highlightedCategoryId }
+                        val centerLabel = focused?.categoryName ?: when (statsFilter) {
+                            BillTypeFilter.ALL -> "全部流水"
+                            BillTypeFilter.INCOME -> "总收入"
+                            BillTypeFilter.EXPENSE -> "总支出"
+                            BillTypeFilter.OTHER -> "其他合计"
+                        }
+                        val centerColor = when (focused?.let { TransactionType.fromName(it.type) }) {
+                            TransactionType.INCOME -> IncomeGreen
+                            TransactionType.TRANSFER -> TransferSlate
+                            TransactionType.EXPENSE -> InkPrimary
+                            null -> when (statsFilter) {
+                                BillTypeFilter.INCOME -> IncomeGreen
+                                BillTypeFilter.OTHER -> TransferSlate
+                                BillTypeFilter.ALL -> GlassPrimary
+                                BillTypeFilter.EXPENSE -> InkPrimary
+                            }
+                        }
                         Box(modifier = Modifier.size(196.dp), contentAlignment = Alignment.Center) {
                             DonutChart(
                                 totals = totals,
@@ -213,13 +311,13 @@ fun StatsScreen(viewModel: MainViewModel) {
                                 modifier = Modifier.fillMaxSize()
                             )
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(focused?.categoryName ?: "总${statsType.label}", fontSize = 12.sp, color = InkSecondary)
+                                Text(centerLabel, fontSize = 12.sp, color = InkSecondary)
                                 Spacer(Modifier.height(2.dp))
                                 Text(
                                     text = "¥${MoneyFormat.centsToYuanString(focused?.totalCents ?: grandTotal)}",
                                     fontSize = 20.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (statsType == TransactionType.EXPENSE) InkPrimary else IncomeGreen
+                                    color = centerColor
                                 )
                             }
                         }
@@ -228,6 +326,7 @@ fun StatsScreen(viewModel: MainViewModel) {
             }
         }
 
+        // Daily Trend Card
         item {
             Card(
                 shape = RoundedCornerShape(24.dp),
@@ -236,11 +335,16 @@ fun StatsScreen(viewModel: MainViewModel) {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth().padding(20.dp)) {
-                    Text("每日${statsType.label}趋势", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
+                    Text(
+                        text = if (statsFilter == BillTypeFilter.ALL) "每日流水趋势" else "每日${statsFilter.label}趋势",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = InkPrimary
+                    )
                     Spacer(Modifier.height(14.dp))
                     DailyBarChart(
                         dailyCents = dailyTotals,
-                        barColor = if (statsType == TransactionType.EXPENSE) GlassPrimary else IncomeGreen,
+                        barColor = accentColor,
                         modifier = Modifier.fillMaxWidth().height(128.dp)
                     )
                     Spacer(Modifier.height(6.dp))
@@ -253,6 +357,7 @@ fun StatsScreen(viewModel: MainViewModel) {
             }
         }
 
+        // Category Ranking List
         if (totals.isNotEmpty()) {
             item {
                 Text(
@@ -263,8 +368,9 @@ fun StatsScreen(viewModel: MainViewModel) {
                     modifier = Modifier.padding(start = 4.dp, top = 2.dp)
                 )
             }
-            items(totals, key = { it.categoryId }) { item ->
+            items(totals, key = { "${it.type}_${it.categoryId}" }) { item ->
                 val cat = categoryMap[item.categoryId]
+                val txType = TransactionType.fromName(item.type)
                 val color = Color(cat?.colorHex ?: 0xFF2563EB)
                 val ratio = if (grandTotal > 0L) item.totalCents.toFloat() / grandTotal.toFloat() else 0f
                 val pct = String.format("%.1f%%", ratio * 100f)
@@ -282,10 +388,46 @@ fun StatsScreen(viewModel: MainViewModel) {
                         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(10.dp).clip(CircleShape).background(color))
                             Spacer(Modifier.width(8.dp))
-                            Text(item.categoryName, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = InkPrimary)
+                            Text(
+                                text = item.categoryName,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp,
+                                color = InkPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (statsFilter == BillTypeFilter.ALL) {
+                                Spacer(Modifier.width(6.dp))
+                                val (tagBg, tagFg) = when (txType) {
+                                    TransactionType.INCOME -> Color(0xFFECFDF5) to IncomeGreen
+                                    TransactionType.TRANSFER -> Color(0xFFF1F5F9) to TransferSlate
+                                    TransactionType.EXPENSE -> GlassPrimarySoft to GlassPrimary
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = tagBg
+                                ) {
+                                    Text(
+                                        text = txType.label,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tagFg,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
                             Spacer(Modifier.width(6.dp))
                             Text("${item.count}笔 · $pct", fontSize = 12.sp, color = InkSecondary, modifier = Modifier.weight(1f))
-                            Text("¥${MoneyFormat.centsToYuanString(item.totalCents)}", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
+                            Text(
+                                text = MoneyFormat.centsToDisplay(item.totalCents, txType),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = when (txType) {
+                                    TransactionType.INCOME -> IncomeGreen
+                                    TransactionType.TRANSFER -> TransferSlate
+                                    TransactionType.EXPENSE -> InkPrimary
+                                }
+                            )
                         }
                         Spacer(Modifier.height(8.dp))
                         LinearProgressIndicator(
@@ -302,17 +444,31 @@ fun StatsScreen(viewModel: MainViewModel) {
 }
 
 @Composable
-private fun KpiMiniCard(title: String, value: String, valueColor: Color, modifier: Modifier = Modifier) {
+private fun KpiMiniCard(
+    title: String,
+    value: String,
+    valueColor: Color,
+    highlighted: Boolean = false,
+    onClick: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = GlassCardBg,
-        border = BorderStroke(1.dp, GlassCardBorder),
-        modifier = modifier
+        color = if (highlighted) GlassPrimarySoft else GlassCardBg,
+        border = BorderStroke(if (highlighted) 1.2.dp else 1.dp, if (highlighted) GlassPrimary.copy(alpha = 0.45f) else GlassCardBorder),
+        modifier = modifier.clickable(onClick = onClick)
     ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Text(title, fontSize = 11.sp, color = InkSecondary)
             Spacer(Modifier.height(4.dp))
-            Text(value, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = valueColor, maxLines = 1)
+            Text(
+                text = value,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = valueColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

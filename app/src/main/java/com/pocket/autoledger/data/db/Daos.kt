@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.Flow
 data class CategoryTotal(
     val categoryId: Long,
     val categoryName: String,
+    val type: String,
     val totalCents: Long,
     val count: Int
 )
@@ -94,14 +95,25 @@ interface TransactionDao {
 
     @Query(
         """
-        SELECT categoryId, categoryName, SUM(amountCents) AS totalCents, COUNT(*) AS count
+        SELECT categoryId, categoryName, type, SUM(amountCents) AS totalCents, COUNT(*) AS count
         FROM transactions
         WHERE type = :type AND timestamp >= :startMs AND timestamp < :endMs
-        GROUP BY categoryId, categoryName
+        GROUP BY categoryId, categoryName, type
         ORDER BY totalCents DESC
         """
     )
     fun observeCategoryTotals(type: String, startMs: Long, endMs: Long): Flow<List<CategoryTotal>>
+
+    @Query(
+        """
+        SELECT categoryId, categoryName, type, SUM(amountCents) AS totalCents, COUNT(*) AS count
+        FROM transactions
+        WHERE timestamp >= :startMs AND timestamp < :endMs
+        GROUP BY categoryId, categoryName, type
+        ORDER BY totalCents DESC
+        """
+    )
+    fun observeAllCategoryTotals(startMs: Long, endMs: Long): Flow<List<CategoryTotal>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(transaction: TransactionEntity): Long

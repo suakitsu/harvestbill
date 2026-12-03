@@ -63,6 +63,7 @@ import com.pocket.autoledger.data.model.CaptureSource
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.ui.BillTypeFilter
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.GlassBrandLogo
 import com.pocket.autoledger.ui.components.QuickRecordSheet
@@ -93,7 +94,9 @@ fun LedgerScreen(
 ) {
     val selectedMonth by viewModel.selectedMonth.collectAsState()
     val summary by viewModel.monthlySummary.collectAsState()
+    val monthlyTransactions by viewModel.monthlyTransactions.collectAsState()
     val transactions by viewModel.displayedTransactions.collectAsState()
+    val ledgerFilter by viewModel.ledgerFilter.collectAsState()
     val categories by viewModel.categories.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val health by viewModel.permissionHealth.collectAsState()
@@ -240,9 +243,10 @@ fun LedgerScreen(
             FrostedHeroCard(
                 expenseCents = summary.expenseCents,
                 incomeCents = summary.incomeCents,
+                otherCents = summary.otherCents,
                 balanceCents = summary.balanceCents,
                 dailyAvgCents = dailyAvgCents,
-                txCount = transactions.size,
+                txCount = monthlyTransactions.size,
                 onTapSummary = { onNavigateToTab(1) }
             )
         }
@@ -293,6 +297,48 @@ fun LedgerScreen(
             }
         }
 
+        // 4-Way Bill Type Filter Bar: 全部 / 收入 / 支出 / 其他
+        item {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = GlassCardBg,
+                border = BorderStroke(1.dp, GlassCardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    BillTypeFilter.entries.forEach { filter ->
+                        val active = ledgerFilter == filter
+                        val activeBg = when (filter) {
+                            BillTypeFilter.INCOME -> IncomeGreen
+                            BillTypeFilter.OTHER -> TransferSlate
+                            else -> GlassPrimary
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(if (active) activeBg else Color.Transparent)
+                                .clickable { viewModel.setLedgerFilter(filter) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = filter.label,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) Color.White else InkSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (transactions.isEmpty()) {
             item {
                 Card(
@@ -310,7 +356,11 @@ fun LedgerScreen(
                         GlassBrandLogo(size = 52.dp)
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            text = if (searchQuery.isNotBlank()) "没有找到匹配的账单" else "本月暂无账单记录",
+                            text = when {
+                                searchQuery.isNotBlank() -> "没有找到匹配的账单"
+                                ledgerFilter != BillTypeFilter.ALL -> "本月暂无「${ledgerFilter.label}」记录"
+                                else -> "本月暂无账单记录"
+                            },
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             color = InkPrimary
@@ -334,6 +384,9 @@ fun LedgerScreen(
                 val dayIncome = dayItems
                     .filter { it.type == TransactionType.INCOME.name }
                     .sumOf { it.amountCents }
+                val dayOther = dayItems
+                    .filter { it.type == TransactionType.TRANSFER.name }
+                    .sumOf { it.amountCents }
 
                 item(key = "header_$dayLabel") {
                     Row(
@@ -351,11 +404,11 @@ fun LedgerScreen(
                             Text(dayLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary)
                         }
                         Text(
-                            text = buildString {
-                                if (dayExpense > 0) append("支 ¥${MoneyFormat.centsToYuanString(dayExpense)}")
-                                if (dayExpense > 0 && dayIncome > 0) append(" · ")
-                                if (dayIncome > 0) append("收 ¥${MoneyFormat.centsToYuanString(dayIncome)}")
-                            },
+                            text = buildList {
+                                if (dayExpense > 0) add("支 ¥${MoneyFormat.centsToYuanString(dayExpense)}")
+                                if (dayIncome > 0) add("收 ¥${MoneyFormat.centsToYuanString(dayIncome)}")
+                                if (dayOther > 0) add("他 ¥${MoneyFormat.centsToYuanString(dayOther)}")
+                            }.joinToString(" · "),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                             color = InkSecondary
@@ -397,6 +450,7 @@ fun LedgerScreen(
 private fun FrostedHeroCard(
     expenseCents: Long,
     incomeCents: Long,
+    otherCents: Long,
     balanceCents: Long,
     dailyAvgCents: Long,
     txCount: Int,
@@ -481,7 +535,7 @@ private fun FrostedHeroCard(
             Spacer(Modifier.height(16.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Column(
                     modifier = Modifier
@@ -489,15 +543,17 @@ private fun FrostedHeroCard(
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.White.copy(alpha = 0.78f))
                         .border(0.8.dp, Color.White, RoundedCornerShape(16.dp))
-                        .padding(horizontal = 13.dp, vertical = 10.dp)
+                        .padding(horizontal = 11.dp, vertical = 10.dp)
                 ) {
                     Text("本月收入", fontSize = 11.sp, color = InkSecondary)
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = "+¥${MoneyFormat.centsToYuanString(incomeCents)}",
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
-                        color = IncomeGreen
+                        color = IncomeGreen,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Column(
@@ -506,15 +562,36 @@ private fun FrostedHeroCard(
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.White.copy(alpha = 0.78f))
                         .border(0.8.dp, Color.White, RoundedCornerShape(16.dp))
-                        .padding(horizontal = 13.dp, vertical = 10.dp)
+                        .padding(horizontal = 11.dp, vertical = 10.dp)
+                ) {
+                    Text("其他记录", fontSize = 11.sp, color = InkSecondary)
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "¥${MoneyFormat.centsToYuanString(otherCents)}",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TransferSlate,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White.copy(alpha = 0.78f))
+                        .border(0.8.dp, Color.White, RoundedCornerShape(16.dp))
+                        .padding(horizontal = 11.dp, vertical = 10.dp)
                 ) {
                     Text("本月结余", fontSize = 11.sp, color = InkSecondary)
                     Spacer(Modifier.height(2.dp))
                     Text(
                         text = "¥${MoneyFormat.centsToYuanString(balanceCents)}",
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
-                        color = GlassPrimary
+                        color = GlassPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -659,7 +736,7 @@ private fun TransactionRowCard(
                     }
                 )
                 if (txType == TransactionType.TRANSFER) {
-                    Text("不计支出 · 点此改", fontSize = 9.sp, color = GlassPrimary)
+                    Text("其他 · 点此改", fontSize = 9.sp, color = GlassPrimary)
                 }
             }
         }

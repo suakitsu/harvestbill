@@ -323,4 +323,135 @@ class BillParserAndDedupTest {
         assertEquals("招商银行储蓄卡(1234)", parsed.paymentMethod)
         assertEquals(CaptureSource.OCR, parsed.source)
     }
+
+    @Test
+    fun wechatChatWindowWithTransferBubbles_shouldNotFalseTrigger() {
+        val chatNodes = listOf(
+            "示例好友",
+            "没毛病",
+            "16:44",
+            "¥150.00",
+            "已被接收",
+            "转账",
+            "¥150.00",
+            "已收款",
+            "转账",
+            "可按住 转文字"
+        )
+        assertNull(WeChatScreenParser.parse(chatNodes))
+        assertNull(
+            com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+                rawOcrLines = chatNodes,
+                sourcePackage = WeChatScreenParser.PACKAGE_NAME,
+                strictPaymentContext = true
+            )
+        )
+    }
+
+    @Test
+    fun ocrArtifactsAndWechatChatScreenshot_cleanedAndExtractsLatestBubble() {
+        assertEquals(
+            "¥150.00",
+            com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("4¥150.00")
+        )
+        assertEquals("转账", ParserUtils.stripOcrArtifacts("|转账"))
+
+        // User explicitly selects a WeChat chat screenshot from gallery (strictPaymentContext = false)
+        // Contains icon-merged artifact "4¥150.00" and "|转账" from bubble border
+        val ocrLines = listOf(
+            "示例联系人",
+            "16:44",
+            "4¥150.00",
+            "已被接收",
+            "|转账",
+            "4¥150.00",
+            "已收款",
+            "|转账",
+            "可按住 转文字"
+        )
+        val parsed = com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+            rawOcrLines = ocrLines,
+            sourcePackage = "gallery.ocr",
+            strictPaymentContext = false
+        )
+        assertNotNull(parsed)
+        assertEquals(15000L, parsed!!.amountCents)
+        assertEquals(TransactionType.INCOME, parsed.type)
+        assertTrue(!parsed.merchant.contains("|"))
+        assertEquals("示例联系人（微信转账）", parsed.merchant)
+    }
+
+    @Test
+    fun deduplicator_blocksRepeatedChatOrReceiptReopenAndIgnoredBill() = runTest {
+        val dedup = BillDeduplicator(
+            windowMs = 20_000L,
+            repeatScreenWindowMs = 120_000L,
+            exactScreenCooldownMs = 30 * 60 * 1000L,
+            ignoredCooldownMs = 5 * 60 * 1000L
+        )
+        val t0 = 1_700_000_000_000L
+
+        val firstView = BillCandidate(
+            amountCents = 15000L,
+            type = TransactionType.INCOME,
+            merchant = "示例好友",
+            channel = PaymentChannel.WECHAT,
+            paymentMethod = "零钱",
+            timestamp = t0,
+            source = CaptureSource.ACCESSIBILITY,
+            rawSummary = "已收款 | ¥150.00 | 查看零钱"
+        )
+        assertTrue(dedup.evaluate(firstView, findDbRecent = { _, _ -> null }) is DedupDecision.AcceptNew)
+        dedup.markSaved(firstView.fingerprint, 101L)
+
+        // User reopens the same screen 45s later (even with slightly different timestamp/summary) -> must drop!
+        val secondView = firstView.copy(
+            timestamp = t0 + 45_000L,
+            rawSummary = "已收款 | ¥150.00 | 查看零钱 | 16:46"
+        )
+        assertTrue(dedup.evaluate(secondView, findDbRecent = { _, _ -> null }) is DedupDecision.DropDuplicate)
+
+        // User reopens the exact same screen 10 minutes later -> exact screen signature cooldown blocks it!
+        val thirdView = firstView.copy(timestamp = t0 + 10 * 60 * 1000L)
+        assertTrue(dedup.evaluate(thirdView, findDbRecent = { _, _ -> null }) is DedupDecision.DropDuplicate)
+
+        // User explicitly ignores another bill -> must not re-pop on retry
+        val ignoredBill = BillCandidate(
+            amountCents = 2500L,
+            type = TransactionType.EXPENSE,
+            merchant = "瑞幸咖啡",
+            channel = PaymentChannel.WECHAT,
+            timestamp = System.currentTimeMillis(),
+            source = CaptureSource.ACCESSIBILITY,
+            rawSummary = "支付成功 | 瑞幸咖啡 | ¥25.00"
+        )
+        assertTrue(dedup.evaluate(ignoredBill, findDbRecent = { _, _ -> null }) is DedupDecision.AcceptNew)
+        dedup.markIgnored(ignoredBill)
+        val reTriggered = ignoredBill.copy(
+            timestamp = System.currentTimeMillis() + 30_000L,
+            rawSummary = "支付成功 | 瑞幸咖啡 | ¥25.00 | 刷新"
+        )
+        assertTrue(dedup.evaluate(reTriggered, findDbRecent = { _, _ -> null }) is DedupDecision.DropDuplicate)
+    }
+
+    @Test
+    fun ocrStrictMode_blocksWechatTransferBubbleEvenWithoutVoiceBar() {
+        val scrolledChatOcr = listOf(
+            "示例好友",
+            "16:44",
+            "¥150.00",
+            "已被接收",
+            "转账",
+            "¥150.00",
+            "已收款",
+            "转账"
+        )
+        assertNull(
+            com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+                rawOcrLines = scrolledChatOcr,
+                sourcePackage = WeChatScreenParser.PACKAGE_NAME,
+                strictPaymentContext = true
+            )
+        )
+    }
 }

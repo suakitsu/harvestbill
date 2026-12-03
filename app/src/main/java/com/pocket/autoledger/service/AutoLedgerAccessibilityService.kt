@@ -31,6 +31,9 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var debounceJob: Job? = null
     private var lastAutoOcrMs = 0L
+    private var lastWindowClassName: String = ""
+    private var lastInspectedSignature: Int = 0
+    private var lastInspectedAtMs: Long = 0L
     private var shakeTrigger: ShakeTriggerManager? = null
 
     override fun onServiceConnected() {
@@ -58,6 +61,20 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
+        if (pkg == packageName) return
+
+        // Track top-level Activity/Window class name so WeChat chat/feed screens never trigger silent OCR fallback
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val cls = event.className?.toString().orEmpty()
+            if (cls.isNotBlank() &&
+                !cls.startsWith("android.widget.") &&
+                !cls.startsWith("android.view.") &&
+                !cls.contains("PopupWindow", ignoreCase = true)
+            ) {
+                lastWindowClassName = cls
+            }
+        }
+
         val isSupported = pkg == WeChatScreenParser.PACKAGE_NAME ||
             pkg == AlipayScreenParser.PACKAGE_NAME ||
             EcommerceScreenParser.isSupportedPackage(pkg)
@@ -66,7 +83,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         // Debounce rapid TYPE_WINDOW_CONTENT_CHANGED bursts during screen rendering
         debounceJob?.cancel()
         debounceJob = serviceScope.launch {
-            delay(280L)
+            delay(320L)
             inspectCurrentWindow(pkg)
         }
     }
@@ -76,13 +93,25 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         val texts = mutableListOf<String>()
         collectVisibleTexts(root, texts, depth = 0)
 
+        // Skip redundant re-parsing when the active window text tree hasn't changed
+        val now = System.currentTimeMillis()
+        val windowSig = (pkg.hashCode() * 31) + texts.hashCode()
+        if (windowSig == lastInspectedSignature && now - lastInspectedAtMs < 30_000L) {
+            return
+        }
+        lastInspectedSignature = windowSig
+        lastInspectedAtMs = now
+
         val app = applicationContext as? AutoLedgerApp ?: return
         val settings = app.settingsStore.current()
         if (!settings.autoLedgerEnabled) return
 
+        val isWeChatNonPaymentActivity = pkg == WeChatScreenParser.PACKAGE_NAME &&
+            WECHAT_NON_PAYMENT_ACTIVITIES.any { lastWindowClassName.contains(it, ignoreCase = true) }
+
         val candidate = when {
             pkg == WeChatScreenParser.PACKAGE_NAME -> {
-                if (!settings.listenWechat) null
+                if (!settings.listenWechat || isWeChatChatOnlyActivity(lastWindowClassName)) null
                 else WeChatScreenParser.parse(texts, allowBillDetail = settings.recordBillDetailPage)
             }
 
@@ -104,13 +133,14 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Offline OCR fallback (Android 11+) for WebView/Flutter/Canvas payment screens with sparse Accessibility nodes
+        // Offline OCR fallback (Android 11+) for WebView/Flutter/Canvas payment screens with sparse Accessibility nodes.
+        // Never run silent auto-OCR during WeChat chat/launcher/moments transitions (which briefly have <4 nodes!).
         if (settings.autoOcrFallbackEnabled &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            texts.size < 4
+            !isWeChatNonPaymentActivity &&
+            texts.size in 1..3
         ) {
-            val now = System.currentTimeMillis()
-            if (now - lastAutoOcrMs > 4_000L) {
+            if (now - lastAutoOcrMs > 6_000L) {
                 lastAutoOcrMs = now
                 triggerOcrScreenCapture(
                     sourcePackageHint = pkg,
@@ -119,6 +149,13 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 )
             }
         }
+    }
+
+    private fun isWeChatChatOnlyActivity(className: String): Boolean {
+        return className.contains("ChattingUI", ignoreCase = true) ||
+            className.contains("SnsTimeLineUI", ignoreCase = true) ||
+            className.contains("FTSMainUI", ignoreCase = true) ||
+            className.contains("ContactInfoUI", ignoreCase = true)
     }
 
     fun triggerOcrScreenCapture(
@@ -262,6 +299,9 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     companion object {
         private const val MAX_DEPTH = 22
         private const val MAX_NODES = 240
+        private val WECHAT_NON_PAYMENT_ACTIVITIES = listOf(
+            "LauncherUI", "ChattingUI", "SnsTimeLineUI", "FTSMainUI", "ContactInfoUI", "AlbumPreviewUI"
+        )
 
         @Volatile
         var isRunning: Boolean = false

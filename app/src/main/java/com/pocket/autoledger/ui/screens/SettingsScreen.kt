@@ -477,7 +477,7 @@ private fun AddCategoryDialog(onDismiss: () -> Unit, onConfirm: (String, Transac
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(TransactionType.EXPENSE, TransactionType.INCOME).forEach { t ->
+                    TransactionType.entries.forEach { t ->
                         FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t.label) })
                     }
                 }
@@ -511,7 +511,7 @@ private fun AddRuleDialog(categories: List<CategoryEntity>, onDismiss: () -> Uni
                 }
                 Text("命中后归入分类", fontSize = 12.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    categories.filter { it.type != TransactionType.TRANSFER.name }.forEach { cat ->
+                    categories.forEach { cat ->
                         FilterChip(selected = selectedCat?.id == cat.id, onClick = { selectedCat = cat }, label = { Text(cat.name, fontSize = 11.sp) })
                     }
                 }

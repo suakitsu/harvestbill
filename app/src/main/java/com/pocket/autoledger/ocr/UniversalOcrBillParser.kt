@@ -11,8 +11,8 @@ import com.pocket.autoledger.parser.WeChatScreenParser
 
 /**
  * Universal offline OCR receipt/payment screen parser.
- * Works across ANY Chinese payment screen, mini-program, WebView, bank app, parking QR,
- * or gallery screenshot — even when Accessibility nodes are empty/obfuscated.
+ * Hardened against common OCR visual artifacts (e.g. WeChat transfer checkmark circle
+ * being misread as a leading "4" or "|" glued onto "¥150.00" or "转账").
  */
 object UniversalOcrBillParser {
 
@@ -20,10 +20,22 @@ object UniversalOcrBillParser {
         "猜你喜欢", "为你推荐", "你可能还喜欢", "热卖推荐", "附近好店", "逛一逛", "精选推荐"
     )
 
+    private val CHAT_WINDOW_MARKERS = listOf(
+        "按住 说话", "可按住 转文字", "切换到按住说话", "切换到键盘",
+        "更多功能按钮", "语音输入", "聊天信息", "视频通话", "语音通话"
+    )
+
+    private val DEDICATED_RECEIPT_ANCHORS = listOf(
+        "支付成功", "付款成功", "交易成功", "下单成功", "拼单成功",
+        "缴费成功", "充值成功", "扣款成功", "已存入零钱", "查看零钱",
+        "账单详情", "交易单号", "订单号", "支付方式", "付款方式",
+        "转账时间", "收钱时间", "实付", "实付款"
+    )
+
     private val PAYMENT_CONTEXT_HINTS = listOf(
         "支付成功", "付款成功", "交易成功", "下单成功", "拼单成功", "收款成功",
         "已支付", "已付款", "实付", "实付款", "付款金额", "支付金额", "账单详情",
-        "已存入零钱", "转账成功", "扣款成功", "缴费成功", "充值成功", "已完成"
+        "已存入零钱", "转账成功", "扣款成功", "缴费成功", "充值成功", "已完成", "已收款", "已被接收"
     )
 
     private val PAID_AMOUNT_HINTS = listOf(
@@ -42,15 +54,17 @@ object UniversalOcrBillParser {
     private val NOISE_EXACT = setOf(
         "完成", "已完成", "返回", "关闭", "支付成功", "付款成功", "交易成功", "下单成功", "拼单成功",
         "缴费成功", "充值成功", "扣款成功", "收款成功", "转账成功", "已支付", "已付款",
+        "已收款", "已收钱", "已被接收", "转账", "微信转账", "支付宝转账",
         "账单详情", "查看订单", "订单详情", "返回首页", "返回商家",
         "实付", "实付款", "实付金额", "支付金额", "付款金额", "交易金额", "订单金额", "消费金额", "合计",
         "支付方式", "付款方式", "收款方", "商户", "商家", "商品说明", "商品", "¥", "￥",
-        "微信支付", "支付宝", "京东支付", "美团支付", "抖音支付"
+        "微信支付", "支付宝", "京东支付", "美团支付", "抖音支付", "按住 说话", "可按住 转文字"
     )
 
     private val NOISE_CONTAINS = listOf(
         "优惠", "立减", "满减", "抵扣", "红包", "积分", "京豆", "抽奖", "广告",
-        "单号", "订单号", "时间", "202", "客服", "发票", "评价", "分享", "立即", "查看"
+        "单号", "订单号", "时间", "202", "客服", "发票", "评价", "分享", "立即", "查看",
+        "KB", "MB", ".pdf", ".doc", "转文字", "说话"
     )
 
     fun parse(
@@ -59,40 +73,59 @@ object UniversalOcrBillParser {
         strictPaymentContext: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): BillCandidate? {
-        val lines = ParserUtils.cleanTexts(rawOcrLines)
-        if (lines.isEmpty()) return null
+        val rawCleaned = ParserUtils.cleanTexts(rawOcrLines)
+            .map { normalizeOcrAmountLine(it) }
+            .filter { it.isNotEmpty() }
+        if (rawCleaned.isEmpty()) return null
 
-        // 1. Try specialized parsers first for maximum precision
-        if (sourcePackage == WeChatScreenParser.PACKAGE_NAME || lines.any { it.contains("微信支付") || it.contains("已存入零钱") }) {
-            WeChatScreenParser.parse(lines, allowBillDetail = true, nowMs = nowMs)?.let {
-                return it.copy(source = CaptureSource.OCR)
+        // If auto-OCR fallback runs silently inside a WeChat chat screen, do NOT falsely trigger on old chat bubbles!
+        val isChatScreenshot = rawCleaned.any { l -> CHAT_WINDOW_MARKERS.any { l.contains(it) } }
+        if (strictPaymentContext && isChatScreenshot) return null
+
+        // Even if the chat input bar is scrolled/hidden by keyboard, reject chat transfer bubbles during silent auto-OCR
+        val looksLikeChatTransferBubbleOnly = rawCleaned.any { it == "已被接收" || it == "已收款" || it == "转账" } &&
+            rawCleaned.none { l -> DEDICATED_RECEIPT_ANCHORS.any { l.contains(it) } }
+        if (strictPaymentContext && looksLikeChatTransferBubbleOnly) return null
+
+        // 1. Try specialized parsers first (for non-chat dedicated screens)
+        if (!isChatScreenshot) {
+            if (sourcePackage == WeChatScreenParser.PACKAGE_NAME || rawCleaned.any { it.contains("微信支付") || it.contains("已存入零钱") }) {
+                WeChatScreenParser.parse(rawCleaned, allowBillDetail = true, nowMs = nowMs)?.let {
+                    return it.copy(source = CaptureSource.OCR)
+                }
             }
-        }
-        if (sourcePackage == AlipayScreenParser.PACKAGE_NAME || lines.any { it.contains("支付宝") || it.contains("蚂蚁积分") || it.contains("花呗") }) {
-            AlipayScreenParser.parse(lines, allowBillDetail = true, nowMs = nowMs)?.let {
-                return it.copy(source = CaptureSource.OCR)
+            if (sourcePackage == AlipayScreenParser.PACKAGE_NAME || rawCleaned.any { it.contains("支付宝") || it.contains("蚂蚁积分") || it.contains("花呗") }) {
+                AlipayScreenParser.parse(rawCleaned, allowBillDetail = true, nowMs = nowMs)?.let {
+                    return it.copy(source = CaptureSource.OCR)
+                }
             }
-        }
-        if (EcommerceScreenParser.isSupportedPackage(sourcePackage)) {
-            EcommerceScreenParser.parse(sourcePackage, lines, nowMs = nowMs)?.let {
-                return it.copy(source = CaptureSource.OCR)
+            if (EcommerceScreenParser.isSupportedPackage(sourcePackage)) {
+                EcommerceScreenParser.parse(sourcePackage, rawCleaned, nowMs = nowMs)?.let {
+                    return it.copy(source = CaptureSource.OCR)
+                }
             }
         }
 
-        // 2. Universal OCR fallback for arbitrary apps / mini-programs / gallery screenshots
-        val cutoff = lines.indexOfFirst { l -> FEED_CUTOFF.any { l.contains(it) } }
-        val header = if (cutoff > 0) lines.subList(0, cutoff) else lines.take(40)
+        // 2. Universal OCR parser (including user-initiated gallery/manual OCR of chat transfer screenshots)
+        val cutoff = rawCleaned.indexOfFirst { l -> FEED_CUTOFF.any { l.contains(it) } }
+        val header = if (cutoff > 0) rawCleaned.subList(0, cutoff) else rawCleaned.take(45)
 
         val joined = header.joinToString(" ")
         if (strictPaymentContext && PAYMENT_CONTEXT_HINTS.none { joined.contains(it) }) {
             return null
         }
 
-        val amountCents = extractAmount(header) ?: return null
-        val channel = detectChannel(sourcePackage, joined)
+        // For chat screenshots (e.g. multiple bubbles), prefer the BOTTOM-MOST (most recent) ¥ amount
+        val amountCents = if (isChatScreenshot) {
+            extractLatestBubbleAmount(header)
+        } else {
+            extractAmount(header)
+        } ?: return null
+
+        val channel = detectChannel(sourcePackage, joined, isChatScreenshot)
         val type = detectType(header, joined)
         val method = extractMethod(header)
-        val merchant = extractMerchant(header, channel, method)
+        val merchant = extractMerchant(header, channel, method, isChatScreenshot)
 
         return BillCandidate(
             amountCents = amountCents,
@@ -107,6 +140,31 @@ object UniversalOcrBillParser {
         )
     }
 
+    /**
+     * Fixes OCR misreads where a checkmark circle icon next to "¥150.00" produces "4¥150.00" or "✓ ¥150.00"
+     * or "|转账". Keeps everything clean before parsing.
+     */
+    internal fun normalizeOcrAmountLine(line: String): String {
+        val trimmed = line.trim()
+        // If there is a currency symbol preceded by 1-2 stray icon-misread chars (e.g. "4¥150.00", "✓¥150.00", "O¥150.00")
+        val strayPrefixBeforeYuan = Regex("""^[0-9A-Za-z✓✔√○●|丨\[\]()]{1,2}\s*([¥￥]\s*[0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)""")
+        strayPrefixBeforeYuan.find(trimmed)?.let { m ->
+            return m.groupValues[1]
+        }
+        return ParserUtils.stripOcrArtifacts(trimmed)
+    }
+
+    private fun extractLatestBubbleAmount(lines: List<String>): Long? {
+        for (i in lines.indices.reversed()) {
+            val l = lines[i]
+            if (ParserUtils.isDiscountLine(l)) continue
+            if (l.contains("¥") || l.contains("￥")) {
+                ParserUtils.extractAmountCentsFromLine(l)?.let { return it }
+            }
+        }
+        return extractAmount(lines)
+    }
+
     private fun extractAmount(lines: List<String>): Long? {
         for (i in lines.indices) {
             val l = lines[i]
@@ -119,10 +177,10 @@ object UniversalOcrBillParser {
         return ParserUtils.extractPrimaryAmountCents(lines)?.first
     }
 
-    private fun detectChannel(pkg: String, joined: String): PaymentChannel {
+    private fun detectChannel(pkg: String, joined: String, isChatScreenshot: Boolean): PaymentChannel {
         EcommerceScreenParser.SUPPORTED_PACKAGES[pkg]?.let { return it }
         return when {
-            pkg == WeChatScreenParser.PACKAGE_NAME || joined.contains("微信") || joined.contains("零钱") -> PaymentChannel.WECHAT
+            pkg == WeChatScreenParser.PACKAGE_NAME || isChatScreenshot || joined.contains("微信") || joined.contains("零钱") -> PaymentChannel.WECHAT
             pkg == AlipayScreenParser.PACKAGE_NAME || joined.contains("支付宝") || joined.contains("花呗") || joined.contains("余额宝") -> PaymentChannel.ALIPAY
             joined.contains("京东") || joined.contains("白条") -> PaymentChannel.JD
             joined.contains("淘宝") || joined.contains("天猫") -> PaymentChannel.TAOBAO
@@ -137,7 +195,9 @@ object UniversalOcrBillParser {
     }
 
     private fun detectType(lines: List<String>, joined: String): TransactionType {
-        if (joined.contains("退款成功") || joined.contains("收款成功") || joined.contains("已存入零钱") || joined.contains("已到账")) {
+        if (joined.contains("退款成功") || joined.contains("收款成功") ||
+            joined.contains("已收款") || joined.contains("已存入零钱") || joined.contains("已到账")
+        ) {
             return TransactionType.INCOME
         }
         if (lines.any { it.startsWith("+") && ParserUtils.extractAmountCentsFromLine(it) != null }) {
@@ -159,7 +219,18 @@ object UniversalOcrBillParser {
         return ""
     }
 
-    private fun extractMerchant(lines: List<String>, channel: PaymentChannel, method: String): String {
+    private fun extractMerchant(
+        lines: List<String>,
+        channel: PaymentChannel,
+        method: String,
+        isChatScreenshot: Boolean
+    ): String {
+        if (isChatScreenshot) {
+            // Top bar of WeChat chat usually holds the contact nickname
+            val contact = lines.firstOrNull { isPlausibleMerchant(it, method) }
+            if (contact != null) return "$contact（微信转账）"
+            return "微信转账"
+        }
         val labels = listOf("收款方", "商户全称", "商户", "商家", "店铺", "门店", "商品说明", "商品")
         for (i in lines.indices) {
             val l = lines[i]
@@ -178,7 +249,7 @@ object UniversalOcrBillParser {
     }
 
     private fun isPlausibleMerchant(text: String, method: String): Boolean {
-        val t = text.trim()
+        val t = ParserUtils.stripOcrArtifacts(text)
         if (t.length < 2 || t.length > 36) return false
         if (NOISE_EXACT.contains(t) || t == method) return false
         if (BANK_CARD_REGEX.matches(t) || PAYMENT_METHODS.any { t == it }) return false

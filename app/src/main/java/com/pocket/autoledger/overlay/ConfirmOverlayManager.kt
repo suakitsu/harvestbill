@@ -1,11 +1,11 @@
 package com.pocket.autoledger.overlay
 
+import android.animation.ObjectAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.CountDownTimer
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -13,36 +13,65 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
+import android.view.animation.PathInterpolator
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import com.pocket.autoledger.classifier.ClassificationResult
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.parser.BillCandidate
+import kotlin.math.abs
 
 /**
- * Pure WindowManager frosted-glass floating confirmation card.
+ * Hardware-accelerated frosted-glass top floating confirmation card.
+ *
+ * Smoothness design (60/120Hz Xiaomi HyperOS):
+ * - Starts with FLAG_NOT_FOCUSABLE + FLAG_HARDWARE_ACCELERATED so opening never steals
+ *   window focus or triggers an IME relayout hiccup over WeChat/Alipay.
+ * - Promotes to focusable seamlessly on first tap of Amount / Merchant / Note EditText.
+ * - Uses GPU-accelerated ViewPropertyAnimator (withLayer) for fluid spring-out entrance & exit.
+ * - Uses 60/120fps RenderThread ObjectAnimator(SCALE_X) for the countdown bar (no 10fps ProgressBar jitter).
+ * - Supports 1:1 interactive swipe-up-to-dismiss with velocity tracking.
  */
 class ConfirmOverlayManager(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val inputMethodManager = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
 
-    private var currentView: View? = null
-    private var activeTimer: CountDownTimer? = null
+    private val enterInterpolator = PathInterpolator(0.20f, 0.96f, 0.25f, 1.0f)
+    private val exitInterpolator = PathInterpolator(0.40f, 0.0f, 1.0f, 1.0f)
+
+    private var currentWrapper: View? = null
+    private var currentContainer: View? = null
+    private var progressAnimator: ObjectAnimator? = null
+    private var countdownTickRunnable: Runnable? = null
+    private var isDismissing: Boolean = false
+
+    @Volatile
+    private var activeFingerprint: String? = null
+
+    fun isShowingFingerprint(fingerprint: String): Boolean {
+        return activeFingerprint != null && activeFingerprint == fingerprint && !isDismissing
+    }
 
     fun show(
         candidate: BillCandidate,
         initialClassification: ClassificationResult,
-        categories: List<CategoryEntity>,
+        allCategories: List<CategoryEntity>,
         countdownSeconds: Int,
         onConfirm: (
+            type: TransactionType,
             category: CategoryEntity,
             amountCents: Long,
             merchant: String,
@@ -54,26 +83,71 @@ class ConfirmOverlayManager(private val context: Context) {
         if (!Settings.canDrawOverlays(context)) return
 
         mainHandler.post {
-            dismissInternal()
+            dismissImmediate()
 
-            val selectedCatInitial = categories.firstOrNull { it.id == initialClassification.categoryId }
-                ?: categories.firstOrNull()
+            var selectedType = candidate.type
+            fun categoriesFor(type: TransactionType): List<CategoryEntity> {
+                val matched = allCategories.filter { it.type == type.name }
+                return matched.ifEmpty { allCategories }
+            }
+
+            val initialCats = categoriesFor(selectedType)
+            val selectedCatInitial = initialCats.firstOrNull { it.id == initialClassification.categoryId }
+                ?: initialCats.firstOrNull()
                 ?: return@post
 
             var selectedCategory = selectedCatInitial
             var userChangedCategory = false
+            var isFocusableEnabled = false
+            var countdownPaused = false
+            var actionCommitted = false
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(38)
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+            }
+
+            val wrapper = FrameLayout(context).apply {
+                clipToPadding = false
+                clipChildren = false
+                setPadding(dp(14), dp(8), dp(14), dp(20))
+            }
+
+            fun ensureFocusableAndShowIme(target: EditText) {
+                if (!isFocusableEnabled && currentWrapper === wrapper) {
+                    isFocusableEnabled = true
+                    params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                    runCatching { windowManager.updateViewLayout(wrapper, params) }
+                }
+                target.post {
+                    target.requestFocus()
+                    target.setSelection(target.text?.length ?: 0)
+                    inputMethodManager?.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
 
             val container = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(14), dp(16), dp(14))
+                setPadding(dp(16), dp(13), dp(16), dp(10))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#F5FFFFFF"))
+                    setColor(Color.parseColor("#FCFFFFFF"))
                     cornerRadius = dp(24).toFloat()
                     setStroke(dp(1), Color.parseColor("#DCE7F5"))
                 }
                 elevation = dp(12).toFloat()
             }
 
+            // 1. Header row: Channel badge + countdown label
             val headerRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -102,108 +176,251 @@ class ConfirmOverlayManager(private val context: Context) {
             headerRow.addView(countdownLabel)
             container.addView(headerRow)
 
-            // Amount + Merchant row
-            val infoRow = LinearLayout(context).apply {
+            // Smooth GPU progress track & fill (animated via SCALE_X on RenderThread)
+            val progressFill = View(context).apply {
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#2563EB"))
+                    cornerRadius = dp(2).toFloat()
+                }
+                pivotX = 0f
+            }
+            val progressTrack = FrameLayout(context).apply {
+                visibility = if (countdownSeconds > 0) View.VISIBLE else View.GONE
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#E2E8F0"))
+                    cornerRadius = dp(2).toFloat()
+                }
+                addView(
+                    progressFill,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+
+            fun pauseCountdown() {
+                if (countdownPaused) return
+                countdownPaused = true
+                cancelTimers()
+                countdownLabel.text = "已暂停自动入账"
+                progressFill.animate().alpha(0.35f).setDuration(150L).start()
+            }
+
+            // 2. Segmented Type Switcher (支出 / 收入 / 其他)
+            val typeRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(dp(3), dp(3), dp(3), dp(3))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F1F5F9"))
+                    cornerRadius = dp(12).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            }
+
+            val signPrefix = TextView(context).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                setTypeface(null, Typeface.BOLD)
+            }
+
+            fun makeEditableFieldBg(): GradientDrawable = GradientDrawable().apply {
+                setColor(Color.parseColor("#F8FAFC"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#E2E8F0"))
+            }
+
+            val amountInput = EditText(context).apply {
+                setText(MoneyFormat.centsToYuanString(candidate.amountCents))
+                hint = "0.00"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
+                setTypeface(null, Typeface.BOLD)
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                isSingleLine = true
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = makeEditableFieldBg()
+                setOnTouchListener { v, ev ->
+                    if (ev.action == MotionEvent.ACTION_UP) {
+                        pauseCountdown()
+                        ensureFocusableAndShowIme(v as EditText)
+                    }
+                    false
+                }
+            }
+
+            val merchantInput = EditText(context).apply {
+                setText(candidate.merchant.ifBlank { candidate.channel.label })
+                hint = "商户名称"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#0F172A"))
+                inputType = InputType.TYPE_CLASS_TEXT
+                isSingleLine = true
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = makeEditableFieldBg()
+                setOnTouchListener { v, ev ->
+                    if (ev.action == MotionEvent.ACTION_UP) {
+                        pauseCountdown()
+                        ensureFocusableAndShowIme(v as EditText)
+                    }
+                    false
+                }
+            }
+
+            val chipRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            fun refreshAmountStyle() {
+                val color = when (selectedType) {
+                    TransactionType.EXPENSE -> Color.parseColor("#0F172A")
+                    TransactionType.INCOME -> Color.parseColor("#10B981")
+                    TransactionType.TRANSFER -> Color.parseColor("#64748B")
+                }
+                signPrefix.text = when (selectedType) {
+                    TransactionType.EXPENSE -> "-¥"
+                    TransactionType.INCOME -> "+¥"
+                    TransactionType.TRANSFER -> "¥"
+                }
+                signPrefix.setTextColor(color)
+                amountInput.setTextColor(color)
+            }
+
+            fun rebuildCategoryChips(animate: Boolean) {
+                chipRow.removeAllViews()
+                val cats = categoriesFor(selectedType)
+                if (cats.none { it.id == selectedCategory.id }) {
+                    selectedCategory = cats.first()
+                }
+                val chipBindings = mutableListOf<Triple<CategoryEntity, TextView, GradientDrawable>>()
+                fun highlight() {
+                    val activeColor = when (selectedType) {
+                        TransactionType.INCOME -> Color.parseColor("#10B981")
+                        TransactionType.TRANSFER -> Color.parseColor("#64748B")
+                        TransactionType.EXPENSE -> Color.parseColor("#2563EB")
+                    }
+                    chipBindings.forEach { (cat, tv, bg) ->
+                        val isSelected = cat.id == selectedCategory.id
+                        tv.setTextColor(if (isSelected) Color.WHITE else Color.parseColor("#334155"))
+                        bg.setColor(if (isSelected) activeColor else Color.parseColor("#F1F5F9"))
+                    }
+                }
+                cats.forEach { cat ->
+                    val chipBg = GradientDrawable().apply {
+                        cornerRadius = dp(16).toFloat()
+                    }
+                    val chip = TextView(context).apply {
+                        text = cat.name
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setPadding(dp(12), dp(6), dp(12), dp(6))
+                        background = chipBg
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { rightMargin = dp(6) }
+                        setOnClickListener {
+                            pauseCountdown()
+                            selectedCategory = cat
+                            userChangedCategory = true
+                            highlight()
+                        }
+                    }
+                    chipBindings += Triple(cat, chip, chipBg)
+                    chipRow.addView(chip)
+                }
+                highlight()
+                if (animate) {
+                    chipRow.alpha = 0.35f
+                    chipRow.animate().alpha(1f).setDuration(150L).start()
+                }
+            }
+
+            val typeBindings = mutableListOf<Triple<TransactionType, TextView, GradientDrawable>>()
+            fun refreshTypeTabs() {
+                typeBindings.forEach { (t, tv, bg) ->
+                    val active = t == selectedType
+                    val activeBg = when (t) {
+                        TransactionType.INCOME -> Color.parseColor("#10B981")
+                        TransactionType.TRANSFER -> Color.parseColor("#64748B")
+                        TransactionType.EXPENSE -> Color.parseColor("#2563EB")
+                    }
+                    tv.setTextColor(if (active) Color.WHITE else Color.parseColor("#64748B"))
+                    tv.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+                    bg.setColor(if (active) activeBg else Color.TRANSPARENT)
+                }
+            }
+
+            TransactionType.entries.forEach { t ->
+                val tabBg = GradientDrawable().apply {
+                    cornerRadius = dp(10).toFloat()
+                }
+                val tab = TextView(context).apply {
+                    text = t.label
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(6), 0, dp(6))
+                    background = tabBg
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        pauseCountdown()
+                        if (selectedType != t) {
+                            selectedType = t
+                            userChangedCategory = true
+                            refreshTypeTabs()
+                            refreshAmountStyle()
+                            rebuildCategoryChips(animate = true)
+                        }
+                    }
+                }
+                typeBindings += Triple(t, tab, tabBg)
+                typeRow.addView(tab)
+            }
+            refreshTypeTabs()
+            refreshAmountStyle()
+            container.addView(typeRow)
+
+            // 3. Editable Amount + Editable Merchant Row
+            val editRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(10), 0, dp(8))
             }
 
-            val amountColor = when (candidate.type) {
-                TransactionType.EXPENSE -> Color.parseColor("#0F172A")
-                TransactionType.INCOME -> Color.parseColor("#10B981")
-                TransactionType.TRANSFER -> Color.parseColor("#64748B")
-            }
-
-            val amountText = TextView(context).apply {
-                text = MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(amountColor)
-            }
-
-            val merchantCol = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), 0, 0, 0)
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val merchantText = TextView(context).apply {
-                text = candidate.merchant.ifBlank { candidate.channel.label }
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#0F172A"))
-                maxLines = 1
-            }
-
-            val subMethodText = TextView(context).apply {
-                text = buildString {
-                    append(candidate.type.label)
-                    if (candidate.paymentMethod.isNotBlank()) {
-                        append(" · ").append(candidate.paymentMethod)
-                    }
+            val amountBox = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(8)
                 }
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setTextColor(Color.parseColor("#64748B"))
             }
+            amountBox.addView(signPrefix)
+            amountBox.addView(
+                amountInput,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(4)
+                }
+            )
 
-            merchantCol.addView(merchantText)
-            merchantCol.addView(subMethodText)
-            infoRow.addView(amountText)
-            infoRow.addView(merchantCol)
-            container.addView(infoRow)
+            editRow.addView(amountBox)
+            editRow.addView(
+                merchantInput,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
+            )
+            container.addView(editRow)
 
-            // Horizontal category chip selector
+            // 4. Horizontal category chip selector
             val chipScroll = HorizontalScrollView(context).apply {
                 isHorizontalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
                 setPadding(0, dp(2), 0, dp(8))
             }
-            val chipRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-
-            val chipViews = mutableListOf<Pair<CategoryEntity, TextView>>()
-            fun refreshChips() {
-                chipViews.forEach { (cat, tv) ->
-                    val isSelected = cat.id == selectedCategory.id
-                    tv.setTextColor(if (isSelected) Color.WHITE else Color.parseColor("#334155"))
-                    tv.background = GradientDrawable().apply {
-                        setColor(if (isSelected) Color.parseColor("#2563EB") else Color.parseColor("#F1F5F9"))
-                        cornerRadius = dp(16).toFloat()
-                    }
-                }
-            }
-
-            fun pauseCountdown() {
-                activeTimer?.cancel()
-                activeTimer = null
-                countdownLabel.text = "已暂停自动入账"
-            }
-
-            categories.forEach { cat ->
-                val chip = TextView(context).apply {
-                    text = cat.name
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(dp(12), dp(6), dp(12), dp(6))
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { rightMargin = dp(6) }
-                    setOnClickListener {
-                        pauseCountdown()
-                        selectedCategory = cat
-                        userChangedCategory = (cat.id != selectedCatInitial.id)
-                        refreshChips()
-                    }
-                }
-                chipViews += cat to chip
-                chipRow.addView(chip)
-            }
-            refreshChips()
+            rebuildCategoryChips(animate = false)
             chipScroll.addView(chipRow)
             container.addView(chipScroll)
 
-            // Optional quick note input
+            // 5. Optional quick note input
             val noteInput = EditText(context).apply {
                 hint = "点此补充备注（可选）"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -212,13 +429,13 @@ class ConfirmOverlayManager(private val context: Context) {
                 inputType = InputType.TYPE_CLASS_TEXT
                 isSingleLine = true
                 setPadding(dp(10), dp(6), dp(10), dp(6))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#F8FAFC"))
-                    cornerRadius = dp(10).toFloat()
-                    setStroke(dp(1), Color.parseColor("#E2E8F0"))
-                }
-                setOnFocusChangeListener { _, hasFocus ->
-                    if (hasFocus) pauseCountdown()
+                background = makeEditableFieldBg()
+                setOnTouchListener { v, ev ->
+                    if (ev.action == MotionEvent.ACTION_UP) {
+                        pauseCountdown()
+                        ensureFocusableAndShowIme(v as EditText)
+                    }
+                    false
                 }
             }
             container.addView(
@@ -229,20 +446,41 @@ class ConfirmOverlayManager(private val context: Context) {
                 ).apply { bottomMargin = dp(8) }
             )
 
-            // Countdown progress bar
-            val progressBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-                max = 100
-                progress = if (countdownSeconds > 0) 100 else 0
-                visibility = if (countdownSeconds > 0) View.VISIBLE else View.GONE
-            }
+            // 6. Smooth GPU countdown bar
             container.addView(
-                progressBar,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(4)).apply {
+                progressTrack,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply {
                     bottomMargin = dp(10)
                 }
             )
 
-            // Action buttons
+            fun commitConfirm() {
+                if (actionCommitted) return
+                actionCommitted = true
+                val parsedCents = MoneyFormat.parseYuanToCents(amountInput.text?.toString().orEmpty())
+                    ?: candidate.amountCents
+                val finalMerchant = merchantInput.text?.toString()?.trim().orEmpty()
+                    .ifBlank { candidate.merchant.ifBlank { candidate.channel.label } }
+                val note = noteInput.text?.toString()?.trim().orEmpty()
+                dismissAnimated {
+                    onConfirm(
+                        selectedType,
+                        selectedCategory,
+                        parsedCents,
+                        finalMerchant,
+                        note,
+                        userChangedCategory
+                    )
+                }
+            }
+
+            fun commitIgnore() {
+                if (actionCommitted) return
+                actionCommitted = true
+                dismissAnimated { onIgnore() }
+            }
+
+            // 7. Action buttons
             val actionRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END
@@ -262,10 +500,7 @@ class ConfirmOverlayManager(private val context: Context) {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = dp(8) }
-                setOnClickListener {
-                    dismissInternal()
-                    onIgnore()
-                }
+                setOnClickListener { commitIgnore() }
             }
 
             val saveBtn = TextView(context).apply {
@@ -274,101 +509,222 @@ class ConfirmOverlayManager(private val context: Context) {
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
-                setPadding(dp(20), dp(8), dp(20), dp(8))
+                setPadding(dp(22), dp(8), dp(22), dp(8))
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#2563EB"))
                     cornerRadius = dp(14).toFloat()
                 }
-                setOnClickListener {
-                    val note = noteInput.text?.toString()?.trim().orEmpty()
-                    dismissInternal()
-                    onConfirm(
-                        selectedCategory,
-                        candidate.amountCents,
-                        candidate.merchant,
-                        note,
-                        userChangedCategory
-                    )
-                }
+                setOnClickListener { commitConfirm() }
             }
 
             actionRow.addView(ignoreBtn)
             actionRow.addView(saveBtn)
             container.addView(actionRow)
 
-            // Pause countdown when user touches the card
-            container.setOnTouchListener { _, event ->
-                if (event.action == MotionEvent.ACTION_DOWN) {
-                    pauseCountdown()
+            // 8. Subtle bottom drag grabber pill (signals swipe-up to dismiss)
+            val grabber = View(context).apply {
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#CBD5E1"))
+                    cornerRadius = dp(2).toFloat()
                 }
-                false
             }
-
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = dp(42)
-                horizontalMargin = 0.04f
-            }
-
-            val wrapper = LinearLayout(context).apply {
-                setPadding(dp(14), dp(4), dp(14), dp(4))
+            val grabberHolder = FrameLayout(context).apply {
+                setPadding(0, dp(8), 0, dp(1))
                 addView(
-                    container,
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
+                    grabber,
+                    FrameLayout.LayoutParams(dp(34), dp(3), Gravity.CENTER)
                 )
             }
+            container.addView(grabberHolder)
+
+            // Interactive 1:1 swipe-up-to-dismiss gesture on non-scrolling chrome
+            val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+            var downY = 0f
+            var isDraggingUp = false
+            var velocityTracker: VelocityTracker? = null
+
+            val swipeTouchListener = View.OnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downY = event.rawY
+                        isDraggingUp = false
+                        velocityTracker?.recycle()
+                        velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
+                        pauseCountdown()
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        velocityTracker?.addMovement(event)
+                        val dy = event.rawY - downY
+                        if (!isDraggingUp && dy < -touchSlop) {
+                            isDraggingUp = true
+                        }
+                        if (isDraggingUp) {
+                            val clamped = dy.coerceAtMost(0f)
+                            container.translationY = clamped
+                            container.alpha = (1f + clamped / dp(160)).coerceIn(0.45f, 1f)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val vt = velocityTracker
+                        vt?.computeCurrentVelocity(1000)
+                        val vy = vt?.yVelocity ?: 0f
+                        vt?.recycle()
+                        velocityTracker = null
+
+                        if (isDraggingUp) {
+                            isDraggingUp = false
+                            val moved = container.translationY
+                            if (moved < -dp(42) || vy < -850f) {
+                                commitIgnore()
+                            } else {
+                                container.animate()
+                                    .translationY(0f)
+                                    .alpha(1f)
+                                    .setDuration(200L)
+                                    .setInterpolator(enterInterpolator)
+                                    .start()
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    else -> false
+                }
+            }
+
+            container.setOnTouchListener(swipeTouchListener)
+            headerRow.setOnTouchListener(swipeTouchListener)
+            grabberHolder.setOnTouchListener(swipeTouchListener)
+
+            wrapper.addView(
+                container,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+
+            // Prepare off-screen initial transform for smooth slide-in entrance
+            container.translationY = -dp(92).toFloat()
+            container.alpha = 0f
+            container.scaleX = 0.96f
+            container.scaleY = 0.96f
 
             runCatching {
                 windowManager.addView(wrapper, params)
-                currentView = wrapper
+                currentWrapper = wrapper
+                currentContainer = container
+                activeFingerprint = candidate.fingerprint
+                isDismissing = false
+
+                // Start fluid 120fps RenderThread entrance animation on first frame
+                container.post {
+                    container.animate()
+                        .translationY(0f)
+                        .alpha(1f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(290L)
+                        .setInterpolator(enterInterpolator)
+                        .withLayer()
+                        .start()
+                }
 
                 if (countdownSeconds > 0) {
                     val totalMs = countdownSeconds * 1000L
-                    activeTimer = object : CountDownTimer(totalMs, 100L) {
-                        override fun onTick(millisUntilFinished: Long) {
-                            val sec = ((millisUntilFinished + 900) / 1000).toInt()
-                            countdownLabel.text = "${sec}s 后自动入账"
-                            progressBar.progress = ((millisUntilFinished * 100) / totalMs).toInt()
+                    progressFill.post {
+                        progressFill.pivotX = 0f
+                        progressAnimator = ObjectAnimator.ofFloat(progressFill, View.SCALE_X, 1f, 0f).apply {
+                            duration = totalMs
+                            interpolator = LinearInterpolator()
+                            start()
                         }
+                    }
 
-                        override fun onFinish() {
-                            val note = noteInput.text?.toString()?.trim().orEmpty()
-                            dismissInternal()
-                            onConfirm(
-                                selectedCategory,
-                                candidate.amountCents,
-                                candidate.merchant,
-                                note,
-                                userChangedCategory
-                            )
+                    // Reliable 1Hz wall-clock countdown (independent of Developer Options animator scale)
+                    var remainingSec = countdownSeconds
+                    val tick = object : Runnable {
+                        override fun run() {
+                            if (countdownPaused || isDismissing) return
+                            remainingSec--
+                            if (remainingSec > 0) {
+                                countdownLabel.text = "${remainingSec}s 后自动入账"
+                                mainHandler.postDelayed(this, 1000L)
+                            } else {
+                                commitConfirm()
+                            }
                         }
-                    }.start()
+                    }
+                    countdownTickRunnable = tick
+                    mainHandler.postDelayed(tick, 1000L)
                 }
             }
         }
     }
 
     fun dismiss() {
-        mainHandler.post { dismissInternal() }
+        mainHandler.post { dismissAnimated(null) }
     }
 
-    private fun dismissInternal() {
-        activeTimer?.cancel()
-        activeTimer = null
-        currentView?.let { v ->
+    private fun cancelTimers() {
+        countdownTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        countdownTickRunnable = null
+        progressAnimator?.cancel()
+        progressAnimator = null
+    }
+
+    private fun dismissAnimated(onFinished: (() -> Unit)?) {
+        cancelTimers()
+        val wrapper = currentWrapper
+        val container = currentContainer
+        if (wrapper == null || container == null) {
+            activeFingerprint = null
+            isDismissing = false
+            onFinished?.invoke()
+            return
+        }
+        if (isDismissing) return
+        isDismissing = true
+        activeFingerprint = null
+
+        inputMethodManager?.hideSoftInputFromWindow(wrapper.windowToken, 0)
+
+        container.animate().cancel()
+        container.animate()
+            .translationY(-dp(76).toFloat())
+            .alpha(0f)
+            .scaleX(0.97f)
+            .scaleY(0.97f)
+            .setDuration(190L)
+            .setInterpolator(exitInterpolator)
+            .withLayer()
+            .withEndAction {
+                if (currentWrapper === wrapper) {
+                    runCatching { windowManager.removeView(wrapper) }
+                    currentWrapper = null
+                    currentContainer = null
+                    isDismissing = false
+                }
+                onFinished?.invoke()
+            }
+            .start()
+    }
+
+    private fun dismissImmediate() {
+        cancelTimers()
+        currentContainer?.animate()?.cancel()
+        currentWrapper?.let { v ->
             runCatching { windowManager.removeView(v) }
         }
-        currentView = null
+        currentWrapper = null
+        currentContainer = null
+        activeFingerprint = null
+        isDismissing = false
     }
 
     private fun dp(value: Int): Int =

@@ -29,8 +29,10 @@ object DefaultSeedData {
         CategoryEntity(name = "兼职副业", type = TransactionType.INCOME.name, iconKey = "work", colorHex = 0xFF1565C0, sortOrder = 5),
         CategoryEntity(name = "其他收入", type = TransactionType.INCOME.name, iconKey = "more_horiz", colorHex = 0xFF546E7A, sortOrder = 99),
 
-        // 转账分类
-        CategoryEntity(name = "转账划转", type = TransactionType.TRANSFER.name, iconKey = "swap_horiz", colorHex = 0xFF455A64, sortOrder = 1)
+        // 其他分类（转账/借贷/其他）
+        CategoryEntity(name = "转账划转", type = TransactionType.TRANSFER.name, iconKey = "swap_horiz", colorHex = 0xFF455A64, sortOrder = 1),
+        CategoryEntity(name = "还款借贷", type = TransactionType.TRANSFER.name, iconKey = "payments", colorHex = 0xFF5C6BC0, sortOrder = 2),
+        CategoryEntity(name = "其他记录", type = TransactionType.TRANSFER.name, iconKey = "more_horiz", colorHex = 0xFF78909C, sortOrder = 99)
     )
 
     private val expenseKeywordGroups: Map<String, List<String>> = mapOf(

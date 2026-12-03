@@ -104,4 +104,14 @@ internal object ParserUtils {
             .map { it.trim() }
             .filter { it.isNotEmpty() && it.length <= 120 }
     }
+
+    /**
+     * Strips stray OCR icon artifacts like "|转账", "✓¥150.00", "○美团", "丨星巴克".
+     */
+    fun stripOcrArtifacts(raw: String): String {
+        return raw.trim()
+            .replace(Regex("""^[|丨¦¦Il/\\✓✔√○●◎◇◆□■\[\]()（）•·]+\s*"""), "")
+            .replace(Regex("""\s*[|丨¦]\s*$"""), "")
+            .trim()
+    }
 }

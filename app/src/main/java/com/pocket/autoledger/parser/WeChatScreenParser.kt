@@ -6,11 +6,19 @@ import com.pocket.autoledger.data.model.TransactionType
 
 /**
  * Semantic anchor-based parser for WeChat (com.tencent.mm) payment screens.
- * Does NOT rely on obfuscated viewIds that break on every WeChat release.
+ * Strictly guards against WeChat chat windows so historical transfer/red-packet bubbles
+ * in chat conversations never cause false triggers or misread amounts.
  */
 object WeChatScreenParser {
 
     const val PACKAGE_NAME = "com.tencent.mm"
+
+    // Dedicated chat input bar / panel markers — if present, user is viewing a chat conversation, NOT a payment result page
+    private val CHAT_WINDOW_MARKERS = listOf(
+        "按住 说话", "可按住 转文字", "切换到按住说话", "切换到键盘",
+        "更多功能按钮", "表情", "发送", "语音输入", "聊天信息",
+        "视频通话", "语音通话"
+    )
 
     private val NOISE_EXACT = setOf(
         "完成", "返回", "关闭", "支付成功", "付款成功", "已支付", "交易成功",
@@ -18,14 +26,15 @@ object WeChatScreenParser {
         "摇一摇", "立即领取", "去领取", "已存入零钱", "零钱", "支付方式", "收款方",
         "当前状态", "支付时间", "交易单号", "商户单号", "商品", "商户全称",
         "对订单有疑惑", "账单详情", "全部账单", "常见问题", "微信支付", "¥", "￥",
-        "转账成功", "已收款", "待对方收款", "已转账", "恭喜发财，大吉大利"
+        "转账成功", "已收款", "已收钱", "待对方收款", "已转账", "转账", "微信转账",
+        "已被接收", "恭喜发财，大吉大利", "查看零钱"
     )
 
     private val NOISE_CONTAINS = listOf(
         "优惠", "立减", "抽奖", "金币", "积分", "广告", "关注公众号", "订阅",
         "小程序", "服务通知", "电子发票", "扫码", "客服", "投诉", "单号", "时间",
         "202", "199", "订单", "实付", "原价", "手续费", "分期", "信用", "立即",
-        "点击", "查看", "更多", "免费", "领券", "抵扣"
+        "点击", "查看", "更多", "免费", "领券", "抵扣", "转文字", "说话"
     )
 
     private val PAYMENT_METHOD_KEYWORDS = listOf(
@@ -40,6 +49,10 @@ object WeChatScreenParser {
         val lines = ParserUtils.cleanTexts(rawTexts)
         if (lines.size < 2) return null
 
+        // Never auto-trigger inside a WeChat chat conversation window (prevents old bubbles & OCR icon misreads)
+        val isChatWindow = lines.any { line -> CHAT_WINDOW_MARKERS.any { marker -> line == marker || line.contains(marker) } }
+        if (isChatWindow) return null
+
         // 1. Bill detail page (opt-in to prevent duplicate records while browsing history)
         val isBillDetail = lines.any { it == "当前状态" || it == "交易单号" || it == "商户单号" }
         if (isBillDetail) {
@@ -47,15 +60,19 @@ object WeChatScreenParser {
             return parseBillDetail(lines, nowMs)
         }
 
-        // 2. Payment success page: "支付成功" / "付款成功" + amount + typically "完成" button
+        // 2. Payment success page: "支付成功" / "付款成功" + amount + UI anchor
         val hasPaySuccess = lines.any { it == "支付成功" || it == "付款成功" }
         if (hasPaySuccess) {
             return parsePaymentSuccess(lines, nowMs)
         }
 
-        // 3. Transfer sent (paying small merchant/person via WeChat transfer counts as EXPENSE unless self-withdraw/repay)
+        // 3. Dedicated transfer confirmation page (NOT chat bubble)
         val hasTransferSent = lines.any { it.contains("待对方收款") || it == "转账成功" || it == "已转账" }
         if (hasTransferSent) {
+            val hasDedicatedAnchor = lines.any {
+                it == "完成" || it.contains("转账时间") || it.contains("24小时") || it.contains("零钱")
+            }
+            if (!hasDedicatedAnchor) return null
             val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
             val target = extractMerchantNear(lines, amountPair.second) ?: "微信转账"
             val joined = lines.joinToString(" ")
@@ -73,8 +90,14 @@ object WeChatScreenParser {
             )
         }
 
-        val hasReceived = lines.any { it == "已收款" || it.contains("已存入零钱") }
+        // 4. Dedicated receive / red-packet receipt page (requires receipt-page anchor, never chat bubble)
+        val hasReceived = lines.any { it == "已收款" || it == "已收钱" || it.contains("已存入零钱") }
         if (hasReceived) {
+            val hasReceiptAnchor = lines.any {
+                it.contains("已存入零钱") || it.contains("查看零钱") || it.contains("收钱时间") ||
+                    it.contains("转账时间") || it.contains("大吉大利") || it == "完成"
+            }
+            if (!hasReceiptAnchor) return null
             val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
             val isRedPacket = lines.any { it.contains("红包") || it.contains("大吉大利") }
             val merchant = if (isRedPacket) {
@@ -91,7 +114,7 @@ object WeChatScreenParser {
                 timestamp = nowMs,
                 source = CaptureSource.ACCESSIBILITY,
                 rawSummary = lines.take(8).joinToString(" | "),
-                confidence = 82
+                confidence = 84
             )
         }
 
@@ -99,7 +122,6 @@ object WeChatScreenParser {
     }
 
     private fun parsePaymentSuccess(lines: List<String>, nowMs: Long): BillCandidate? {
-        // Avoid matching chat bubbles that happen to say "支付成功" without payment UI anchors
         val hasUiAnchor = lines.any {
             it == "完成" || it == "返回商家" || it == "支付方式" || it == "收款方" ||
                 it.startsWith("¥") || it.startsWith("￥")
@@ -130,11 +152,11 @@ object WeChatScreenParser {
         val statusVal = extractLabeledValue(lines, listOf("当前状态")) ?: ""
         val isIncome = statusVal.contains("存入零钱") || statusVal.contains("已收钱") ||
             statusVal.contains("退款") || lines.any { it.startsWith("+") && ParserUtils.extractAmountCentsFromLine(it) == amountPair.first }
-        val isTransfer = lines.any { it.contains("转账") } && !isIncome
+        val isInternal = lines.any { it.contains("提现") || it.contains("信用卡还款") } && !isIncome
 
         val type = when {
             isIncome -> TransactionType.INCOME
-            isTransfer -> TransactionType.TRANSFER
+            isInternal -> TransactionType.TRANSFER
             else -> TransactionType.EXPENSE
         }
 
@@ -175,7 +197,6 @@ object WeChatScreenParser {
     }
 
     private fun extractMerchantNear(lines: List<String>, amountIndex: Int): String? {
-        // In WeChat pay success page, merchant name usually appears immediately before or after the amount
         val candidateIndices = listOf(
             amountIndex - 1,
             amountIndex - 2,
@@ -204,7 +225,7 @@ object WeChatScreenParser {
     }
 
     private fun isPlausibleMerchant(text: String): Boolean {
-        val t = text.trim()
+        val t = ParserUtils.stripOcrArtifacts(text)
         if (t.length < 2 || t.length > 40) return false
         if (NOISE_EXACT.contains(t)) return false
         if (ParserUtils.extractAmountCentsFromLine(t) != null) return false

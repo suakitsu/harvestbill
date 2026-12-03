@@ -32,7 +32,10 @@ class BillCaptureCoordinator(
     private val classifier: BillClassifier
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val deduplicator = BillDeduplicator(windowMs = 15_000L)
+    private val deduplicator = BillDeduplicator(
+        windowMs = 20_000L,
+        repeatScreenWindowMs = 120_000L
+    )
     private val overlayManager = ConfirmOverlayManager(context)
 
     fun onCandidateCaptured(candidate: BillCandidate, sourcePackage: String, bypassEnabledCheck: Boolean = false) {
@@ -59,6 +62,11 @@ class BillCaptureCoordinator(
             ) return
             if (candidate.source == CaptureSource.NOTIFICATION && !settings.listenNotifications) return
             if (candidate.type == TransactionType.TRANSFER && !settings.recordTransfers) return
+        }
+
+        // If the floating confirmation popup is already showing for this exact bill fingerprint, don't flicker/re-pop
+        if (overlayManager.isShowingFingerprint(candidate.fingerprint)) {
+            return
         }
 
         val decision = deduplicator.evaluate(
@@ -127,7 +135,7 @@ class BillCaptureCoordinator(
             settings = settings
         )
 
-        val categoriesForType = repository.getCategoriesByType(candidate.type)
+        val allCategories = repository.getAllCategories()
         val canDrawOverlay = Settings.canDrawOverlays(context)
 
         if (settings.recordMode == RecordMode.FLOATING_CONFIRM && canDrawOverlay) {
@@ -135,12 +143,13 @@ class BillCaptureCoordinator(
                 candidate = candidate,
                 sourcePackage = sourcePackage,
                 classification = classification,
-                categories = categoriesForType,
+                allCategories = allCategories,
                 countdownSeconds = settings.overlayCountdownSeconds
             )
         } else {
             saveDirectly(
                 candidate = candidate,
+                finalType = candidate.type,
                 sourcePackage = sourcePackage,
                 categoryId = classification.categoryId,
                 categoryName = classification.categoryName,
@@ -157,18 +166,19 @@ class BillCaptureCoordinator(
         candidate: BillCandidate,
         sourcePackage: String,
         classification: ClassificationResult,
-        categories: List<CategoryEntity>,
+        allCategories: List<CategoryEntity>,
         countdownSeconds: Int
     ) {
         overlayManager.show(
             candidate = candidate,
             initialClassification = classification,
-            categories = categories,
+            allCategories = allCategories,
             countdownSeconds = countdownSeconds,
-            onConfirm = { chosenCat, editedAmountCents, editedMerchant, note, userChangedCategory ->
+            onConfirm = { chosenType, chosenCat, editedAmountCents, editedMerchant, note, userChangedCategory ->
                 scope.launch {
                     saveDirectly(
                         candidate = candidate,
+                        finalType = chosenType,
                         sourcePackage = sourcePackage,
                         categoryId = chosenCat.id,
                         categoryName = chosenCat.name,
@@ -183,7 +193,7 @@ class BillCaptureCoordinator(
                             merchant = editedMerchant,
                             categoryId = chosenCat.id,
                             categoryName = chosenCat.name,
-                            type = candidate.type,
+                            type = chosenType,
                             source = RuleSource.USER_LEARNED
                         )
                     }
@@ -191,6 +201,7 @@ class BillCaptureCoordinator(
             },
             onIgnore = {
                 scope.launch {
+                    deduplicator.markIgnored(candidate)
                     repository.logCapture(
                         source = candidate.source.name,
                         packageName = sourcePackage,
@@ -205,6 +216,7 @@ class BillCaptureCoordinator(
 
     private suspend fun saveDirectly(
         candidate: BillCandidate,
+        finalType: TransactionType,
         sourcePackage: String,
         categoryId: Long,
         categoryName: String,
@@ -216,7 +228,7 @@ class BillCaptureCoordinator(
     ) {
         val entity = TransactionEntity(
             amountCents = amountCents,
-            type = candidate.type.name,
+            type = finalType.name,
             categoryId = categoryId,
             categoryName = categoryName,
             merchant = merchant,
@@ -226,16 +238,17 @@ class BillCaptureCoordinator(
             timestamp = candidate.timestamp,
             captureSource = candidate.source.name,
             rawSummary = candidate.rawSummary,
-            fingerprint = candidate.fingerprint
+            fingerprint = BillCandidate.buildFingerprint(candidate.channel, finalType, amountCents)
         )
         val newId = repository.insertTransaction(entity)
         deduplicator.markSaved(candidate.fingerprint, newId)
+        deduplicator.markSaved(entity.fingerprint, newId)
 
         repository.logCapture(
             source = candidate.source.name,
             packageName = sourcePackage,
             status = CaptureStatus.RECORDED,
-            summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(amountCents, candidate.type)} · $merchant → $categoryName ($classificationTag)",
+            summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(amountCents, finalType)} · $merchant → $categoryName ($classificationTag)",
             rawText = candidate.rawSummary
         )
 
@@ -244,7 +257,7 @@ class BillCaptureCoordinator(
                 context = context,
                 txId = newId,
                 amountCents = amountCents,
-                type = candidate.type,
+                type = finalType,
                 categoryName = categoryName,
                 merchant = merchant,
                 channel = candidate.channel

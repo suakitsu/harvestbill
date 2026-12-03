@@ -27,6 +27,8 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AutoLedgerDatabase? = null
         private val seedMutex = Mutex()
+        @Volatile
+        private var seededCategoriesOnce = false
 
         fun getInstance(context: Context): AutoLedgerDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -40,8 +42,11 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
 
         suspend fun ensureSeeded(db: AutoLedgerDatabase) {
             seedMutex.withLock {
-                if (db.categoryDao().count() == 0) {
+                if (!seededCategoriesOnce || db.categoryDao().count() == 0) {
+                    // Uses OnConflictStrategy.IGNORE on unique(name, type) so newly added system categories
+                    // are seamlessly backfilled on existing installations without overwriting user data.
                     db.categoryDao().insertAll(DefaultSeedData.defaultCategories())
+                    seededCategoriesOnce = true
                 }
                 if (db.merchantRuleDao().count() == 0) {
                     val categories = db.categoryDao().getAll()

@@ -7,7 +7,7 @@ import kotlin.math.roundToLong
 enum class TransactionType(val label: String) {
     EXPENSE("支出"),
     INCOME("收入"),
-    TRANSFER("转账");
+    TRANSFER("其他");
 
     companion object {
         fun fromName(name: String): TransactionType =

@@ -41,6 +41,9 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     fun observeCategoryTotals(type: TransactionType, startMs: Long, endMs: Long): Flow<List<CategoryTotal>> =
         transactionDao.observeCategoryTotals(type.name, startMs, endMs)
 
+    fun observeAllCategoryTotals(startMs: Long, endMs: Long): Flow<List<CategoryTotal>> =
+        transactionDao.observeAllCategoryTotals(startMs, endMs)
+
     fun observeRules(): Flow<List<MerchantRuleEntity>> = ruleDao.observeAll()
 
     fun observeCaptureLogs(): Flow<List<CaptureLogEntity>> = logDao.observeRecent()
