@@ -35,7 +35,7 @@ data class FarmUiState(
 ) {
     val matureCount: Int get() = plots.count { it.isMature }
     val growingCount: Int get() = plots.count { it.crop != null && !it.isMature }
-    val emptyPlotIndex: Int? get() = plots.firstOrNull { it.crop == null }?.plot?.plotIndex
+    val emptyPlotIndex: Int? get() = plots.firstOrNull { it.isUnlocked && it.crop == null }?.plot?.plotIndex
     val inventoryItemCount: Int get() = inventory.sumOf { it.quantity }
     val wishTreeStage: Int get() = FarmCatalog.wishTreeStage(profile.savedTotalCents, profile.wishGoalCents)
     val canSettleYesterday: Boolean
@@ -71,7 +71,14 @@ class FarmViewModel(application: Application) : AndroidViewModel(application) {
     ) { profile, plots, inventory, records, now ->
         val safeProfile = profile ?: FarmProfileEntity()
         val weather = FarmGrowthRules.resolveWeather(safeProfile, now)
-        val evaluatedPlots = plots.map { FarmGrowthRules.evaluatePlot(it, weather, now) }
+        val evaluatedPlots = plots.map {
+            FarmGrowthRules.evaluatePlot(
+                plot = it,
+                weather = weather,
+                nowMs = now,
+                isUnlocked = FarmGrowthRules.isPlotUnlocked(it.plotIndex, safeProfile.unlockedPlots)
+            )
+        }
         FarmUiState(
             profile = safeProfile,
             weather = weather,

@@ -23,7 +23,7 @@ data class FarmProfileEntity(
     val lastZeroSpendDate: String = "",
     val totalHarvestCount: Int = 0,
     val streakDays: Int = 0,
-    val unlockedPlots: Int = 9
+    val unlockedPlots: Int = 4
 ) {
     fun excludedCategorySet(): Set<String> =
         excludedCategoriesCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()

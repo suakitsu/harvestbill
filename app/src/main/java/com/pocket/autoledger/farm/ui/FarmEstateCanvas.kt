@@ -107,9 +107,9 @@ class WorldVfxController {
     val flyingCrops = mutableStateListOf<FlyingCrop>()
     val callouts = mutableStateListOf<FloatingCallout>()
 
-    // Farmer starts cleanly on the spacious south courtyard path
+    // Farmer starts cleanly on the spacious south courtyard path outside the 5x5 garden
     var farmerTargetCol by mutableFloatStateOf(7.0f)
-    var farmerTargetRow by mutableFloatStateOf(9.4f)
+    var farmerTargetRow by mutableFloatStateOf(10.6f)
 
     fun sendFarmerToIso(col: Float, row: Float) {
         farmerTargetCol = col.coerceIn(-4f, 18f)
@@ -133,8 +133,8 @@ class WorldVfxController {
     }
 
     fun spawnFlyingCropToBarn(wx: Float, wy: Float, crop: CropDef) {
-        // Barn sits at iso (12.5, 7.0) elevated to roof level
-        val barnCenter = isoToWorld(12.5f, 7.0f)
+        // Barn sits at iso (13.5, 7.0) elevated to roof level
+        val barnCenter = isoToWorld(13.5f, 7.0f)
         flyingCrops += FlyingCrop(
             sx = wx,
             sy = wy - 18f,
@@ -200,65 +200,48 @@ private data class IsoBuildingHit(
     val maxRow: Float
 )
 
-// Spacious 16x16 estate landmark hitboxes with generous open meadow between zones!
+// Spacious 18x18 estate landmark hitboxes surrounding the central 5x5 expandable farm garden!
 private val ISO_BUILDINGS = listOf(
-    IsoBuildingHit(FarmBuildingType.FARMHOUSE, 1.5f, 3.6f, 1.4f, 2.8f),
-    IsoBuildingHit(FarmBuildingType.WISH_TREE, 8.3f, 9.8f, 1.3f, 2.8f),
-    IsoBuildingHit(FarmBuildingType.BARN, 11.4f, 13.7f, 4.4f, 7.8f),
-    IsoBuildingHit(FarmBuildingType.MARKET, 3.5f, 5.7f, 12.4f, 13.8f),
-    IsoBuildingHit(FarmBuildingType.WEED_WELL, 9.4f, 10.8f, 12.4f, 13.8f)
+    IsoBuildingHit(FarmBuildingType.FARMHOUSE, 1.5f, 3.6f, 0.4f, 1.8f),
+    IsoBuildingHit(FarmBuildingType.WISH_TREE, 9.3f, 10.8f, 0.3f, 1.8f),
+    IsoBuildingHit(FarmBuildingType.BARN, 12.4f, 14.7f, 4.4f, 7.8f),
+    IsoBuildingHit(FarmBuildingType.MARKET, 3.5f, 5.7f, 13.4f, 14.8f),
+    IsoBuildingHit(FarmBuildingType.WEED_WELL, 9.4f, 10.8f, 13.4f, 14.8f)
 )
 
-// Clean airy footpath network linking all spacious estate zones without dead-ends:
-// North Avenue (row 3, cols 2..9) -> North Garden Walk (col 7, rows 3..5)
-// East Barn Lane (row 7, cols 9..11) -> Barn (12,7)
-// South Walk (col 7, rows 9..14 crossing Bridge at 7,11) -> South Riverside Lane (row 14, cols 4..10)
-private fun isEstatePath(col: Int, row: Int): Boolean {
-    if (row == FarmAssetAtlas.RIVER_ROW) return false
-    val northAve = row == 3 && col in 2..9
-    val northWalk = col == 7 && row in 3..5
-    val eastBarnLane = row == 7 && col in 9..11
-    val southWalk = col == 7 && row in 9..14
-    val southLane = row == 14 && col in 4..10
-    return northAve || northWalk || eastBarnLane || southWalk || southLane
-}
-
-private fun isPathConnector(col: Int, row: Int): Boolean =
-    isEstatePath(col, row) || (col == 7 && row == FarmAssetAtlas.RIVER_ROW)
-
-// Curated, uncrowded framing groves (10 tasteful trees around the estate outskirts — airy & breathable!)
+// Curated, uncrowded framing groves around the spacious 5x5 estate outskirts
 private val SCENIC_TREES: Map<Pair<Int, Int>, Int> = mapOf(
-    (0 to 1) to 2,
-    (5 to 1) to 10,
-    (11 to 1) to 11,
-    (0 to 6) to 10,
-    (1 to 10) to 2,
-    (14 to 4) to 3,
-    (14 to 9) to 12,
-    (2 to 13) to 11,
-    (12 to 13) to 10,
-    (8 to 15) to 0
+    (0 to 0) to 2,
+    (5 to 0) to 10,
+    (12 to 0) to 11,
+    (-1 to 6) to 10,
+    (0 to 10) to 2,
+    (15 to 4) to 3,
+    (15 to 9) to 12,
+    (2 to 14) to 11,
+    (12 to 14) to 10,
+    (8 to 16) to 0
 )
 
-// Tasteful wildflower accent spots (10 gentle clusters instead of cluttering every tile)
+// Tasteful wildflower accent spots
 private val WILDFLOWER_SPOTS: List<Triple<Float, Float, Int>> = listOf(
-    Triple(4.4f, 2.2f, 0),
-    Triple(8.0f, 2.1f, 1),
-    Triple(10.2f, 2.4f, 2),
-    Triple(3.6f, 5.4f, 3),
-    Triple(2.4f, 8.6f, 0),
-    Triple(10.6f, 5.4f, 1),
-    Triple(10.5f, 8.8f, 2),
-    Triple(5.4f, 10.2f, 0),
-    Triple(9.2f, 10.2f, 3),
-    Triple(8.4f, 12.6f, 1)
+    Triple(4.4f, 1.4f, 0),
+    Triple(8.4f, 1.3f, 1),
+    Triple(11.3f, 1.6f, 2),
+    Triple(2.6f, 5.2f, 3),
+    Triple(1.6f, 9.2f, 0),
+    Triple(11.4f, 4.8f, 1),
+    Triple(11.4f, 9.4f, 2),
+    Triple(5.2f, 11.1f, 0),
+    Triple(9.4f, 11.1f, 3),
+    Triple(8.4f, 13.6f, 1)
 )
 
 // 3 cozy wooden lantern posts (Farmhouse courtyard, Wooden Bridge, Wishing Well)
 private val LANTERN_POSTS: List<Pair<Float, Float>> = listOf(
-    3.6f to 3.4f,
-    7.6f to 10.4f,
-    9.4f to 13.4f
+    3.6f to 2.7f,
+    7.6f to 11.3f,
+    9.4f to 14.3f
 )
 
 /**
@@ -283,16 +266,16 @@ fun FarmEstateCanvas(
     val haptic = LocalHapticFeedback.current
 
     val farmerCol = remember { mutableFloatStateOf(7.0f) }
-    val farmerRow = remember { mutableFloatStateOf(9.4f) }
+    val farmerRow = remember { mutableFloatStateOf(10.6f) }
     val farmerFacingRight = remember { mutableStateOf(true) }
     val farmerMoving = remember { mutableStateOf(false) }
 
     // 2 plump wandering chickens + 1 peaceful cow grazing in the spacious west meadow
     val critters = remember {
         listOf(
-            IsoCritter(false, 5.2f, 3.5f, 6.2f, 3.8f, 4.4f, 6.4f, 3.2f, 4.3f),
-            IsoCritter(false, 10.4f, 8.4f, 11.2f, 9.2f, 9.8f, 11.5f, 8.2f, 9.8f),
-            IsoCritter(true, 2.8f, 7.4f, 3.5f, 8.1f, 2.0f, 3.8f, 6.6f, 8.8f)
+            IsoCritter(false, 5.0f, 2.8f, 6.2f, 3.1f, 4.4f, 6.4f, 2.5f, 3.4f),
+            IsoCritter(false, 11.2f, 8.6f, 12.0f, 9.4f, 10.8f, 12.2f, 8.3f, 9.8f),
+            IsoCritter(true, 1.9f, 7.4f, 2.6f, 8.1f, 1.1f, 2.9f, 6.5f, 8.9f)
         )
     }
 
@@ -366,9 +349,9 @@ fun FarmEstateCanvas(
     val lastSwipedPlot = remember { mutableStateOf(-1) }
 
     fun baseScale(size: Size): Float {
-        if (size.width <= 0f) return 0.82f
-        // Airy, relaxed scale (~1380 world px across) with generous room to pan and explore the full-domain countryside!
-        return (size.width / 1380f).coerceIn(0.42f, 1.85f)
+        if (size.width <= 0f) return 0.78f
+        // Airy framing showing the full 5x5 fenced garden with its glowing 2x2 center + surrounding landmarks!
+        return (size.width / 1540f).coerceIn(0.40f, 1.85f)
     }
 
     fun worldToScreen(wx: Float, wy: Float, size: Size, cam: EstateCameraState): Offset {
@@ -400,11 +383,13 @@ fun FarmEstateCanvas(
         val row = floor(rowF + 0.5f).toInt()
         val sc = FarmAssetAtlas.FARM_START_COL
         val sr = FarmAssetAtlas.FARM_START_ROW
-        if (col in sc..(sc + 2) && row in sr..(sr + 2)) {
-            val idx = (row - sr) * 3 + (col - sc)
+        val dim = FarmAssetAtlas.FARM_GRID_DIM
+        if (col in sc until (sc + dim) && row in sr until (sr + dim)) {
+            val idx = (row - sr) * dim + (col - sc)
             if (idx != lastSwipedPlot.value) {
                 lastSwipedPlot.value = idx
                 val ps = currentPlots.value.firstOrNull { it.plot.plotIndex == idx } ?: return
+                if (!ps.isUnlocked) return
                 val centerW = isoToWorld(col.toFloat(), row.toFloat())
                 vfx.sendFarmerToIso(col.toFloat() + 0.35f, row.toFloat() + 0.55f)
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -450,15 +435,20 @@ fun FarmEstateCanvas(
                     val row = floor(rowF + 0.5f).toInt()
                     val sc = FarmAssetAtlas.FARM_START_COL
                     val sr = FarmAssetAtlas.FARM_START_ROW
+                    val dim = FarmAssetAtlas.FARM_GRID_DIM
 
-                    if (col in sc..(sc + 2) && row in sr..(sr + 2)) {
-                        val idx = (row - sr) * 3 + (col - sc)
+                    if (col in sc until (sc + dim) && row in sr until (sr + dim)) {
+                        val idx = (row - sr) * dim + (col - sc)
                         val ps = currentPlots.value.firstOrNull { it.plot.plotIndex == idx }
                         if (ps != null) {
                             val centerW = isoToWorld(col.toFloat(), row.toFloat())
                             vfx.sendFarmerToIso(col.toFloat() + 0.35f, row.toFloat() + 0.55f)
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onPlotInteracted(ps, centerW)
+                            if (!ps.isUnlocked) {
+                                vfx.spawnCallout(centerW.x, centerW.y - 36f, "待开垦地块 · 后续玩法解锁", android.graphics.Color.rgb(100, 116, 139))
+                            } else {
+                                onPlotInteracted(ps, centerW)
+                            }
                             return@detectTapGestures
                         }
                     }
@@ -553,15 +543,14 @@ fun FarmEstateCanvas(
             }
         }
 
-        // 1b. Silky-smooth continuous isometric village footpath network (zero cross-bars, zero broken junctions!)
+        // 1b. Silky-smooth continuous isometric village footpath network around the 5x5 garden
         val roadSegments = listOf(
-            (2.0f to 3.0f) to (9.0f to 3.0f),   // North Avenue: Farmhouse <-> North Walk <-> Wish Tree
-            (7.0f to 3.0f) to (7.0f to 5.4f),   // North Garden approach
-            (8.6f to 7.0f) to (11.8f to 7.0f),  // East Barn Lane
-            (7.0f to 8.6f) to (7.0f to 14.0f),  // South Walk straight across the Wooden Bridge
-            (4.0f to 14.0f) to (10.0f to 14.0f) // South Riverside Lane: Market <-> Bridge <-> Wishing Well
+            (2.0f to 2.4f) to (10.0f to 2.4f),  // North Avenue: Farmhouse <-> North Walk <-> Wish Tree
+            (7.0f to 2.4f) to (7.0f to 4.4f),   // North Garden approach
+            (9.6f to 7.0f) to (12.8f to 7.0f),  // East Barn Lane
+            (7.0f to 9.6f) to (7.0f to 15.0f),  // South Walk straight across the Wooden Bridge at (7,12)
+            (4.0f to 15.0f) to (10.0f to 15.0f) // South Riverside Lane: Market <-> Bridge <-> Wishing Well
         )
-        // Outer soft grass-edge shadow trim -> Warm sandy border -> Bright sunlit ochre road center!
         roadSegments.forEach { (a, b) ->
             val sA = isoToWorld(a.first, a.second).let { worldToScreen(it.x, it.y, size, cam) }
             val sB = isoToWorld(b.first, b.second).let { worldToScreen(it.x, it.y, size, cam) }
@@ -577,11 +566,10 @@ fun FarmEstateCanvas(
             val sB = isoToWorld(b.first, b.second).let { worldToScreen(it.x, it.y, size, cam) }
             drawLine(Color(0xFFEDC694), sA, sB, strokeWidth = 42f * sc, cap = StrokeCap.Round)
         }
-        // Subtle warm stepping pebbles scattered delicately along the smooth footpaths
         listOf(
-            3.2f to 3.0f, 5.4f to 3.0f, 8.1f to 3.0f,
-            7.0f to 4.2f, 10.2f to 7.0f, 7.0f to 9.8f,
-            7.0f to 12.6f, 5.5f to 14.0f, 8.6f to 14.0f
+            3.3f to 2.4f, 5.6f to 2.4f, 8.8f to 2.4f,
+            7.0f to 3.4f, 11.2f to 7.0f, 7.0f to 10.6f,
+            7.0f to 13.6f, 5.5f to 15.0f, 8.6f to 15.0f
         ).forEachIndexed { idx, (pc, pr) ->
             val pW = isoToWorld(pc, pr)
             val pS = worldToScreen(pW.x + (if (idx % 2 == 0) 8f else -9f), pW.y + 3f, size, cam)
@@ -633,7 +621,7 @@ fun FarmEstateCanvas(
         // 2a. Curated estate perimeter trees + sparse natural countryside groves across infinite outer world
         for (r in visMinRow..visMaxRow) {
             for (c in visMinCol..visMaxCol) {
-                val inCore = c in 0..15 && r in 0..15
+                val inCore = c in -1..16 && r in 0..16
                 val treeType = if (inCore) {
                     SCENIC_TREES[c to r]
                 } else if (r != FarmAssetAtlas.RIVER_ROW) {
@@ -668,53 +656,56 @@ fun FarmEstateCanvas(
 
         // Subtle mossy stones near Wish Tree & Wishing Well
         listOf(
-            Triple(10, 2, atlas.rocksGrassN),
-            Triple(11, 13, atlas.rocksGrassE)
+            Triple(11, 1, atlas.rocksGrassN),
+            Triple(11, 14, atlas.rocksGrassE)
         ).forEach { (rc, rr, bmp) ->
             drawList += (rc + rr + 0.05f) to { drawIsoTile(bmp, rc, rr, z = 1) }
         }
 
-        // 2b. Cozy Wooden Fence Courtyard around 3x3 Garden (cols 5..9, rows 5..9) with 3 open path gates!
-        val fenceItems = listOf(
-            Triple(5, 5, atlas.fenceCornerN),
-            Triple(9, 5, atlas.fenceCornerE),
-            Triple(9, 9, atlas.fenceCornerS),
-            Triple(5, 9, atlas.fenceCornerW),
-            Triple(6, 5, atlas.fenceWoodE),
-            Triple(8, 5, atlas.fenceWoodE), // North gate open at (7,5)
-            Triple(6, 9, atlas.fenceWoodE),
-            Triple(8, 9, atlas.fenceWoodE), // South gate open at (7,9)
-            Triple(5, 6, atlas.fenceWoodN),
-            Triple(5, 7, atlas.fenceWoodN),
-            Triple(5, 8, atlas.fenceWoodN),
-            Triple(9, 6, atlas.fenceWoodN),
-            Triple(9, 8, atlas.fenceWoodN)  // East gate open at (9,7)
+        // 2b. Spacious Wooden Fence Courtyard around the 5x5 Garden (cols 4..10, rows 4..10) with 3 open path gates!
+        val fenceItems = mutableListOf(
+            Triple(4, 4, atlas.fenceCornerN),
+            Triple(10, 4, atlas.fenceCornerE),
+            Triple(10, 10, atlas.fenceCornerS),
+            Triple(4, 10, atlas.fenceCornerW)
         )
+        for (fc in 5..9) {
+            if (fc != 7) {
+                fenceItems += Triple(fc, 4, atlas.fenceWoodE)  // North rail, open gate at (7,4)
+                fenceItems += Triple(fc, 10, atlas.fenceWoodE) // South rail, open gate at (7,10)
+            }
+        }
+        for (fr in 5..9) {
+            fenceItems += Triple(4, fr, atlas.fenceWoodN)      // West rail
+            if (fr != 7) {
+                fenceItems += Triple(10, fr, atlas.fenceWoodN) // East rail, open Barn gate at (10,7)
+            }
+        }
         fenceItems.forEach { (fc, fr, bmp) ->
             drawList += (fc + fr + 0.08f) to { drawIsoTile(bmp, fc, fr, z = 1) }
         }
 
-        // 2c. Hero Building 1: Colorful 2-Story Storybook Farmhouse (cols 2..3, row 2) + Balcony + Smoke
-        drawList += (2 + 2 + 0.25f) to {
-            drawIsoTile(atlas.buildingWindowsBeigeS, 2, 2, z = 1)
-            drawIsoTile(atlas.buildingStackBeigeE, 2, 2, z = 2)
-            drawIsoTile(atlas.balconyWoodE, 2, 2, z = 2)
-            drawIsoTile(atlas.roofGablePurpleN, 2, 2, z = 3)
+        // 2c. Hero Building 1: Colorful 2-Story Storybook Farmhouse (cols 2..3, row 1) + Balcony + Smoke
+        drawList += (2 + 1 + 0.25f) to {
+            drawIsoTile(atlas.buildingWindowsBeigeS, 2, 1, z = 1)
+            drawIsoTile(atlas.buildingStackBeigeE, 2, 1, z = 2)
+            drawIsoTile(atlas.balconyWoodE, 2, 1, z = 2)
+            drawIsoTile(atlas.roofGablePurpleN, 2, 1, z = 3)
             if (isNightMode) {
-                val w1 = isoToWorld(2.0f, 2.0f)
+                val w1 = isoToWorld(2.0f, 1.0f)
                 val s1 = worldToScreen(w1.x - 16f, w1.y - 105f, size, cam)
                 drawCircle(Brush.radialGradient(listOf(Color(0x99FFB347), Color.Transparent), s1, 64f * sc), 64f * sc, s1)
             }
         }
-        drawList += (3 + 2 + 0.25f) to {
-            drawIsoTile(atlas.buildingDoorBeigeE, 3, 2, z = 1)
-            drawIsoTile(atlas.roofGableGreenN, 3, 2, z = 2)
+        drawList += (3 + 1 + 0.25f) to {
+            drawIsoTile(atlas.buildingDoorBeigeE, 3, 1, z = 1)
+            drawIsoTile(atlas.roofGableGreenN, 3, 1, z = 2)
             if (isNightMode) {
-                val w2 = isoToWorld(3.0f, 2.0f)
+                val w2 = isoToWorld(3.0f, 1.0f)
                 val s2 = worldToScreen(w2.x - 8f, w2.y - 55f, size, cam)
                 drawCircle(Brush.radialGradient(listOf(Color(0xAAFFB347), Color.Transparent), s2, 68f * sc), 68f * sc, s2)
             }
-            val roofTop = isoToWorld(2.2f, 1.9f)
+            val roofTop = isoToWorld(2.2f, 0.9f)
             for (sIdx in 0 until 3) {
                 val p = ((t * 0.42f + sIdx * 0.33f) % 1f)
                 val smPos = worldToScreen(roofTop.x + sin(t * 2f + sIdx) * 16f, roofTop.y - 310f - p * 95f, size, cam)
@@ -722,15 +713,15 @@ fun FarmEstateCanvas(
             }
             if (state.canSettleYesterday || state.canClaimZeroSpendToday) {
                 val bob = sin(t * 5f) * 8f
-                val front = isoToWorld(3.0f, 2.2f)
+                val front = isoToWorld(3.0f, 1.2f)
                 val badgePos = worldToScreen(front.x, front.y - 255f + bob, size, cam)
                 drawDiegeticBadge(badgePos, Color(0xFF10B981), Color(0xFFFEF3C7), sc)
             }
         }
 
-        // 2d. Hero Building 2: Serene 5-Stage Wish Tree Sanctuary (col 9, row 2 -> spacious open hillside!)
-        drawList += (9 + 2 + 0.28f) to {
-            val baseW = isoToWorld(9.0f, 2.0f)
+        // 2d. Hero Building 2: Serene 5-Stage Wish Tree Sanctuary (col 10, row 1)
+        drawList += (10 + 1 + 0.28f) to {
+            val baseW = isoToWorld(10.0f, 1.0f)
             val baseS = worldToScreen(baseW.x, baseW.y + 12f, size, cam)
             drawCelWishTree(
                 stageIndex = state.wishTreeStage,
@@ -740,62 +731,62 @@ fun FarmEstateCanvas(
             )
         }
 
-        // 2e. Hero Building 3: Tall Rotating Windmill Silo (12,5) + Wheat (12..13, 6) + Rustic Barn (12..13, 7)
-        drawList += (12 + 5 + 0.25f) to {
-            drawIsoTile(atlas.castleTowerBaseN, 12, 5, z = 1)
-            drawIsoTile(atlas.castleTowerTopN, 12, 5, z = 2)
-            drawIsoTile(atlas.roofPointGreenN, 12, 5, z = 3)
-            val hubW = isoToWorld(12.0f, 5.0f)
+        // 2e. Hero Building 3: Tall Rotating Windmill Silo (13,5) + Wheat (13..14, 6) + Rustic Barn (13..14, 7)
+        drawList += (13 + 5 + 0.25f) to {
+            drawIsoTile(atlas.castleTowerBaseN, 13, 5, z = 1)
+            drawIsoTile(atlas.castleTowerTopN, 13, 5, z = 2)
+            drawIsoTile(atlas.roofPointGreenN, 13, 5, z = 3)
+            val hubW = isoToWorld(13.0f, 5.0f)
             val hubS = worldToScreen(hubW.x - 40f, hubW.y - 252f, size, cam)
             drawCelWindmillSails(hubS, 1.85f * sc, t * 0.72f)
         }
-        drawList += (12 + 7 + 0.25f) to {
-            drawIsoTile(atlas.buildingDoorBarnE, 12, 7, z = 1)
-            drawIsoTile(atlas.roofRoundBrownN, 12, 7, z = 2)
+        drawList += (13 + 7 + 0.25f) to {
+            drawIsoTile(atlas.buildingDoorBarnE, 13, 7, z = 1)
+            drawIsoTile(atlas.roofRoundBrownN, 13, 7, z = 2)
             if (isNightMode) {
-                val bw = isoToWorld(12.0f, 7.0f)
+                val bw = isoToWorld(13.0f, 7.0f)
                 val bs = worldToScreen(bw.x - 10f, bw.y - 52f, size, cam)
                 drawCircle(Brush.radialGradient(listOf(Color(0x99FFB347), Color.Transparent), bs, 64f * sc), 64f * sc, bs)
             }
         }
-        drawList += (13 + 7 + 0.25f) to {
-            drawIsoTile(atlas.buildingWindowBarnE, 13, 7, z = 1)
-            drawIsoTile(atlas.roofRoundBrownN, 13, 7, z = 2)
+        drawList += (14 + 7 + 0.25f) to {
+            drawIsoTile(atlas.buildingWindowBarnE, 14, 7, z = 1)
+            drawIsoTile(atlas.roofRoundBrownN, 14, 7, z = 2)
             if (state.inventoryItemCount > 0) {
                 val bob = sin(t * 4.6f) * 8f
-                val bCenter = isoToWorld(12.5f, 7.0f)
+                val bCenter = isoToWorld(13.5f, 7.0f)
                 val badgePos = worldToScreen(bCenter.x, bCenter.y - 255f + bob, size, cam)
                 drawDiegeticBadge(badgePos, Color(0xFFF59E0B), Color(0xFFFEF3C7), sc)
             }
         }
-        drawList += (12 + 6 + 0.10f) to { drawIsoTile(atlas.furrowWheatE, 12, 6, z = 1) }
         drawList += (13 + 6 + 0.10f) to { drawIsoTile(atlas.furrowWheatE, 13, 6, z = 1) }
-        drawList += (12.4f + 8.3f) to {
-            val hW = isoToWorld(12.4f, 8.3f)
+        drawList += (14 + 6 + 0.10f) to { drawIsoTile(atlas.furrowWheatE, 14, 6, z = 1) }
+        drawList += (13.4f + 8.3f) to {
+            val hW = isoToWorld(13.4f, 8.3f)
             drawCelHayBales(worldToScreen(hW.x, hW.y, size, cam), 2.05f * sc)
         }
-        drawList += (13.2f + 5.8f) to {
-            val scW = isoToWorld(13.2f, 5.8f)
+        drawList += (14.2f + 5.8f) to {
+            val scW = isoToWorld(14.2f, 5.8f)
             drawCelScarecrow(worldToScreen(scW.x, scW.y, size, cam), 1.9f * sc, t)
         }
 
-        // 2f. Hero Building 4: Riverside Farmers' Market Stall (cols 4..5, row 13) + Produce Baskets
-        drawList += (4 + 13 + 0.25f) to {
-            drawIsoTile(atlas.structureHighN, 4, 13, z = 1)
-            val basketW = isoToWorld(4.05f, 13.12f)
+        // 2f. Hero Building 4: Riverside Farmers' Market Stall (cols 4..5, row 14) + Produce Baskets
+        drawList += (4 + 14 + 0.25f) to {
+            drawIsoTile(atlas.structureHighN, 4, 14, z = 1)
+            val basketW = isoToWorld(4.05f, 14.12f)
             drawCelMarketBaskets(worldToScreen(basketW.x, basketW.y - 6f, size, cam), 2.15f * sc)
-            drawIsoTile(atlas.roofSlantGreenN, 4, 13, z = 2)
+            drawIsoTile(atlas.roofSlantGreenN, 4, 14, z = 2)
         }
-        drawList += (5 + 13 + 0.25f) to {
-            drawIsoTile(atlas.structureArchE, 5, 13, z = 1)
-            val basketW = isoToWorld(5.05f, 13.12f)
+        drawList += (5 + 14 + 0.25f) to {
+            drawIsoTile(atlas.structureArchE, 5, 14, z = 1)
+            val basketW = isoToWorld(5.05f, 14.12f)
             drawCelMarketBaskets(worldToScreen(basketW.x, basketW.y - 6f, size, cam), 2.15f * sc)
-            drawIsoTile(atlas.roofSlantPurpleN, 5, 13, z = 2)
+            drawIsoTile(atlas.roofSlantPurpleN, 5, 14, z = 2)
         }
 
-        // 2g. Hero Building 5: Mossy Stone Wishing Well (col 10, row 13)
-        drawList += (10 + 13 + 0.25f) to {
-            drawIsoTile(atlas.wellS, 10, 13, z = 1)
+        // 2g. Hero Building 5: Mossy Stone Wishing Well (col 10, row 14)
+        drawList += (10 + 14 + 0.25f) to {
+            drawIsoTile(atlas.wellS, 10, 14, z = 1)
         }
 
         // 2h. Cozy Wooden Lantern Posts along the paths & bridge
@@ -806,78 +797,76 @@ fun FarmEstateCanvas(
             }
         }
 
-        // 2i. Central 3x3 Interactive Farm Plots (cols 5..7, rows 5..7)
+        // 2i. Central 5x5 Expandable Farm Plots (cols 5..9, rows 5..9; center 2x2 unlocked by default!)
+        val dim = FarmAssetAtlas.FARM_GRID_DIM
         state.plots.forEach { ps ->
             val idx = ps.plot.plotIndex
-            val gc = FarmAssetAtlas.FARM_START_COL + (idx % 3)
-            val gr = FarmAssetAtlas.FARM_START_ROW + (idx / 3)
+            if (idx !in 0 until (dim * dim)) return@forEach
+            val gc = FarmAssetAtlas.FARM_START_COL + (idx % dim)
+            val gr = FarmAssetAtlas.FARM_START_ROW + (idx / dim)
             val depth = gc + gr + 0.12f
 
             drawList += depth to {
-                val soil = PlotSoilType.fromName(ps.plot.soilType)
-                drawIsoTile(atlas.furrowE, gc, gr, z = 1)
-
                 val centerW = isoToWorld(gc.toFloat(), gr.toFloat())
                 val centerS = worldToScreen(centerW.x, centerW.y, size, cam)
 
-                if (ps.isWateredRecently || soil != PlotSoilType.NORMAL) {
-                    val rx = 74f * sc
-                    val ry = 34f * sc
-                    val diamond = Path().apply {
-                        moveTo(centerS.x, centerS.y - ry)
-                        lineTo(centerS.x + rx, centerS.y)
-                        lineTo(centerS.x, centerS.y + ry)
-                        lineTo(centerS.x - rx, centerS.y)
-                        close()
-                    }
-                    val alpha = if (ps.isWateredRecently) 0.28f else 0.16f
-                    drawPath(diamond, Color(0xFF2D1608).copy(alpha = alpha))
-                }
-
-                val crop = ps.crop
-                if (crop != null) {
-                    val sway = if (ps.isMature) sin(t * 2.5f + idx) * 2.2f else 0f
-                    val isGolden = ps.effectiveContractStatus == ContractStatus.GOLDEN || soil != PlotSoilType.NORMAL
-                    drawCelCrop(
-                        cropId = crop.id,
-                        stageIndex = ps.stageIndex,
-                        baseCenter = Offset(centerS.x, centerS.y + 8f * sc),
-                        unit = 2.6f * sc,
-                        sway = sway,
-                        isGolden = isGolden
+                if (!ps.isUnlocked) {
+                    // Charming uncultivated fallow plot with wooden survey stakes & subtle lock badge
+                    drawCelLockedPlot(centerS, sc, seed = idx)
+                } else {
+                    val soil = PlotSoilType.fromName(ps.plot.soilType)
+                    // Lush 2.5D Raised Timber-Framed Garden Bed with sculpted tilled furrows!
+                    drawCelGardenPlot(
+                        centerScreen = centerS,
+                        sc = sc,
+                        isFertileOrGreenhouse = soil != PlotSoilType.NORMAL,
+                        isWatered = ps.isWateredRecently
                     )
-                    if (ps.isMature) {
-                        val bob = sin(t * 4.8f + idx) * 6f
-                        val starPos = worldToScreen(centerW.x, centerW.y - 100f + bob, size, cam)
-                        drawDiegeticBadge(
-                            center = starPos,
-                            accent = if (isGolden) Color(0xFFD97706) else Color(0xFF10B981),
-                            bg = Color(0xFFFEF9C3),
-                            sc = sc * 0.80f
-                        )
-                    } else if (!ps.isWateredRecently) {
-                        // Delicate diegetic shimmering water-need glints instead of stark 2D HUD badge!
-                        val pulse = 0.45f + 0.55f * abs(sin(t * 2.8f + idx))
-                        val gPos = worldToScreen(centerW.x + 28f, centerW.y - 18f, size, cam)
-                        drawCircle(Color(0xFF38BDF8).copy(alpha = 0.35f * pulse), 12f * sc, gPos)
-                        drawCircle(Color(0xFFBAE6FD).copy(alpha = 0.85f * pulse), 5f * sc, gPos)
-                    }
-                }
 
-                if (soil == PlotSoilType.GREENHOUSE) {
-                    val hw = 78f * sc
-                    val dome = Path().apply {
-                        moveTo(centerS.x - hw, centerS.y + 6f * sc)
-                        cubicTo(
-                            centerS.x - hw, centerS.y - 110f * sc,
-                            centerS.x + hw, centerS.y - 110f * sc,
-                            centerS.x + hw, centerS.y + 6f * sc
+                    val crop = ps.crop
+                    if (crop != null) {
+                        val sway = if (ps.isMature) sin(t * 2.5f + idx) * 2.2f else 0f
+                        val isGolden = ps.effectiveContractStatus == ContractStatus.GOLDEN || soil != PlotSoilType.NORMAL
+                        drawCelCrop(
+                            cropId = crop.id,
+                            stageIndex = ps.stageIndex,
+                            baseCenter = Offset(centerS.x, centerS.y - 4f * sc),
+                            unit = 2.55f * sc,
+                            sway = sway,
+                            isGolden = isGolden
                         )
-                        quadraticTo(centerS.x, centerS.y + 34f * sc, centerS.x - hw, centerS.y + 6f * sc)
-                        close()
+                        if (ps.isMature) {
+                            val bob = sin(t * 4.8f + idx) * 6f
+                            val starPos = worldToScreen(centerW.x, centerW.y - 108f + bob, size, cam)
+                            drawDiegeticBadge(
+                                center = starPos,
+                                accent = if (isGolden) Color(0xFFD97706) else Color(0xFF10B981),
+                                bg = Color(0xFFFEF9C3),
+                                sc = sc * 0.80f
+                            )
+                        } else if (!ps.isWateredRecently) {
+                            val pulse = 0.45f + 0.55f * abs(sin(t * 2.8f + idx))
+                            val gPos = worldToScreen(centerW.x + 28f, centerW.y - 26f, size, cam)
+                            drawCircle(Color(0xFF38BDF8).copy(alpha = 0.35f * pulse), 11f * sc, gPos)
+                            drawCircle(Color(0xFFBAE6FD).copy(alpha = 0.85f * pulse), 4.8f * sc, gPos)
+                        }
                     }
-                    drawPath(dome, Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color(0x28BAE6FD))))
-                    drawPath(dome, Color(0xCCFFFFFF), style = Stroke((3.2f * sc).coerceAtLeast(1.5f)))
+
+                    if (soil == PlotSoilType.GREENHOUSE) {
+                        val hw = 78f * sc
+                        val dome = Path().apply {
+                            moveTo(centerS.x - hw, centerS.y - 4f * sc)
+                            cubicTo(
+                                centerS.x - hw, centerS.y - 118f * sc,
+                                centerS.x + hw, centerS.y - 118f * sc,
+                                centerS.x + hw, centerS.y - 4f * sc
+                            )
+                            quadraticTo(centerS.x, centerS.y + 24f * sc, centerS.x - hw, centerS.y - 4f * sc)
+                            close()
+                        }
+                        drawPath(dome, Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color(0x28BAE6FD))))
+                        drawPath(dome, Color(0xCCFFFFFF), style = Stroke((3.2f * sc).coerceAtLeast(1.5f)))
+                    }
                 }
             }
         }

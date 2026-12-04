@@ -173,33 +173,32 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                     db.merchantRuleDao().insertAllIgnore(DefaultSeedData.buildDefaultRules(categories))
                 }
                 if (db.farmProfileDao().getProfile() == null) {
-                    db.farmProfileDao().insertIgnore(FarmProfileEntity())
+                    db.farmProfileDao().insertIgnore(FarmProfileEntity(unlockedPlots = 4))
                 }
-                if (db.farmPlotDao().count() == 0) {
+                val plotCount = db.farmPlotDao().count()
+                if (plotCount == 0) {
                     val now = System.currentTimeMillis()
-                    val starterPlots = List(9) { idx ->
+                    // 5x5 farm grid (25 plots); center 2x2 (indices 6, 7, 11, 12) unlocked by default
+                    val starterPlots = List(25) { idx ->
                         when (idx) {
-                            // 1 starter mature carrot ready to harvest right away for instant delight
-                            0 -> FarmPlotEntity(
-                                plotIndex = 0,
+                            6 -> FarmPlotEntity(
+                                plotIndex = 6,
                                 cropId = "carrot",
                                 plantedAtMs = now - 4 * 3_600_000L,
                                 wateredAtMs = now - 2 * 3_600_000L,
                                 soilType = PlotSoilType.NORMAL.name,
                                 contractStatus = ContractStatus.NONE.name
                             )
-                            // 1 starter active saving-contract strawberry growing nicely
-                            1 -> FarmPlotEntity(
-                                plotIndex = 1,
+                            7 -> FarmPlotEntity(
+                                plotIndex = 7,
                                 cropId = "strawberry",
                                 plantedAtMs = now - 3 * 3_600_000L,
                                 wateredAtMs = now - 3_600_000L,
                                 soilType = PlotSoilType.NORMAL.name,
                                 contractStatus = ContractStatus.ACTIVE.name
                             )
-                            // 1 starter tall corn halfway grown
-                            2 -> FarmPlotEntity(
-                                plotIndex = 2,
+                            11 -> FarmPlotEntity(
+                                plotIndex = 11,
                                 cropId = "corn",
                                 plantedAtMs = now - 4 * 3_600_000L,
                                 wateredAtMs = now - 2 * 3_600_000L,
@@ -210,6 +209,23 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                         }
                     }
                     db.farmPlotDao().insertAllIgnore(starterPlots)
+                } else if (plotCount < 25) {
+                    // Seamless upgrade from legacy 3x3 (9 plots) to 5x5 (25 plots) with default 2x2 unlocked
+                    db.farmPlotDao().insertAllIgnore(List(25) { idx -> FarmPlotEntity(plotIndex = idx) })
+                    val existing = db.farmPlotDao().getAll().associateBy { it.plotIndex }
+                    // Move legacy starter crops on (0,1,2) into the new default 2x2 center (6,7,11) if empty
+                    listOf(0 to 6, 1 to 7, 2 to 11).forEach { (oldIdx, newIdx) ->
+                        val oldPlot = existing[oldIdx]
+                        val newPlot = existing[newIdx]
+                        if (oldPlot != null && oldPlot.cropId != null && (newPlot == null || newPlot.cropId == null)) {
+                            db.farmPlotDao().upsert(oldPlot.copy(plotIndex = newIdx))
+                            db.farmPlotDao().upsert(FarmPlotEntity(plotIndex = oldIdx))
+                        }
+                    }
+                    val profile = db.farmProfileDao().getProfile()
+                    if (profile != null && profile.unlockedPlots == 9) {
+                        db.farmProfileDao().update(profile.copy(unlockedPlots = 4))
+                    }
                 }
             }
         }

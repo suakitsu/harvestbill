@@ -900,3 +900,201 @@ fun DrawScope.drawCelIsoBridge(
     drawPath(frontRail, InkOutline, style = Stroke(9.2f * sc, cap = StrokeCap.Round))
     drawPath(frontRail, Color(0xFFC88A52), style = Stroke(5.0f * sc, cap = StrokeCap.Round))
 }
+
+/**
+ * Custom 2.5D Isometric Raised Timber-Framed Garden Bed with sculpted tilled soil furrows
+ * (replaces narrow Sketch Town furrow strip with a lush, tactile Hay-Day / Townscaper planter bed).
+ */
+fun DrawScope.drawCelGardenPlot(
+    centerScreen: Offset,
+    sc: Float,
+    isFertileOrGreenhouse: Boolean,
+    isWatered: Boolean
+) {
+    val colVec = Offset(FarmAssetAtlas.ISO_DX * sc, FarmAssetAtlas.ISO_DY * sc)
+    val rowVec = Offset(-FarmAssetAtlas.ISO_DX * sc, FarmAssetAtlas.ISO_DY * sc)
+    val sw = (2.2f * sc).coerceAtLeast(1.2f)
+    val half = 0.43f
+    val inner = 0.355f
+    val wallH = 12f * sc
+
+    fun pt(dc: Float, dr: Float, lift: Float = 0f): Offset = Offset(
+        centerScreen.x + colVec.x * dc + rowVec.x * dr,
+        centerScreen.y + colVec.y * dc + rowVec.y * dr - lift
+    )
+
+    val topN = pt(-half, -half, wallH)
+    val topE = pt(half, -half, wallH)
+    val topS = pt(half, half, wallH)
+    val topW = pt(-half, half, wallH)
+    val botE = pt(half, -half, 0f)
+    val botS = pt(half, half, 0f)
+    val botW = pt(-half, half, 0f)
+
+    // Soft ground ambient occlusion shadow right beneath the raised timber bed
+    val shadow = Path().apply {
+        val sh = half + 0.04f
+        val sN = pt(-sh, -sh, -2f * sc)
+        val sE = pt(sh, -sh, -2f * sc)
+        val sS = pt(sh, sh, -2f * sc)
+        val sW = pt(-sh, sh, -2f * sc)
+        moveTo(sN.x, sN.y); lineTo(sE.x, sE.y); lineTo(sS.x, sS.y); lineTo(sW.x, sW.y); close()
+    }
+    drawPath(shadow, Color(0x281E293B))
+
+    // 3D front-left (SW) & front-right (SE) timber side walls
+    val rimLight = if (isFertileOrGreenhouse) Color(0xFFB37448) else Color(0xFFD89E63)
+    val wallLeftCol = if (isFertileOrGreenhouse) Color(0xFF7D4B2B) else Color(0xFFB37640)
+    val wallRightCol = if (isFertileOrGreenhouse) Color(0xFF60371E) else Color(0xFF935B2D)
+
+    val leftWall = Path().apply {
+        moveTo(topW.x, topW.y); lineTo(topS.x, topS.y); lineTo(botS.x, botS.y); lineTo(botW.x, botW.y); close()
+    }
+    drawPath(leftWall, wallLeftCol)
+    drawPath(leftWall, InkOutline, style = Stroke(sw * 0.9f, join = StrokeJoin.Round))
+
+    val rightWall = Path().apply {
+        moveTo(topS.x, topS.y); lineTo(topE.x, topE.y); lineTo(botE.x, botE.y); lineTo(botS.x, botS.y); close()
+    }
+    drawPath(rightWall, wallRightCol)
+    drawPath(rightWall, InkOutline, style = Stroke(sw * 0.9f, join = StrokeJoin.Round))
+
+    // Top bevelled timber frame diamond
+    val topFrame = Path().apply {
+        moveTo(topN.x, topN.y); lineTo(topE.x, topE.y); lineTo(topS.x, topS.y); lineTo(topW.x, topW.y); close()
+    }
+    drawPath(topFrame, rimLight)
+    drawPath(topFrame, InkOutline, style = Stroke(sw, join = StrokeJoin.Round))
+
+    // Rich tilled soil bed interior
+    val inN = pt(-inner, -inner, wallH)
+    val inE = pt(inner, -inner, wallH)
+    val inS = pt(inner, inner, wallH)
+    val inW = pt(-inner, inner, wallH)
+    val soilBase = when {
+        isFertileOrGreenhouse && isWatered -> Color(0xFF3E2212)
+        isFertileOrGreenhouse -> Color(0xFF56311B)
+        isWatered -> Color(0xFF6A3D21)
+        else -> Color(0xFF9E643D)
+    }
+    val ridgeHi = when {
+        isFertileOrGreenhouse && isWatered -> Color(0xFF54301B)
+        isFertileOrGreenhouse -> Color(0xFF6F4226)
+        isWatered -> Color(0xFF834E2D)
+        else -> Color(0xFFB77B50)
+    }
+    val grooveDark = when {
+        isFertileOrGreenhouse -> Color(0xFF2D170B)
+        isWatered -> Color(0xFF472713)
+        else -> Color(0xFF744425)
+    }
+
+    val soilPoly = Path().apply {
+        moveTo(inN.x, inN.y); lineTo(inE.x, inE.y); lineTo(inS.x, inS.y); lineTo(inW.x, inW.y); close()
+    }
+    drawPath(soilPoly, soilBase)
+
+    // 3 sculpted parallel isometric soil furrows (running NW <-> SE along +col)
+    for (k in -1..1) {
+        val dr = k * 0.21f
+        val rA = pt(-inner + 0.05f, dr, wallH + 1.5f * sc)
+        val rB = pt(inner - 0.05f, dr, wallH + 1.5f * sc)
+        drawLine(ridgeHi, rA, rB, strokeWidth = 8.5f * sc, cap = StrokeCap.Round)
+        val gA = pt(-inner + 0.05f, dr + 0.07f, wallH)
+        val gB = pt(inner - 0.05f, dr + 0.07f, wallH)
+        drawLine(grooveDark, gA, gB, strokeWidth = 2.8f * sc, cap = StrokeCap.Round)
+    }
+    drawPath(soilPoly, Color(0xFF5B341B), style = Stroke(sw * 0.72f, join = StrokeJoin.Round))
+
+    // 4 cute bevelled wooden corner pegs
+    val pegCol = if (isFertileOrGreenhouse) Color(0xFFC98A58) else Color(0xFFE7B67D)
+    listOf(topN, topE, topS, topW).forEach { peg ->
+        drawCircle(InkOutline, 4.6f * sc, peg)
+        drawCircle(pegCol, 3.2f * sc, peg)
+    }
+
+    // Subtle rich golden-emerald nutrient flecks on Fertile/Greenhouse soil
+    if (isFertileOrGreenhouse) {
+        listOf(-0.14f to -0.10f, 0.16f to 0.08f, -0.05f to 0.16f).forEach { (fc, fr) ->
+            drawCircle(Color(0x99FDE047), 2.4f * sc, pt(fc, fr, wallH + 1f * sc))
+        }
+    }
+}
+
+/**
+ * Calm, inviting uncultivated / locked meadow plot reserved for future 5x5 expansion gameplay:
+ * soft sage fallow patch, 4 tiny wooden survey stakes, dashed rope border, and subtle lock medallion.
+ */
+fun DrawScope.drawCelLockedPlot(
+    centerScreen: Offset,
+    sc: Float,
+    seed: Int
+) {
+    val colVec = Offset(FarmAssetAtlas.ISO_DX * sc, FarmAssetAtlas.ISO_DY * sc)
+    val rowVec = Offset(-FarmAssetAtlas.ISO_DX * sc, FarmAssetAtlas.ISO_DY * sc)
+    val sw = (1.9f * sc).coerceAtLeast(1.0f)
+    val half = 0.41f
+
+    fun pt(dc: Float, dr: Float, lift: Float = 0f): Offset = Offset(
+        centerScreen.x + colVec.x * dc + rowVec.x * dr,
+        centerScreen.y + colVec.y * dc + rowVec.y * dr - lift
+    )
+
+    val pN = pt(-half, -half)
+    val pE = pt(half, -half)
+    val pS = pt(half, half)
+    val pW = pt(-half, half)
+
+    // Soft muted uncultivated fallow grass diamond
+    val fallow = Path().apply {
+        moveTo(pN.x, pN.y); lineTo(pE.x, pE.y); lineTo(pS.x, pS.y); lineTo(pW.x, pW.y); close()
+    }
+    drawPath(fallow, Color(0xFF97C950))
+    drawPath(
+        fallow,
+        Color(0x807A8B45),
+        style = Stroke(
+            width = (2.2f * sc).coerceAtLeast(1.1f),
+            pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(10f * sc, 8f * sc), 0f)
+        )
+    )
+
+    // Tiny wild grass tuft / pebble detail so uncultivated plots feel natural
+    val tuftOff = if (seed % 2 == 0) pt(-0.16f, 0.12f) else pt(0.16f, -0.10f)
+    drawOval(Color(0xFF7BB340), Offset(tuftOff.x - 8f * sc, tuftOff.y - 3.5f * sc), Size(16f * sc, 7f * sc))
+    if (seed % 3 == 0) {
+        val fl = pt(0.15f, 0.14f)
+        drawCircle(Color(0xDDFFFBEB), 2.8f * sc, fl)
+        drawCircle(Color(0xFFFBBF24), 1.2f * sc, fl)
+    }
+
+    // 4 tiny wooden survey corner stakes
+    listOf(pN, pE, pS, pW).forEach { stake ->
+        val top = Offset(stake.x, stake.y - 10f * sc)
+        drawLine(InkOutline, stake, top, strokeWidth = 5.4f * sc, cap = StrokeCap.Round)
+        drawLine(Color(0xFFA67449), stake, top, strokeWidth = 3.0f * sc, cap = StrokeCap.Round)
+    }
+
+    // Delicate wooden padlock badge in center signaling future unlockable plot
+    val c = centerScreen
+    drawCircle(Color(0x221E293B), 13.5f * sc, Offset(c.x, c.y + 2f * sc))
+    drawCircle(Color(0xCCF5EFE6), 12.5f * sc, c)
+    drawCircle(Color(0x998C6D4F), 12.5f * sc, c, style = Stroke(sw * 0.8f))
+    // Padlock shackle arc + body
+    drawArc(
+        color = Color(0xFF7C5C3E),
+        startAngle = 180f,
+        sweepAngle = 180f,
+        useCenter = false,
+        topLeft = Offset(c.x - 4.2f * sc, c.y - 7.5f * sc),
+        size = Size(8.4f * sc, 7.5f * sc),
+        style = Stroke(2.2f * sc, cap = StrokeCap.Round)
+    )
+    drawRoundRect(
+        color = Color(0xFF9C7248),
+        topLeft = Offset(c.x - 5.8f * sc, c.y - 3.0f * sc),
+        size = Size(11.6f * sc, 8.8f * sc),
+        cornerRadius = CornerRadius(2.4f * sc, 2.4f * sc)
+    )
+    drawCircle(Color(0xFFFFFBEB), 1.4f * sc, Offset(c.x, c.y + 1.2f * sc))
+}

@@ -123,4 +123,17 @@ class FarmGrowthAndEconomyTest {
         val profile = FarmProfileEntity(excludedCategoriesCsv = " 居家水电 , 医疗健康, , 教育学习 ")
         assertEquals(setOf("居家水电", "医疗健康", "教育学习"), profile.excludedCategorySet())
     }
+
+    @Test
+    fun farmGrid5x5_defaultUnlocksCenter2x2Only() {
+        assertEquals(25, FarmGrowthRules.UNLOCK_ORDER.size)
+        assertEquals((0 until 25).toSet(), FarmGrowthRules.UNLOCK_ORDER.toSet())
+
+        val defaultUnlocked = (0 until 25).filter { FarmGrowthRules.isPlotUnlocked(it, FarmGrowthRules.DEFAULT_UNLOCKED_PLOTS) }
+        assertEquals(listOf(6, 7, 11, 12), defaultUnlocked)
+        assertEquals(4, defaultUnlocked.size)
+
+        val fullUnlocked = (0 until 25).filter { FarmGrowthRules.isPlotUnlocked(it, 25) }
+        assertEquals(25, fullUnlocked.size)
+    }
 }

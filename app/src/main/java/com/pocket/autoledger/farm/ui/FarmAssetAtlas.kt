@@ -58,10 +58,11 @@ class FarmAssetAtlas(
         const val ISO_DY = 50f
         const val ISO_DZ = 110f
 
-        const val GRID_SIZE = 16
-        const val FARM_START_COL = 6
-        const val FARM_START_ROW = 6
-        const val RIVER_ROW = 11
+        const val GRID_SIZE = 18
+        const val FARM_START_COL = 5
+        const val FARM_START_ROW = 5
+        const val FARM_GRID_DIM = 5
+        const val RIVER_ROW = 12
 
         fun load(context: Context): FarmAssetAtlas {
             val res = context.resources

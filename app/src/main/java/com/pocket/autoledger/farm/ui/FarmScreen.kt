@@ -119,6 +119,7 @@ fun FarmScreen(
             onCameraChange = { camera = it },
             onPlotInteracted = { ps, worldPos ->
                 showQuickWeedPopover = false
+                if (!ps.isUnlocked) return@FarmEstateCanvas
                 when (toolMode) {
                     FarmToolMode.WATER -> {
                         if (ps.crop != null && !ps.isMature && state.profile.dew > 0) {
@@ -425,8 +426,9 @@ fun FarmScreen(
                                             val targetIdx = pendingSeedPlotIndex
                                             if (targetIdx != null) {
                                                 farmViewModel.plantCrop(targetIdx, crop.id)
-                                                val gc = FarmAssetAtlas.FARM_START_COL + (targetIdx % 3)
-                                                val gr = FarmAssetAtlas.FARM_START_ROW + (targetIdx / 3)
+                                                val dim = FarmAssetAtlas.FARM_GRID_DIM
+                                                val gc = FarmAssetAtlas.FARM_START_COL + (targetIdx % dim)
+                                                val gr = FarmAssetAtlas.FARM_START_ROW + (targetIdx / dim)
                                                 val wp = isoToWorld(gc.toFloat(), gr.toFloat())
                                                 vfx.spawnSplash(wp.x, wp.y, Color(0xFF10B981), 10)
                                                 vfx.spawnCallout(wp.x, wp.y - 36f, "种下 ${crop.name}", android.graphics.Color.rgb(4, 120, 87))

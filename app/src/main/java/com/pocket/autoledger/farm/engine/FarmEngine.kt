@@ -32,7 +32,8 @@ data class PlotGrowthState(
     val isMature: Boolean,
     val remainingMinutes: Int,
     val isWateredRecently: Boolean,
-    val effectiveContractStatus: ContractStatus
+    val effectiveContractStatus: ContractStatus,
+    val isUnlocked: Boolean = true
 )
 
 data class FarmActionResult(
@@ -63,10 +64,30 @@ object FarmGrowthRules {
     const val FERTILE_UPGRADE_COST = 55
     const val GREENHOUSE_UPGRADE_COST = 95
 
+    const val FARM_GRID_DIM = 5
+    const val FARM_TOTAL_PLOTS = 25
+    const val DEFAULT_UNLOCKED_PLOTS = 4 // Center 2x2 unlocked by default; remaining 21 unlock via future progression
+
+    /**
+     * Outward ring unlock order for the 5x5 farm grid (indices 0..24):
+     * First 4 = center 2x2 (6, 7, 11, 12); next 5 expand to 3x3; remaining 16 expand to full 5x5.
+     */
+    val UNLOCK_ORDER: List<Int> = listOf(
+        6, 7, 11, 12,
+        8, 13, 18, 17, 16,
+        1, 2, 3, 5, 10, 15, 21, 22, 23, 19, 14, 9, 0, 4, 20, 24
+    )
+
+    fun isPlotUnlocked(plotIndex: Int, unlockedCount: Int): Boolean {
+        val rank = UNLOCK_ORDER.indexOf(plotIndex)
+        return rank in 0 until unlockedCount.coerceIn(0, FARM_TOTAL_PLOTS)
+    }
+
     fun evaluatePlot(
         plot: FarmPlotEntity,
         weather: FarmWeather,
-        nowMs: Long
+        nowMs: Long,
+        isUnlocked: Boolean = true
     ): PlotGrowthState {
         val crop = FarmCatalog.findCrop(plot.cropId)
             ?: return PlotGrowthState(
@@ -77,7 +98,8 @@ object FarmGrowthRules {
                 isMature = false,
                 remainingMinutes = 0,
                 isWateredRecently = false,
-                effectiveContractStatus = ContractStatus.NONE
+                effectiveContractStatus = ContractStatus.NONE,
+                isUnlocked = isUnlocked
             )
 
         val soil = PlotSoilType.fromName(plot.soilType)
@@ -116,7 +138,8 @@ object FarmGrowthRules {
             isMature = isMature,
             remainingMinutes = remainingMinutes,
             isWateredRecently = wateredRecently,
-            effectiveContractStatus = effectiveStatus
+            effectiveContractStatus = effectiveStatus,
+            isUnlocked = isUnlocked
         )
     }
 
@@ -538,6 +561,9 @@ class FarmEngine(
         return mutex.withLock {
             val profile = ensureReady()
             val plot = plotDao.getByIndex(plotIndex) ?: return@withLock FarmActionResult(false, "地块不存在")
+            if (!FarmGrowthRules.isPlotUnlocked(plotIndex, profile.unlockedPlots)) {
+                return@withLock FarmActionResult(false, "该地块尚未开垦，后续玩法解锁")
+            }
             if (plot.cropId != null) return@withLock FarmActionResult(false, "该地块已种植作物")
             if (profile.coins < crop.seedCostCoins) {
                 return@withLock FarmActionResult(false, "丰收币不足（需要 ${crop.seedCostCoins} 币）")
@@ -568,6 +594,9 @@ class FarmEngine(
         return mutex.withLock {
             val profile = ensureReady()
             val plot = plotDao.getByIndex(plotIndex) ?: return@withLock FarmActionResult(false, "地块不存在")
+            if (!FarmGrowthRules.isPlotUnlocked(plotIndex, profile.unlockedPlots)) {
+                return@withLock FarmActionResult(false, "该地块尚未开垦，后续玩法解锁")
+            }
             if (plot.cropId == null) return@withLock FarmActionResult(false, "空地无需浇水")
             val weather = FarmGrowthRules.resolveWeather(profile, nowMs)
             val state = FarmGrowthRules.evaluatePlot(plot, weather, nowMs)
@@ -735,6 +764,9 @@ class FarmEngine(
         return mutex.withLock {
             val profile = ensureReady()
             val plot = plotDao.getByIndex(plotIndex) ?: return@withLock FarmActionResult(false, "地块不存在")
+            if (!FarmGrowthRules.isPlotUnlocked(plotIndex, profile.unlockedPlots)) {
+                return@withLock FarmActionResult(false, "该地块尚未开垦，后续玩法解锁")
+            }
             val currentSoil = PlotSoilType.fromName(plot.soilType)
             val (nextSoil, cost) = when (currentSoil) {
                 PlotSoilType.NORMAL -> PlotSoilType.FERTILE to FarmGrowthRules.FERTILE_UPGRADE_COST
