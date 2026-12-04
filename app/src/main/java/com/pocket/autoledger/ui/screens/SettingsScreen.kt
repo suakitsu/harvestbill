@@ -403,7 +403,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         )
                     }
                     Text(
-                        text = "农场像素素材致谢：OpenGameArt LPC Farming / Crops / Fruit Trees / Cottage / Medieval Decorations（Daniel Eddeland, bluecarrot16, Joshua Taylor, cynicmusic · CC-BY-SA 3.0 / GPL 3.0）。",
+                        text = "农场 2.5D 等距建筑与景观素材致谢：Kenney — Sketch Town & Sketch Town Expansion（CC0 1.0 Public Domain）。",
                         fontSize = 11.sp,
                         color = InkSecondary,
                         lineHeight = 16.sp

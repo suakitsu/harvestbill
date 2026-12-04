@@ -51,6 +51,6 @@
 
 ## 开源美术素材致谢
 
-丰收农场 2.5D 庄园像素素材来自 OpenGameArt **Liberated Pixel Cup (LPC)** 开源社区（遵循 `CC-BY-SA 3.0` / `GPL 3.0` / 部分 `CC0`）：
-- `[LPC] Farming tilesets` — Daniel Eddeland (`daneeklu`)
-- `[LPC] Crops` & `[LPC] Fruit Trees` & `[LPC] Thatched-roof Cottage` & `[LPC] Medieval Village Decorations` & `[LPC] Terrains` — `bluecarrot16`、Joshua Taylor、`cynicmusic` 等社区创作者
+丰收农场 2.5D 等距庄园建筑与景观素材来自 **Kenney** 开源素材库（遵循 `CC0 1.0 Universal` 公共领域协议）：
+- [Kenney — Sketch Town](https://kenney.nl/assets/sketch-town) & [Sketch Town Expansion](https://kenney.nl/assets/sketch-town-expansion)（CC0 1.0）
+- 配套赛璐璐描边作物、心愿果树、风车帆叶、木桥、Q 版小农夫与农场动物为本项目原生矢量绘制
