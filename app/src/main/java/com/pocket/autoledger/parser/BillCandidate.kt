@@ -82,12 +82,15 @@ internal object ParserUtils {
             tryParseSplitIntegerDecimal(lines, i)?.let { return it }
         }
 
-        // Pass 3: Plain decimal amounts (e.g. ImageView ¥ + ["2.97"]), skipping discount contexts
+        // Pass 3: Plain decimal amounts (e.g. ImageView ¥ + ["2.97"]) OR split integer/decimal + "元" (["100", "元"])
         for (i in lines.indices) {
             val line = lines[i].trim()
             if (isDiscountContext(lines, i)) continue
             val cents = extractAmountCentsFromLine(line)
             if (cents != null) return cents to i
+            if (lines.getOrNull(i + 1)?.trim() == "元") {
+                parsePlainDecimal(line)?.let { return it to i }
+            }
         }
         return null
     }

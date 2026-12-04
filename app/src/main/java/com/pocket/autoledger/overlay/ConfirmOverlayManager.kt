@@ -19,6 +19,7 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
@@ -105,8 +106,13 @@ class ConfirmOverlayManager(private val context: Context) {
             var countdownPaused = false
             var actionCommitted = false
 
+            // Responsive overlay width (live WindowMetrics on API 30+ foldables/tablets, capped at 460dp centered)
+            val screenWidthPx = resolveCurrentDisplayWidthPx()
+            val overlayWidth = minOf(screenWidthPx, dp(460))
+            val statusBarHeightPx = resolveStatusBarHeightPx()
+
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayWidth,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -116,7 +122,7 @@ class ConfirmOverlayManager(private val context: Context) {
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = dp(38)
+                y = statusBarHeightPx + dp(6)
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
             }
 
@@ -814,6 +820,30 @@ class ConfirmOverlayManager(private val context: Context) {
                 disableForceDarkRecursively(view.getChildAt(i))
             }
         }
+    }
+
+    private fun resolveCurrentDisplayWidthPx(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val w = windowManager.currentWindowMetrics.bounds.width()
+                if (w > 0) return w
+            }
+        }
+        return context.resources.displayMetrics.widthPixels
+    }
+
+    private fun resolveStatusBarHeightPx(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val insets = windowManager.currentWindowMetrics.windowInsets
+                    .getInsetsIgnoringVisibility(
+                        WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()
+                    )
+                if (insets.top > 0) return insets.top
+            }
+        }
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) context.resources.getDimensionPixelSize(resId) else dp(32)
     }
 
     private fun dp(value: Int): Int =

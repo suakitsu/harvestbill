@@ -14,10 +14,12 @@ object WeChatScreenParser {
     const val PACKAGE_NAME = "com.tencent.mm"
 
     // Dedicated chat input bar / panel markers — if present, user is viewing a chat conversation, NOT a payment result page
+    private val CHAT_WINDOW_EXACT_MARKERS = setOf(
+        "发送", "表情"
+    )
     private val CHAT_WINDOW_MARKERS = listOf(
         "按住 说话", "可按住 转文字", "切换到按住说话", "切换到键盘",
-        "更多功能按钮", "表情", "发送", "语音输入", "聊天信息",
-        "视频通话", "语音通话"
+        "更多功能按钮", "语音输入", "聊天信息", "视频通话", "语音通话"
     )
 
     private val NOISE_EXACT = setOf(
@@ -51,7 +53,10 @@ object WeChatScreenParser {
         if (lines.size < 2) return null
 
         // Never auto-trigger inside a WeChat chat conversation window (prevents old bubbles & OCR icon misreads)
-        val isChatWindow = lines.any { line -> CHAT_WINDOW_MARKERS.any { marker -> line == marker || line.contains(marker) } }
+        val isChatWindow = lines.any { line ->
+            line in CHAT_WINDOW_EXACT_MARKERS ||
+                CHAT_WINDOW_MARKERS.any { marker -> line == marker || line.contains(marker) }
+        }
         if (isChatWindow) return null
 
         // 1. Bill detail page (opt-in to prevent duplicate records while browsing history)
@@ -94,15 +99,25 @@ object WeChatScreenParser {
         }
 
         // 4. Dedicated receive / red-packet receipt page (requires receipt-page anchor, never chat bubble)
-        val hasReceived = lines.any { it == "已收款" || it == "已收钱" || it.contains("已存入零钱") }
+        val hasReceived = lines.any { it == "已收款" || it == "已收钱" || it == "收款成功" || it.contains("已存入零钱") }
         if (hasReceived) {
             val hasReceiptAnchor = lines.any {
                 it.contains("已存入零钱") || it.contains("查看零钱") || it.contains("收钱时间") ||
-                    it.contains("转账时间") || it.contains("大吉大利") || it == "完成"
+                    it.contains("收款时间") || it.contains("转账时间") || it.contains("大吉大利") || it == "完成"
             }
             if (!hasReceiptAnchor) return null
-            val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
             val isRedPacket = lines.any { it.contains("红包") || it.contains("大吉大利") }
+            // For group red packets ("1.28 / 元 / 已存入零钱 / 已领取3/5个，共20.00元"), cut before "已领取"
+            val amountScope = if (isRedPacket) {
+                val summaryIdx = lines.indexOfFirst { it.contains("已领取") || it.contains("个红包共") }
+                val head = if (summaryIdx > 0) lines.subList(0, summaryIdx) else lines
+                head.filterNot { it.contains("共") || it.contains("剩余") }
+            } else {
+                lines
+            }
+            val amountPair = ParserUtils.extractPrimaryAmountCents(amountScope)
+                ?: ParserUtils.extractPrimaryAmountCents(lines)
+                ?: return null
             val merchant = if (isRedPacket) {
                 lines.firstOrNull { it.contains("的红包") } ?: "微信红包"
             } else {
@@ -112,6 +127,30 @@ object WeChatScreenParser {
                 amountCents = amountPair.first,
                 type = TransactionType.INCOME,
                 merchant = merchant,
+                channel = PaymentChannel.WECHAT,
+                paymentMethod = "零钱",
+                timestamp = nowMs,
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = lines.take(8).joinToString(" | "),
+                confidence = 84
+            )
+        }
+
+        // 5. Dedicated WeChat Red Packet sent detail screen (e.g. "xxx的红包" + "1个红包共10.00元" / "已领取0/1个，共10.00元", NOT received)
+        val missedRedPacketMarkers = listOf("手慢了", "派完了", "已抢完", "抢光了", "已过期", "超过24小时", "看看大家的手气")
+        val isSentRedPacket = lines.any { it.contains("的红包") } &&
+            lines.any { it.contains("已领取") || it.contains("等待对方领取") || it.contains("个红包共") } &&
+            lines.none { it.contains("已存入零钱") || it.contains("查看零钱") } &&
+            lines.none { l -> missedRedPacketMarkers.any { l.contains(it) } }
+        if (isSentRedPacket) {
+            val summaryRegex = Regex("""(?:共|剩余)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?""")
+            val amountCents = lines.firstNotNullOfOrNull { line ->
+                summaryRegex.find(line)?.groupValues?.get(1)?.let { ParserUtils.parsePlainDecimal(it) }
+            } ?: ParserUtils.extractPrimaryAmountCents(lines)?.first ?: return null
+            return BillCandidate(
+                amountCents = amountCents,
+                type = TransactionType.EXPENSE,
+                merchant = "发微信红包",
                 channel = PaymentChannel.WECHAT,
                 paymentMethod = "零钱",
                 timestamp = nowMs,

@@ -198,7 +198,9 @@ fun LedgerScreen(
                                 text = "${selectedMonth.year}年${selectedMonth.monthValue}月",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = InkPrimary
+                                color = InkPrimary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                             IconButton(onClick = { viewModel.nextMonth() }, modifier = Modifier.size(28.dp)) {
                                 Icon(Icons.Rounded.ChevronRight, contentDescription = "下月", tint = InkPrimary, modifier = Modifier.size(18.dp))
@@ -233,7 +235,9 @@ fun LedgerScreen(
                                 text = if (alive) "自动守护中" else "去开启自动",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (alive) Color(0xFF047857) else GlassPrimary
+                                color = if (alive) Color(0xFF047857) else GlassPrimary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -731,8 +735,8 @@ private fun SwipeableTransactionCard(
     val currentIsOpened by rememberUpdatedState(isOpened)
 
     val holdScale by animateFloatAsState(
-        targetValue = if (isHolding) 0.982f else 1f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+        targetValue = if (isHolding) 0.985f else 1f,
+        animationSpec = spring(dampingRatio = 1.0f, stiffness = 420f),
         label = "hold_scale"
     )
 
@@ -747,7 +751,7 @@ private fun SwipeableTransactionCard(
         if (offsetX.value != target) {
             offsetX.animateTo(
                 targetValue = target,
-                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f)
+                animationSpec = spring(dampingRatio = 1.0f, stiffness = 420f)
             )
         }
     }
@@ -778,7 +782,7 @@ private fun SwipeableTransactionCard(
                 LaunchedEffect(Unit) {
                     popAnim.animateTo(
                         targetValue = 1f,
-                        animationSpec = spring(dampingRatio = 0.76f, stiffness = 520f)
+                        animationSpec = spring(dampingRatio = 1.0f, stiffness = 520f)
                     )
                 }
                 Surface(
@@ -958,7 +962,7 @@ private fun SwipeableTransactionCard(
                         scope.launch {
                             offsetX.animateTo(
                                 targetValue = if (shouldOpen) -revealWidthPx else 0f,
-                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f)
+                                animationSpec = spring(dampingRatio = 1.0f, stiffness = 420f)
                             )
                         }
                     }
@@ -972,7 +976,7 @@ private fun SwipeableTransactionCard(
                         scope.launch {
                             offsetX.animateTo(
                                 targetValue = 0f,
-                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f)
+                                animationSpec = spring(dampingRatio = 1.0f, stiffness = 420f)
                             )
                         }
                     }
@@ -1132,7 +1136,7 @@ private fun TransactionRowCard(
                     Surface(
                         color = when (channel) {
                             PaymentChannel.WECHAT -> Color(0xFFDCFCE7)
-                            PaymentChannel.ALIPAY -> Color(0xFFE0F2FE)
+                            PaymentChannel.ALIPAY, PaymentChannel.QQ -> Color(0xFFE0F2FE)
                             PaymentChannel.JD, PaymentChannel.PDD -> Color(0xFFFFE4E6)
                             PaymentChannel.TAOBAO, PaymentChannel.MEITUAN -> Color(0xFFFEF3C7)
                             PaymentChannel.DOUYIN -> Color(0xFFEDE9FE)
@@ -1147,7 +1151,7 @@ private fun TransactionRowCard(
                             fontWeight = FontWeight.SemiBold,
                             color = when (channel) {
                                 PaymentChannel.WECHAT -> Color(0xFF15803D)
-                                PaymentChannel.ALIPAY -> Color(0xFF0284C7)
+                                PaymentChannel.ALIPAY, PaymentChannel.QQ -> Color(0xFF0284C7)
                                 PaymentChannel.JD, PaymentChannel.PDD -> Color(0xFFE11D48)
                                 PaymentChannel.TAOBAO, PaymentChannel.MEITUAN -> Color(0xFFD97706)
                                 PaymentChannel.DOUYIN -> Color(0xFF7C3AED)

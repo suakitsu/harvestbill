@@ -181,7 +181,10 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     }
 
                     if (settings.aiEnabled) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             FilterChip(
                                 selected = !useCustomProvider,
                                 onClick = {
@@ -200,7 +203,10 @@ fun SettingsScreen(viewModel: MainViewModel) {
 
                         if (!useCustomProvider) {
                             Text("官方接口：https://api.deepseek.com（2026 V4 系列推荐 deepseek-flash）", fontSize = 11.sp, color = InkSecondary)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 AiCategoryClient.DEEPSEEK_RECOMMENDED_MODELS.forEach { dsModel ->
                                     FilterChip(selected = modelName == dsModel, onClick = { modelName = dsModel }, label = { Text(dsModel, fontSize = 12.sp) })
                                 }

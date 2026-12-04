@@ -103,11 +103,28 @@ object AlipayScreenParser {
             )
         }
 
-        // 4. Receive Success
-        val hasIncome = lines.any { it == "收款成功" || it == "已收款" }
+        // 4. Receive Success or Red Packet Received
+        val hasIncome = lines.any {
+            it == "收款成功" || it == "已收款" || it == "收钱成功" ||
+                (it.contains("已存入余额") && joined.contains("红包"))
+        }
         if (hasIncome) {
-            val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
-            val sender = extractMerchantNear(lines, amountPair.second) ?: "支付宝收款"
+            val isRedPacket = joined.contains("红包")
+            val amountScope = if (isRedPacket) {
+                val summaryIdx = lines.indexOfFirst { it.contains("已领取") || it.contains("个红包共") }
+                val head = if (summaryIdx > 0) lines.subList(0, summaryIdx) else lines
+                head.filterNot { it.contains("共") || it.contains("剩余") }
+            } else {
+                lines
+            }
+            val amountPair = ParserUtils.extractPrimaryAmountCents(amountScope)
+                ?: ParserUtils.extractPrimaryAmountCents(lines)
+                ?: return null
+            val sender = if (isRedPacket) {
+                lines.firstOrNull { it.contains("的红包") } ?: "支付宝红包收款"
+            } else {
+                extractMerchantNear(lines, amountPair.second) ?: "支付宝收款"
+            }
             return BillCandidate(
                 amountCents = amountPair.first,
                 type = TransactionType.INCOME,
@@ -118,6 +135,31 @@ object AlipayScreenParser {
                 source = CaptureSource.ACCESSIBILITY,
                 rawSummary = lines.take(8).joinToString(" | "),
                 confidence = 82
+            )
+        }
+
+        // 5. Alipay Red Packet Sent ("红包已发出" / "发红包成功" / sent red packet detail "已领取0/1个，共xx元")
+        val missedRedPacketMarkers = listOf("手慢了", "派完了", "已抢完", "抢光了", "已过期", "超过24小时", "看看大家的手气")
+        val isSentRedPacket = lines.any {
+            it == "发红包成功" || it == "红包已发出" ||
+                (joined.contains("红包") && (it.contains("已领取") || it.contains("个红包共")))
+        } && lines.none { it.contains("已存入余额") } &&
+            lines.none { l -> missedRedPacketMarkers.any { l.contains(it) } }
+        if (isSentRedPacket) {
+            val summaryRegex = Regex("""(?:共|剩余)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?""")
+            val amountCents = lines.firstNotNullOfOrNull { line ->
+                summaryRegex.find(line)?.groupValues?.get(1)?.let { ParserUtils.parsePlainDecimal(it) }
+            } ?: ParserUtils.extractPrimaryAmountCents(lines)?.first ?: return null
+            return BillCandidate(
+                amountCents = amountCents,
+                type = TransactionType.EXPENSE,
+                merchant = "发支付宝红包",
+                channel = PaymentChannel.ALIPAY,
+                paymentMethod = cleanPaymentMethod(extractPaymentMethod(lines)).ifBlank { "余额" },
+                timestamp = nowMs,
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = lines.take(8).joinToString(" | "),
+                confidence = 84
             )
         }
 

@@ -18,6 +18,7 @@ enum class TransactionType(val label: String) {
 enum class PaymentChannel(val label: String, val shortLabel: String) {
     WECHAT("微信支付", "微信"),
     ALIPAY("支付宝", "支付宝"),
+    QQ("QQ支付", "QQ"),
     JD("京东支付", "京东"),
     TAOBAO("淘宝支付", "淘宝"),
     MEITUAN("美团支付", "美团"),
@@ -28,7 +29,7 @@ enum class PaymentChannel(val label: String, val shortLabel: String) {
     MANUAL("手动记账", "手动"),
     OTHER("其他", "其他");
 
-    fun isEcommerceOrWallet(): Boolean = this in setOf(WECHAT, ALIPAY, JD, TAOBAO, MEITUAN, DOUYIN, PDD)
+    fun isEcommerceOrWallet(): Boolean = this in setOf(WECHAT, ALIPAY, QQ, JD, TAOBAO, MEITUAN, DOUYIN, PDD)
 
     companion object {
         fun fromName(name: String): PaymentChannel =

@@ -15,8 +15,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -40,6 +39,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -89,6 +89,9 @@ import com.pocket.autoledger.ui.theme.GlassCanvasBg
 import com.pocket.autoledger.ui.theme.GlassPrimary
 import com.pocket.autoledger.ui.theme.GlassPrimarySoft
 import com.pocket.autoledger.ui.theme.InkSecondary
+import kotlin.math.abs
+
+private val SilkyOutEasing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
 
 class MainActivity : ComponentActivity() {
 
@@ -168,7 +171,6 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
         )
     }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    var previousTab by remember { mutableIntStateOf(0) }
     val visitedTabs = remember { mutableStateListOf(0) }
     var showQuickAdd by remember { mutableStateOf(false) }
 
@@ -179,21 +181,17 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
 
     fun switchTab(target: Int) {
         if (target == selectedTab) return
-        previousTab = selectedTab
         if (target !in visitedTabs) visitedTabs.add(target)
         selectedTab = target
         if (target == 2) viewModel.refreshPermissions()
     }
 
-    // Pure GPU micro-fade + subtle directional glide on the active tab (zero LazyColumn teardown!)
-    val tabTransition = remember { Animatable(1f) }
-    LaunchedEffect(selectedTab) {
-        tabTransition.snapTo(0f)
-        tabTransition.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 170, easing = FastOutSlowInEasing)
-        )
-    }
+    // Continuous non-bouncing position (0f..3f): zero 1-frame snapTo jump, silky decelerated cross-glide!
+    val animatedTabPos by animateFloatAsState(
+        targetValue = selectedTab.toFloat(),
+        animationSpec = tween(durationMillis = 250, easing = SilkyOutEasing),
+        label = "silkyTabPos"
+    )
 
     LaunchedEffect(toastMsg) {
         val msg = toastMsg
@@ -208,50 +206,57 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
             .fillMaxSize()
             .background(GlassCanvasBg)
     ) {
-        // Keep-alive Tab Host: visited tabs stay composed (preserving scroll & avoiding 300-node rebuild lag)
+        // Keep-alive Tab Host: centered with max-width on foldables & tablets, full-width on phones
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
+                .statusBarsPadding(),
+            contentAlignment = Alignment.TopCenter
         ) {
-            // Solid opaque backdrop between inactive tabs (z=0) and active tab (z=1) blocks background touches
             Box(
                 modifier = Modifier
+                    .widthIn(max = 760.dp)
                     .fillMaxSize()
-                    .zIndex(0.5f)
-                    .background(GlassCanvasBg)
-                    .pointerInput(Unit) {}
-            )
-
-            val glidePx = with(density) { 12.dp.toPx() }
-            val forward = selectedTab >= previousTab
-
-            visitedTabs.forEach { tab ->
-                val isActive = tab == selectedTab
+            ) {
+                // Solid opaque backdrop between inactive tabs (z=0) and transitioning/active tabs blocks background touches
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .zIndex(if (isActive) 1f else 0f)
-                        .graphicsLayer {
-                            if (isActive) {
-                                val p = tabTransition.value
-                                alpha = 0.35f + 0.65f * p
-                                translationX = (1f - p) * (if (forward) glidePx else -glidePx)
-                            } else {
-                                alpha = 0f
-                                translationX = 0f
+                        .zIndex(0.5f)
+                        .background(GlassCanvasBg)
+                        .pointerInput(Unit) {}
+                )
+
+                val glideDistancePx = with(density) { 26.dp.toPx() }
+
+                visitedTabs.forEach { tab ->
+                    val isActive = tab == selectedTab
+                    val delta = tab - animatedTabPos
+                    val visibility = (1f - abs(delta)).coerceIn(0f, 1f)
+                    val layerZ = when {
+                        isActive -> 2f
+                        visibility > 0.01f -> 1f
+                        else -> 0f
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(layerZ)
+                            .graphicsLayer {
+                                alpha = visibility
+                                translationX = delta.coerceIn(-1f, 1f) * glideDistancePx
                             }
+                    ) {
+                        when (tab) {
+                            0 -> LedgerScreen(
+                                viewModel = viewModel,
+                                onNavigateToTab = { switchTab(it) },
+                                onOpenQuickAdd = { showQuickAdd = true }
+                            )
+                            1 -> StatsScreen(viewModel)
+                            2 -> AutoCenterScreen(viewModel)
+                            3 -> SettingsScreen(viewModel)
                         }
-                ) {
-                    when (tab) {
-                        0 -> LedgerScreen(
-                            viewModel = viewModel,
-                            onNavigateToTab = { switchTab(it) },
-                            onOpenQuickAdd = { showQuickAdd = true }
-                        )
-                        1 -> StatsScreen(viewModel)
-                        2 -> AutoCenterScreen(viewModel)
-                        3 -> SettingsScreen(viewModel)
                     }
                 }
             }
@@ -262,10 +267,11 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .widthIn(max = 520.dp)
                 .padding(bottom = 80.dp, start = 16.dp, end = 16.dp)
         )
 
-        // Slim Liquid-Glass Floating Capsule Dock with GPU-only spring-gliding indicator pill
+        // Slim Liquid-Glass Floating Capsule Dock (gracefully capped at 460dp on foldables & tablets)
         SlimFrostedFloatingDock(
             leftTabs = leftTabs,
             rightTabs = rightTabs,
@@ -275,6 +281,7 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .widthIn(max = 460.dp)
                 .padding(horizontal = 24.dp, vertical = 10.dp)
         )
     }
@@ -308,8 +315,8 @@ private fun SlimFrostedFloatingDock(
     val addInteraction = remember { MutableInteractionSource() }
     val addPressed by addInteraction.collectIsPressedAsState()
     val addScale by animateFloatAsState(
-        targetValue = if (addPressed) 0.88f else 1f,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = 500f),
+        targetValue = if (addPressed) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 500f),
         label = "addScale"
     )
 
@@ -346,13 +353,10 @@ private fun SlimFrostedFloatingDock(
                 else -> tabWidth * 3 + centerSlotWidth
             }
             val targetXPx = with(density) { targetXDp.toPx() }
-            // Pure GPU translationX spring pill (zero layout pass on every animation frame!)
+            // Pure GPU critically-damped glide (NO overshoot / NO jelly bounce!)
             val animatedXPx by animateFloatAsState(
                 targetValue = targetXPx,
-                animationSpec = spring(
-                    dampingRatio = 0.76f,
-                    stiffness = 420f
-                ),
+                animationSpec = tween(durationMillis = 250, easing = SilkyOutEasing),
                 label = "pillSlideXPx"
             )
 
@@ -451,12 +455,12 @@ private fun SlimDockTabItem(
 ) {
     val tintColor by animateColorAsState(
         targetValue = if (selected) GlassPrimary else InkSecondary.copy(alpha = 0.72f),
-        animationSpec = tween(200, easing = FastOutSlowInEasing),
+        animationSpec = tween(220, easing = SilkyOutEasing),
         label = "tint"
     )
     val iconScale by animateFloatAsState(
-        targetValue = if (selected) 1.06f else 0.96f,
-        animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (selected) 1.04f else 0.98f,
+        animationSpec = tween(220, easing = SilkyOutEasing),
         label = "scale"
     )
 

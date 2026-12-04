@@ -1,9 +1,8 @@
 package com.pocket.autoledger.ui.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -65,9 +64,11 @@ fun <T> GlassSegmentedControl(
     val innerHeight = height - 6.dp
     val innerRadius = innerHeight / 2
 
+    val silkyEasing = remember { CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f) }
+
     val indicatorColor by animateColorAsState(
         targetValue = activeColorProvider(selectedItem),
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 240, easing = silkyEasing),
         label = "segmented_pill_color"
     )
 
@@ -89,10 +90,7 @@ fun <T> GlassSegmentedControl(
             val targetOffsetPx = with(density) { (slotWidth * selectedIndex).toPx() }
             val indicatorOffsetPx by animateFloatAsState(
                 targetValue = targetOffsetPx,
-                animationSpec = spring(
-                    dampingRatio = 0.80f,
-                    stiffness = 460f
-                ),
+                animationSpec = tween(durationMillis = 240, easing = silkyEasing),
                 label = "segmented_pill_offset_px"
             )
 
@@ -112,12 +110,12 @@ fun <T> GlassSegmentedControl(
                     val active = item == selectedItem
                     val textColor by animateColorAsState(
                         targetValue = if (active) Color.White else InkSecondary,
-                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                        animationSpec = tween(durationMillis = 200, easing = silkyEasing),
                         label = "segmented_label_color"
                     )
                     val labelScale by animateFloatAsState(
-                        targetValue = if (active) 1.03f else 0.98f,
-                        animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
+                        targetValue = if (active) 1.02f else 0.99f,
+                        animationSpec = tween(durationMillis = 200, easing = silkyEasing),
                         label = "segmented_label_scale"
                     )
 

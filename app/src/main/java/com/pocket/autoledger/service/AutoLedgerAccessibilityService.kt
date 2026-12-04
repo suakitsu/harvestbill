@@ -16,6 +16,7 @@ import com.pocket.autoledger.data.prefs.AppSettings
 import com.pocket.autoledger.ocr.UniversalOcrBillParser
 import com.pocket.autoledger.parser.AlipayScreenParser
 import com.pocket.autoledger.parser.EcommerceScreenParser
+import com.pocket.autoledger.parser.QQScreenParser
 import com.pocket.autoledger.parser.WeChatScreenParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +111,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         val enabledForPkg = when {
             pkg == WeChatScreenParser.PACKAGE_NAME -> settings.listenWechat
             pkg == AlipayScreenParser.PACKAGE_NAME -> settings.listenAlipay
+            QQScreenParser.isSupportedPackage(pkg) -> settings.listenWechat || settings.listenEcommerce
             EcommerceScreenParser.isSupportedPackage(pkg) -> settings.listenEcommerce
             else -> false
         }
@@ -167,6 +169,10 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             pkg == AlipayScreenParser.PACKAGE_NAME -> {
                 if (!settings.listenAlipay) null
                 else AlipayScreenParser.parse(texts, allowBillDetail = settings.recordBillDetailPage)
+            }
+
+            QQScreenParser.isSupportedPackage(pkg) -> {
+                QQScreenParser.parse(texts)
             }
 
             EcommerceScreenParser.isSupportedPackage(pkg) -> {
@@ -246,6 +252,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                         WeChatScreenParser.parse(texts, allowBillDetail = true)
                     pkg == AlipayScreenParser.PACKAGE_NAME ->
                         AlipayScreenParser.parse(texts, allowBillDetail = true)
+                    QQScreenParser.isSupportedPackage(pkg) ->
+                        QQScreenParser.parse(texts)
                     EcommerceScreenParser.isSupportedPackage(pkg) ->
                         EcommerceScreenParser.parse(pkg, texts)
                     else -> null

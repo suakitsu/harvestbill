@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -80,6 +82,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AutoCenterScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
@@ -223,7 +226,10 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
 
                     if (settings.recordMode == RecordMode.FLOATING_CONFIRM) {
                         Text("悬浮窗自动保存倒计时", fontSize = 12.sp, color = InkSecondary)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             listOf(3 to "3秒", 5 to "5秒", 8 to "8秒", 0 to "不自动").forEach { (sec, label) ->
                                 FilterChip(
                                     selected = settings.overlayCountdownSeconds == sec,

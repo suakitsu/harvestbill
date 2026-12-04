@@ -7,6 +7,7 @@ import com.pocket.autoledger.parser.AlipayScreenParser
 import com.pocket.autoledger.parser.BillCandidate
 import com.pocket.autoledger.parser.EcommerceScreenParser
 import com.pocket.autoledger.parser.ParserUtils
+import com.pocket.autoledger.parser.QQScreenParser
 import com.pocket.autoledger.parser.WeChatScreenParser
 
 /**
@@ -97,6 +98,11 @@ object UniversalOcrBillParser {
             }
             if (sourcePackage == AlipayScreenParser.PACKAGE_NAME || rawCleaned.any { it.contains("支付宝") || it.contains("蚂蚁积分") || it.contains("花呗") }) {
                 AlipayScreenParser.parse(rawCleaned, allowBillDetail = true, nowMs = nowMs)?.let {
+                    return it.copy(source = CaptureSource.OCR)
+                }
+            }
+            if (QQScreenParser.isSupportedPackage(sourcePackage) || rawCleaned.any { it.contains("QQ红包") || it.contains("QQ钱包") }) {
+                QQScreenParser.parse(rawCleaned, nowMs = nowMs)?.let {
                     return it.copy(source = CaptureSource.OCR)
                 }
             }

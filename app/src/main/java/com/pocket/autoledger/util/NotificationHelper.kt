@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -68,33 +69,33 @@ object NotificationHelper {
         val recognizeIntent = Intent(context, KeepAliveForegroundService::class.java).apply {
             action = KeepAliveForegroundService.ACTION_RECOGNIZE_CURRENT_SCREEN
         }
-        val recognizePi = PendingIntent.getService(
+        val recognizePi = PendingIntent.getForegroundService(
             context,
             1002,
             recognizeIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val title = if (accessibilityAlive) {
-            "HarvestBill 自动记账守护中"
-        } else {
-            "HarvestBill 待开启无障碍"
-        }
-        val statusText = if (accessibilityAlive) {
-            "支持多渠道自动识别 · 漏记时点下方一键识别当前页"
-        } else {
-            "点击前往授权开启无障碍服务，启用自动记账"
+        val title = if (accessibilityAlive) "HarvestBill 守护中" else "HarvestBill 待授权"
+        val subtitle = if (accessibilityAlive) "自动记账运行中" else "点击前往开启无障碍"
+
+        val compactView = RemoteViews(context.packageName, R.layout.notification_keep_alive).apply {
+            setTextViewText(R.id.tv_notif_title, title)
+            setTextViewText(R.id.tv_notif_subtitle, subtitle)
+            setOnClickPendingIntent(R.id.btn_recognize_screen, recognizePi)
         }
 
         return NotificationCompat.Builder(context, CHANNEL_KEEP_ALIVE)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(title)
-            .setContentText(statusText)
+            .setContentText(subtitle)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            .setCustomContentView(compactView)
+            .setCustomBigContentView(compactView)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openPi)
-            .addAction(0, "识别当前页", recognizePi)
             .build()
     }
 
