@@ -19,12 +19,21 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+interface LedgerChangeListener {
+    suspend fun onTransactionInserted(transaction: TransactionEntity)
+    suspend fun onTransactionUpdated(previous: TransactionEntity?, updated: TransactionEntity)
+    suspend fun onTransactionDeleted(transaction: TransactionEntity)
+}
+
 class LedgerRepository(private val db: AutoLedgerDatabase) {
 
     private val categoryDao = db.categoryDao()
     private val transactionDao = db.transactionDao()
     private val ruleDao = db.merchantRuleDao()
     private val logDao = db.captureLogDao()
+
+    @Volatile
+    var changeListener: LedgerChangeListener? = null
 
     suspend fun ensureInitialized() {
         AutoLedgerDatabase.ensureSeeded(db)
@@ -79,10 +88,15 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         }
     }
 
-    suspend fun insertTransaction(transaction: TransactionEntity): Long =
-        transactionDao.insert(transaction)
+    suspend fun insertTransaction(transaction: TransactionEntity): Long {
+        val insertedId = transactionDao.insert(transaction)
+        val persisted = transaction.copy(id = insertedId)
+        runCatching { changeListener?.onTransactionInserted(persisted) }
+        return insertedId
+    }
 
     suspend fun updateTransaction(transaction: TransactionEntity, learnMerchant: Boolean = true) {
+        val previous = transactionDao.getById(transaction.id)
         transactionDao.update(transaction)
         if (learnMerchant && transaction.merchant.isNotBlank()) {
             learnMerchantRule(
@@ -93,10 +107,12 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                 source = RuleSource.USER_LEARNED
             )
         }
+        runCatching { changeListener?.onTransactionUpdated(previous, transaction) }
     }
 
     suspend fun deleteTransaction(transaction: TransactionEntity) {
         transactionDao.delete(transaction)
+        runCatching { changeListener?.onTransactionDeleted(transaction) }
     }
 
     suspend fun getTransactionById(id: Long): TransactionEntity? = transactionDao.getById(id)
