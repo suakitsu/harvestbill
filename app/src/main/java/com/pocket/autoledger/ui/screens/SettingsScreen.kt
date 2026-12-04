@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.SmartToy
@@ -71,6 +72,7 @@ import com.pocket.autoledger.ui.theme.GlassCardBg
 import com.pocket.autoledger.ui.theme.GlassCardBorder
 import com.pocket.autoledger.ui.theme.GlassPrimary
 import com.pocket.autoledger.ui.theme.GlassPrimarySoft
+import com.pocket.autoledger.ui.theme.IncomeGreen
 import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
 import kotlinx.coroutines.launch
@@ -364,6 +366,48 @@ fun SettingsScreen(viewModel: MainViewModel) {
                             Text("JSON 恢复", fontSize = 13.sp)
                         }
                     }
+                }
+            }
+        }
+
+        // Harvest Farm Gameplay Toggle & Open-Source Art Credits
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+                border = BorderStroke(1.dp, GlassCardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Eco, contentDescription = null, tint = IncomeGreen, modifier = Modifier.size(20.dp))
+                            Column {
+                                Text("丰收农场（2.5D 省钱种田）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = InkPrimary)
+                                Text("在账单首页展示「前往农场」入口，联动记账与预算省钱", fontSize = 11.sp, color = InkSecondary)
+                            }
+                        }
+                        Switch(
+                            checked = settings.farmEnabled,
+                            onCheckedChange = { enabled ->
+                                viewModel.updateSettings { it.copy(farmEnabled = enabled) }
+                            }
+                        )
+                    }
+                    Text(
+                        text = "农场像素素材致谢：OpenGameArt LPC Farming / Crops / Fruit Trees / Cottage / Medieval Decorations（Daniel Eddeland, bluecarrot16, Joshua Taylor, cynicmusic · CC-BY-SA 3.0 / GPL 3.0）。",
+                        fontSize = 11.sp,
+                        color = InkSecondary,
+                        lineHeight = 16.sp
+                    )
                 }
             }
         }

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Card
@@ -63,6 +64,7 @@ import com.pocket.autoledger.data.model.CaptureSource
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.farm.ui.FarmUiState
 import com.pocket.autoledger.ui.BillTypeFilter
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.GlassBrandLogo
@@ -90,6 +92,9 @@ import java.util.Locale
 @Composable
 fun LedgerScreen(
     viewModel: MainViewModel,
+    farmState: FarmUiState? = null,
+    farmEnabled: Boolean = true,
+    onOpenFarm: () -> Unit = {},
     onNavigateToTab: (Int) -> Unit = {},
     onOpenQuickAdd: () -> Unit = {}
 ) {
@@ -250,6 +255,16 @@ fun LedgerScreen(
                 txCount = monthlyTransactions.size,
                 onTapSummary = { onNavigateToTab(1) }
             )
+        }
+
+        // Frosted Harvest Estate Gateway Banner ("前往农场")
+        if (farmEnabled && farmState != null) {
+            item {
+                FarmEntryBanner(
+                    farmState = farmState,
+                    onOpenFarm = onOpenFarm
+                )
+            }
         }
 
         // Dual Action Strip: Offline Screenshot OCR + Quick Record
@@ -425,6 +440,93 @@ fun LedgerScreen(
                 editingTx = null
             }
         )
+    }
+}
+
+@Composable
+private fun FarmEntryBanner(
+    farmState: FarmUiState,
+    onOpenFarm: () -> Unit
+) {
+    val shape = RoundedCornerShape(22.dp)
+    val subtitle = when {
+        farmState.matureCount > 0 ->
+            "${farmState.profile.coins} 丰收币 · ${farmState.profile.dew} 晨露 · ${farmState.matureCount} 块作物待收获"
+        farmState.canSettleYesterday ->
+            "${farmState.profile.coins} 丰收币 · 昨日省钱结余可领取"
+        else ->
+            "${farmState.profile.coins} 丰收币 · ${farmState.profile.dew} 晨露 · ${farmState.weather.label}"
+    }
+
+    Surface(
+        shape = shape,
+        color = Color.Transparent,
+        border = BorderStroke(1.dp, GlassCardBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(
+                Brush.linearGradient(
+                    listOf(Color(0xE8ECFDF5), Color(0xEBFFFFFF), Color(0xE8E0F2FE))
+                )
+            )
+            .clickable(onClick = onOpenFarm)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(Brush.linearGradient(listOf(Color(0xFF34D399), IncomeGreen))),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.Eco, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("丰收庄园", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = InkPrimary)
+                        if (farmState.hasAttentionDot) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(IncomeGreen)
+                            )
+                        }
+                    }
+                    Text(subtitle, fontSize = 11.sp, color = InkSecondary, maxLines = 1)
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = IncomeGreen,
+                shadowElevation = 3.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text("前往农场", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                }
+            }
+        }
     }
 }
 
