@@ -507,4 +507,39 @@ class BillParserAndDedupTest {
         assertNotNull(r3)
         assertEquals(297L, r3!!.amountCents)
     }
+
+    @Test
+    fun meituanPostPaymentStatusPageWithGroupBuyFeed_mustNotGrabAdPrices() {
+        val meituanFeedNodes = listOf(
+            "首页",
+            "支付成功",
+            "预计 12:26-12:41 送达",
+            "商家正在备餐",
+            "订单详情",
+            "黄金会员",
+            "成长值+18",
+            "查看权益",
+            "美团外卖",
+            "领22元福利红包",
+            "领取",
+            "团购",
+            "9.0km",
+            "示例鲜切牛肉自助火锅",
+            "回头客1千+",
+            "¥89",
+            "7折",
+            "半年售1.4万+",
+            "闪购",
+            "¥21.80",
+            "月售1.9万+"
+        )
+        assertNull(EcommerceScreenParser.parse("com.sankuai.meituan", meituanFeedNodes))
+        assertNull(
+            com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+                rawOcrLines = meituanFeedNodes,
+                sourcePackage = "com.sankuai.meituan",
+                strictPaymentContext = true
+            )
+        )
+    }
 }

@@ -17,7 +17,8 @@ import com.pocket.autoledger.parser.WeChatScreenParser
 object UniversalOcrBillParser {
 
     private val FEED_CUTOFF = listOf(
-        "猜你喜欢", "为你推荐", "你可能还喜欢", "热卖推荐", "附近好店", "逛一逛", "精选推荐"
+        "猜你喜欢", "为你推荐", "你可能还喜欢", "热卖推荐", "附近好店", "逛一逛", "精选推荐",
+        "查看权益", "成长值", "福利红包", "半年售", "月售", "回头客", "人气榜", "热卖榜", "点评收录"
     )
 
     private val CHAT_WINDOW_MARKERS = listOf(
@@ -109,6 +110,12 @@ object UniversalOcrBillParser {
         // 2. Universal OCR parser (including user-initiated gallery/manual OCR of chat transfer screenshots)
         val cutoff = rawCleaned.indexOfFirst { l -> FEED_CUTOFF.any { l.contains(it) } }
         val header = if (cutoff > 0) rawCleaned.subList(0, cutoff) else rawCleaned.take(45)
+        val amountLines = if (strictPaymentContext && !isChatScreenshot) {
+            val btnEnd = header.indexOfFirst { it == "订单详情" || it == "查看订单" || it == "返回首页" }
+            if (btnEnd > 0) header.subList(0, btnEnd) else header
+        } else {
+            header
+        }
 
         val joined = header.joinToString(" ")
         if (strictPaymentContext && PAYMENT_CONTEXT_HINTS.none { joined.contains(it) }) {
@@ -119,7 +126,7 @@ object UniversalOcrBillParser {
         val amountCents = if (isChatScreenshot) {
             extractLatestBubbleAmount(header)
         } else {
-            extractAmount(header)
+            extractAmount(amountLines)
         } ?: return null
 
         val channel = detectChannel(sourcePackage, joined, isChatScreenshot)
