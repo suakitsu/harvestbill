@@ -67,6 +67,15 @@ interface TransactionDao {
     )
     fun search(query: String): Flow<List<TransactionEntity>>
 
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE timestamp >= :startMs AND timestamp < :endMs
+        ORDER BY timestamp DESC, id DESC
+        """
+    )
+    suspend fun getInRange(startMs: Long, endMs: Long): List<TransactionEntity>
+
     @Query("SELECT * FROM transactions ORDER BY timestamp DESC, id DESC")
     suspend fun getAll(): List<TransactionEntity>
 

@@ -34,7 +34,8 @@ data class AppSettings(
     val aiUseCustomProvider: Boolean = false,
     val aiBaseUrl: String = AiCategoryClient.DEFAULT_BASE_URL,
     val aiApiKey: String = "",
-    val aiModel: String = AiCategoryClient.DEFAULT_MODEL
+    val aiModel: String = AiCategoryClient.DEFAULT_MODEL,
+    val farmEnabled: Boolean = true
 )
 
 class SettingsStore(private val context: Context) {
@@ -58,6 +59,7 @@ class SettingsStore(private val context: Context) {
         val AI_BASE_URL = stringPreferencesKey("ai_base_url")
         val AI_API_KEY = stringPreferencesKey("ai_api_key")
         val AI_MODEL = stringPreferencesKey("ai_model")
+        val FARM_ENABLED = booleanPreferencesKey("farm_enabled")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -79,7 +81,8 @@ class SettingsStore(private val context: Context) {
             aiUseCustomProvider = prefs[Keys.AI_USE_CUSTOM] ?: false,
             aiBaseUrl = prefs[Keys.AI_BASE_URL] ?: AiCategoryClient.DEFAULT_BASE_URL,
             aiApiKey = prefs[Keys.AI_API_KEY] ?: "",
-            aiModel = prefs[Keys.AI_MODEL] ?: AiCategoryClient.DEFAULT_MODEL
+            aiModel = prefs[Keys.AI_MODEL] ?: AiCategoryClient.DEFAULT_MODEL,
+            farmEnabled = prefs[Keys.FARM_ENABLED] ?: true
         )
     }
 
@@ -107,6 +110,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.AI_BASE_URL] = updated.aiBaseUrl.trim()
             prefs[Keys.AI_API_KEY] = updated.aiApiKey.trim()
             prefs[Keys.AI_MODEL] = updated.aiModel.trim()
+            prefs[Keys.FARM_ENABLED] = updated.farmEnabled
         }
     }
 }
