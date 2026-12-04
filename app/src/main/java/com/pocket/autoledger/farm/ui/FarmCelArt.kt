@@ -1098,3 +1098,212 @@ fun DrawScope.drawCelLockedPlot(
     )
     drawCircle(Color(0xFFFFFBEB), 1.4f * sc, Offset(c.x, c.y + 1.2f * sc))
 }
+
+/**
+ * Hand-drawn cel-shaded burlap Seed Pouch icon (top-left HUD button).
+ */
+@Composable
+fun CelSeedPouchIcon(size: Dp, isOpen: Boolean = false, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(size)) {
+        val u = this.size.minDimension / 64f
+        val sw = (2.4f * u).coerceAtLeast(1.3f)
+        val cx = this.size.width * 0.5f
+        val cy = this.size.height * 0.54f
+
+        // Soft shadow
+        drawOval(Color(0x281E293B), Offset(cx - 20f * u, cy + 16f * u), Size(40f * u, 10f * u))
+
+        // Peeking golden wheat & green sprout when pouch is open
+        if (isOpen) {
+            drawOval(Color(0xFFFBBF24), Offset(cx - 11f * u, cy - 29f * u), Size(9f * u, 14f * u))
+            drawOval(InkOutline, Offset(cx - 11f * u, cy - 29f * u), Size(9f * u, 14f * u), style = Stroke(sw * 0.8f))
+            drawOval(LeafBright, Offset(cx + 1f * u, cy - 28f * u), Size(11f * u, 10f * u))
+            drawOval(InkOutline, Offset(cx + 1f * u, cy - 28f * u), Size(11f * u, 10f * u), style = Stroke(sw * 0.8f))
+        }
+
+        // Flared ruffled burlap sack top
+        val neck = Path().apply {
+            moveTo(cx - 12f * u, cy - 22f * u)
+            lineTo(cx + 12f * u, cy - 22f * u)
+            lineTo(cx + 8f * u, cy - 11f * u)
+            lineTo(cx - 8f * u, cy - 11f * u)
+            close()
+        }
+        drawPath(neck, Color(0xFFD9A66C))
+        drawPath(neck, InkOutline, style = Stroke(sw, join = StrokeJoin.Round))
+
+        // Plump stitched burlap pouch belly
+        val belly = Path().apply {
+            moveTo(cx - 9f * u, cy - 12f * u)
+            cubicTo(cx - 24f * u, cy - 4f * u, cx - 23f * u, cy + 20f * u, cx, cy + 21f * u)
+            cubicTo(cx + 23f * u, cy + 20f * u, cx + 24f * u, cy - 4f * u, cx + 9f * u, cy - 12f * u)
+            close()
+        }
+        drawPath(belly, Color(0xFFE7BA82))
+        // Warm shaded right crescent
+        drawOval(Color(0x359C6234), Offset(cx - 2f * u, cy - 6f * u), Size(18f * u, 24f * u))
+        drawPath(belly, InkOutline, style = Stroke(sw, join = StrokeJoin.Round))
+
+        // Green ribbon tie at pouch neck
+        drawRoundRect(
+            color = Color(0xFF10B981),
+            topLeft = Offset(cx - 10f * u, cy - 14f * u),
+            size = Size(20f * u, 5.5f * u),
+            cornerRadius = CornerRadius(3f * u, 3f * u)
+        )
+        drawRoundRect(
+            color = InkOutline,
+            topLeft = Offset(cx - 10f * u, cy - 14f * u),
+            size = Size(20f * u, 5.5f * u),
+            cornerRadius = CornerRadius(3f * u, 3f * u),
+            style = Stroke(sw * 0.8f)
+        )
+
+        // Cute cream stitched emblem patch + twin sprout leaves on the sack belly
+        drawCircle(Color(0xFFFFFBEB), 9.5f * u, Offset(cx, cy + 5f * u))
+        drawCircle(Color(0xFFB57F47), 9.5f * u, Offset(cx, cy + 5f * u), style = Stroke(1.5f * u))
+        drawOval(LeafMid, Offset(cx - 6.5f * u, cy + 1f * u), Size(7f * u, 5f * u))
+        drawOval(LeafBright, Offset(cx - 0.5f * u, cy + 0.5f * u), Size(7f * u, 5f * u))
+        drawLine(LeafDark, Offset(cx, cy + 11f * u), Offset(cx, cy + 4f * u), 2.0f * u, cap = StrokeCap.Round)
+    }
+}
+
+/**
+ * Hand-drawn cel-shaded sky-blue Watering Can icon (right-side draggable tool & drag ghost).
+ */
+@Composable
+fun CelWateringCanIcon(size: Dp, isPouring: Boolean = false, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(size)) {
+        val u = this.size.minDimension / 64f
+        val sw = (2.4f * u).coerceAtLeast(1.3f)
+        val cx = this.size.width * 0.52f
+        val cy = this.size.height * 0.56f
+
+        // Curved rear/top handle
+        drawArc(
+            color = InkOutline,
+            startAngle = -140f,
+            sweepAngle = 215f,
+            useCenter = false,
+            topLeft = Offset(cx - 4f * u, cy - 23f * u),
+            size = Size(24f * u, 26f * u),
+            style = Stroke(5.8f * u, cap = StrokeCap.Round)
+        )
+        drawArc(
+            color = Color(0xFF0284C7),
+            startAngle = -140f,
+            sweepAngle = 215f,
+            useCenter = false,
+            topLeft = Offset(cx - 4f * u, cy - 23f * u),
+            size = Size(24f * u, 26f * u),
+            style = Stroke(3.0f * u, cap = StrokeCap.Round)
+        )
+
+        // Long angled pouring spout pointing bottom-left (natural for dragging onto plots!)
+        val spout = Path().apply {
+            moveTo(cx - 10f * u, cy + 4f * u)
+            lineTo(cx - 26f * u, cy - (if (isPouring) 2f else 11f) * u)
+            lineTo(cx - 23f * u, cy - (if (isPouring) 7f else 16f) * u)
+            lineTo(cx - 7f * u, cy - 4f * u)
+            close()
+        }
+        drawPath(spout, Color(0xFF38BDF8))
+        drawPath(spout, InkOutline, style = Stroke(sw, join = StrokeJoin.Round))
+
+        // Golden brass sprinkler rose head at spout tip
+        val tipX = cx - 26f * u
+        val tipY = cy - (if (isPouring) 4f else 13f) * u
+        drawOval(Color(0xFFFBBF24), Offset(tipX - 5f * u, tipY - 5f * u), Size(9f * u, 11f * u))
+        drawOval(InkOutline, Offset(tipX - 5f * u, tipY - 5f * u), Size(9f * u, 11f * u), style = Stroke(sw * 0.85f))
+
+        // Main sky-blue rounded can body
+        drawRoundRect(
+            color = Color(0xFF38BDF8),
+            topLeft = Offset(cx - 12f * u, cy - 12f * u),
+            size = Size(24f * u, 25f * u),
+            cornerRadius = CornerRadius(6f * u, 6f * u)
+        )
+        // Bright highlight stripe
+        drawRoundRect(
+            color = Color(0xFFBAE6FD),
+            topLeft = Offset(cx - 8f * u, cy - 8f * u),
+            size = Size(6f * u, 16f * u),
+            cornerRadius = CornerRadius(3f * u, 3f * u)
+        )
+        drawRoundRect(
+            color = InkOutline,
+            topLeft = Offset(cx - 12f * u, cy - 12f * u),
+            size = Size(24f * u, 25f * u),
+            cornerRadius = CornerRadius(6f * u, 6f * u),
+            style = Stroke(sw)
+        )
+        // Top brass rim oval
+        drawOval(Color(0xFF0284C7), Offset(cx - 11f * u, cy - 15f * u), Size(22f * u, 7f * u))
+        drawOval(InkOutline, Offset(cx - 11f * u, cy - 15f * u), Size(22f * u, 7f * u), style = Stroke(sw * 0.85f))
+
+        // Sparkling water droplets when actively pouring!
+        if (isPouring) {
+            listOf(-30f to 6f, -24f to 13f, -33f to 15f).forEach { (dx, dy) ->
+                drawCircle(Color(0xFF38BDF8), 3.2f * u, Offset(cx + dx * u, cy + dy * u))
+                drawCircle(Color.White, 1.1f * u, Offset(cx + (dx - 0.8f) * u, cy + (dy - 0.8f) * u))
+            }
+        }
+    }
+}
+
+/**
+ * Hand-drawn cel-shaded curved Harvest Sickle icon (right-side draggable tool & drag ghost).
+ */
+@Composable
+fun CelSickleIcon(size: Dp, isSwinging: Boolean = false, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(size)) {
+        val u = this.size.minDimension / 64f
+        val sw = (2.4f * u).coerceAtLeast(1.3f)
+        val cx = this.size.width * 0.50f
+        val cy = this.size.height * 0.50f
+
+        // Golden harvest motion swoosh when actively dragging to harvest!
+        if (isSwinging) {
+            drawArc(
+                color = Color(0x88FBBF24),
+                startAngle = 150f,
+                sweepAngle = 135f,
+                useCenter = false,
+                topLeft = Offset(cx - 28f * u, cy - 26f * u),
+                size = Size(54f * u, 50f * u),
+                style = Stroke(5.5f * u, cap = StrokeCap.Round)
+            )
+        }
+
+        // Gleaming curved crescent blade
+        val blade = Path().apply {
+            moveTo(cx + 8f * u, cy + 2f * u)
+            cubicTo(cx + 22f * u, cy - 18f * u, cx - 8f * u, cy - 28f * u, cx - 22f * u, cy - 6f * u)
+            cubicTo(cx - 12f * u, cy - 16f * u, cx + 8f * u, cy - 12f * u, cx + 1f * u, cy + 4f * u)
+            close()
+        }
+        drawPath(blade, Color(0xFFE2E8F0))
+        // Bright silver-gold cutting bevel highlight
+        val edge = Path().apply {
+            moveTo(cx + 5f * u, cy - 2f * u)
+            cubicTo(cx + 14f * u, cy - 15f * u, cx - 6f * u, cy - 22f * u, cx - 18f * u, cy - 8f * u)
+        }
+        drawPath(edge, Color.White, style = Stroke(2.2f * u, cap = StrokeCap.Round))
+        drawPath(blade, InkOutline, style = Stroke(sw, join = StrokeJoin.Round))
+
+        // Brass collar ferrule
+        drawCircle(Color(0xFFF59E0B), 4.6f * u, Offset(cx + 4f * u, cy + 4f * u))
+        drawCircle(InkOutline, 4.6f * u, Offset(cx + 4f * u, cy + 4f * u), style = Stroke(sw * 0.8f))
+
+        // Warm wooden ergonomic handle extending down-right
+        val handle = Path().apply {
+            moveTo(cx + 1f * u, cy + 7f * u)
+            lineTo(cx + 8f * u, cy + 3f * u)
+            lineTo(cx + 20f * u, cy + 19f * u)
+            lineTo(cx + 12f * u, cy + 23f * u)
+            close()
+        }
+        drawPath(handle, Color(0xFFA66232))
+        drawPath(handle, InkOutline, style = Stroke(sw, join = StrokeJoin.Round))
+    }
+}

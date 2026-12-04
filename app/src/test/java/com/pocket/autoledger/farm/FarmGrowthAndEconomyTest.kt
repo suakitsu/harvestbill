@@ -136,4 +136,21 @@ class FarmGrowthAndEconomyTest {
         val fullUnlocked = (0 until 25).filter { FarmGrowthRules.isPlotUnlocked(it, 25) }
         assertEquals(25, fullUnlocked.size)
     }
+
+    @Test
+    fun farmPathfinder_neverCrossesFenceOrRiverWater() {
+        // 1. Inside 5x5 garden (7,7) -> Farmhouse front door (3,2): must exit via fence gate, zero fence tiles!
+        val toHouse = com.pocket.autoledger.farm.ui.FarmPathfinder.findPath(7f, 7f, 3, 2)
+        assertTrue(toHouse.isNotEmpty())
+        assertTrue(toHouse.none { (c, r) -> com.pocket.autoledger.farm.ui.FarmPathfinder.isFenceBlocked(c.toInt(), r.toInt()) })
+        assertTrue(toHouse.none { (c, r) -> com.pocket.autoledger.farm.ui.FarmPathfinder.isRiverBlocked(c.toInt(), r.toInt()) })
+
+        // 2. Inside 5x5 garden (7,7) -> South-West Market Stall (4,14): must cross south gate (7,10) AND wooden bridge (7,12)!
+        val toMarket = com.pocket.autoledger.farm.ui.FarmPathfinder.findPath(7f, 7f, 4, 14)
+        assertTrue(toMarket.isNotEmpty())
+        assertTrue(toMarket.any { (c, r) -> c.toInt() == 7 && r.toInt() == 10 })
+        assertTrue(toMarket.any { (c, r) -> c.toInt() == 7 && r.toInt() == 12 })
+        assertTrue(toMarket.none { (c, r) -> com.pocket.autoledger.farm.ui.FarmPathfinder.isFenceBlocked(c.toInt(), r.toInt()) })
+        assertTrue(toMarket.none { (c, r) -> com.pocket.autoledger.farm.ui.FarmPathfinder.isRiverBlocked(c.toInt(), r.toInt()) })
+    }
 }
