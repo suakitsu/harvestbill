@@ -357,7 +357,6 @@ fun FarmhouseSheet(
 fun MarketSeedSheet(
     state: FarmUiState,
     targetPlotIndex: Int?,
-    cropsBitmap: ImageBitmap,
     onPlant: (Int, String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -414,7 +413,7 @@ fun MarketSeedSheet(
                                     .background(GlassCanvasBg),
                                 contentAlignment = Alignment.Center
                             ) {
-                                PixelSpriteIcon(bitmap = cropsBitmap, rect = crop.iconRect, size = 36.dp)
+                                CelCropIcon(cropId = crop.id, size = 36.dp)
                             }
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Row(
@@ -473,7 +472,6 @@ fun MarketSeedSheet(
 @Composable
 fun BarnInventorySheet(
     state: FarmUiState,
-    cropsBitmap: ImageBitmap,
     onSellAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -543,7 +541,7 @@ fun BarnInventorySheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                PixelSpriteIcon(bitmap = cropsBitmap, rect = crop.iconRect, size = 30.dp)
+                                CelCropIcon(cropId = crop.id, size = 30.dp)
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = (if (item.isGolden) "金品 · " else "") + crop.name,
@@ -593,7 +591,7 @@ fun BarnInventorySheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    PixelSpriteIcon(bitmap = cropsBitmap, rect = crop.iconRect, size = 30.dp)
+                                    CelCropIcon(cropId = crop.id, size = 30.dp)
                                     Column {
                                         Text(crop.name, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = if (unlocked) InkPrimary else InkSecondary)
                                         Text(
@@ -617,7 +615,6 @@ fun BarnInventorySheet(
 @Composable
 fun WishTreeSheet(
     state: FarmUiState,
-    treesBitmap: ImageBitmap,
     onSaveWish: (Double, Set<String>, String, Double) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -661,17 +658,7 @@ fun WishTreeSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Canvas(modifier = Modifier.size(width = 78.dp, height = 104.dp)) {
-                        val rect = FarmCatalog.wishTreeRects[stage.coerceIn(0, 4)]
-                        drawImage(
-                            image = treesBitmap,
-                            srcOffset = IntOffset(rect.x, rect.y),
-                            srcSize = IntSize(rect.w, rect.h),
-                            dstOffset = IntOffset.Zero,
-                            dstSize = IntSize(size.width.toInt(), size.height.toInt()),
-                            filterQuality = FilterQuality.None
-                        )
-                    }
+                    CelWishTreeIcon(stageIndex = stage, size = 86.dp)
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(state.profile.wishTitle, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = InkPrimary)
                         Text(
@@ -827,7 +814,6 @@ fun PlotDetailSheet(
     plotState: PlotGrowthState,
     coins: Int,
     dew: Int,
-    cropsBitmap: ImageBitmap,
     onWater: () -> Unit,
     onHarvest: () -> Unit,
     onUpgradeSoil: () -> Unit,
@@ -875,7 +861,7 @@ fun PlotDetailSheet(
                             .background(GlassCanvasBg),
                         contentAlignment = Alignment.Center
                     ) {
-                        PixelSpriteIcon(bitmap = cropsBitmap, rect = crop.iconRect, size = 38.dp)
+                        CelCropIcon(cropId = crop.id, size = 38.dp)
                     }
                     Column {
                         Text("${plotState.plot.plotIndex + 1} 号田 · ${crop.name}", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = InkPrimary)

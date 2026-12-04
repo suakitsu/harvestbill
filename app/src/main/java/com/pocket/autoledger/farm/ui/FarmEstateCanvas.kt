@@ -1,54 +1,60 @@
 package com.pocket.autoledger.farm.ui
 
-import android.graphics.Bitmap
-import android.graphics.BitmapShader
-import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Shader
 import android.graphics.Typeface
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import com.pocket.autoledger.farm.engine.PlotGrowthState
 import com.pocket.autoledger.farm.model.ContractStatus
+import com.pocket.autoledger.farm.model.CropDef
 import com.pocket.autoledger.farm.model.FarmBuildingType
-import com.pocket.autoledger.farm.model.FarmCatalog
 import com.pocket.autoledger.farm.model.FarmWeather
 import com.pocket.autoledger.farm.model.PlotSoilType
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
+import kotlin.random.Random
+
+enum class FarmToolMode {
+    HAND,    // Pan/zoom + smart 1-tap (plant/water/harvest/buildings)
+    WATER,   // Hay-Day continuous finger-swipe watering across iso plots
+    HARVEST, // Hay-Day continuous finger-swipe harvesting across iso plots
+    SEED     // Continuous finger-swipe planting selected seed across iso plots
+}
 
 data class EstateCameraState(
     val panX: Float = 0f,
@@ -56,151 +62,376 @@ data class EstateCameraState(
     val zoom: Float = 1.0f
 )
 
-private data class BuildingAnchor(
+fun isoToWorld(col: Float, row: Float): Offset = Offset(
+    x = (col - row) * FarmAssetAtlas.ISO_DX,
+    y = (col + row) * FarmAssetAtlas.ISO_DY
+)
+
+fun worldToIso(wx: Float, wy: Float): Pair<Float, Float> {
+    val col = (wx / FarmAssetAtlas.ISO_DX + wy / FarmAssetAtlas.ISO_DY) * 0.5f
+    val row = (wy / FarmAssetAtlas.ISO_DY - wx / FarmAssetAtlas.ISO_DX) * 0.5f
+    return col to row
+}
+
+class WorldVfxController {
+    data class Particle(
+        var x: Float,
+        var y: Float,
+        var vx: Float,
+        var vy: Float,
+        val color: Color,
+        val radius: Float,
+        var age: Float = 0f,
+        val maxAge: Float = 0.72f
+    )
+
+    data class FlyingCrop(
+        val sx: Float,
+        val sy: Float,
+        val tx: Float,
+        val ty: Float,
+        val cropId: String,
+        var t: Float = 0f
+    )
+
+    data class FloatingCallout(
+        var x: Float,
+        var y: Float,
+        val text: String,
+        val color: Int,
+        var age: Float = 0f,
+        val maxAge: Float = 1.35f
+    )
+
+    val particles = mutableStateListOf<Particle>()
+    val flyingCrops = mutableStateListOf<FlyingCrop>()
+    val callouts = mutableStateListOf<FloatingCallout>()
+
+    // Farmer starts cleanly on the spacious south courtyard path
+    var farmerTargetCol by mutableFloatStateOf(7.0f)
+    var farmerTargetRow by mutableFloatStateOf(9.4f)
+
+    fun sendFarmerToIso(col: Float, row: Float) {
+        farmerTargetCol = col.coerceIn(-4f, 18f)
+        farmerTargetRow = row.coerceIn(-4f, 18f)
+    }
+
+    fun spawnSplash(wx: Float, wy: Float, color: Color, count: Int = 10) {
+        repeat(count) {
+            val ang = Random.nextFloat() * (2f * PI.toFloat())
+            val spd = 75f + Random.nextFloat() * 140f
+            particles += Particle(
+                x = wx,
+                y = wy,
+                vx = kotlin.math.cos(ang) * spd,
+                vy = sin(ang) * spd - 95f,
+                color = color,
+                radius = 5.5f + Random.nextFloat() * 5.5f,
+                maxAge = 0.45f + Random.nextFloat() * 0.35f
+            )
+        }
+    }
+
+    fun spawnFlyingCropToBarn(wx: Float, wy: Float, crop: CropDef) {
+        // Barn sits at iso (12.5, 7.0) elevated to roof level
+        val barnCenter = isoToWorld(12.5f, 7.0f)
+        flyingCrops += FlyingCrop(
+            sx = wx,
+            sy = wy - 18f,
+            tx = barnCenter.x,
+            ty = barnCenter.y - 125f,
+            cropId = crop.id
+        )
+    }
+
+    fun spawnCallout(wx: Float, wy: Float, text: String, color: Int) {
+        callouts += FloatingCallout(wx, wy, text, color)
+    }
+
+    fun step(dt: Float) {
+        val pIt = particles.iterator()
+        while (pIt.hasNext()) {
+            val p = pIt.next()
+            p.age += dt
+            p.x += p.vx * dt
+            p.y += p.vy * dt
+            p.vy += 320f * dt
+            if (p.age >= p.maxAge) pIt.remove()
+        }
+        val fIt = flyingCrops.iterator()
+        while (fIt.hasNext()) {
+            val fc = fIt.next()
+            fc.t += dt * 1.45f
+            if (fc.t >= 1f) {
+                spawnSplash(fc.tx, fc.ty, Color(0xFFF59E0B), count = 10)
+                fIt.remove()
+            }
+        }
+        val cIt = callouts.iterator()
+        while (cIt.hasNext()) {
+            val c = cIt.next()
+            c.age += dt
+            c.y -= 54f * dt
+            if (c.age >= c.maxAge) cIt.remove()
+        }
+    }
+}
+
+private data class IsoCritter(
+    val isCow: Boolean,
+    var col: Float,
+    var row: Float,
+    var targetCol: Float,
+    var targetRow: Float,
+    val minCol: Float,
+    val maxCol: Float,
+    val minRow: Float,
+    val maxRow: Float,
+    var facingRight: Boolean = true,
+    var restTimer: Float = 0f,
+    var animTimer: Float = 0f
+)
+
+private data class IsoBuildingHit(
     val type: FarmBuildingType,
-    val gridCol: Float,
-    val gridRow: Float,
-    val hitRadiusPx: Float = 96f
+    val minCol: Float,
+    val maxCol: Float,
+    val minRow: Float,
+    val maxRow: Float
 )
 
-// Balanced, airy countryside layout across 26x26 core (central 3x3 field at cols 11..13, rows 11..13).
-// Every building sits cleanly below the top HUD and well-spaced on initial load, with generous room to pan!
-private val ESTATE_BUILDINGS = listOf(
-    BuildingAnchor(FarmBuildingType.FARMHOUSE, gridCol = 8.4f, gridRow = 10.0f, hitRadiusPx = 102f),
-    BuildingAnchor(FarmBuildingType.WISH_TREE, gridCol = 14.2f, gridRow = 7.6f, hitRadiusPx = 92f),
-    BuildingAnchor(FarmBuildingType.BARN, gridCol = 16.6f, gridRow = 12.2f, hitRadiusPx = 102f),
-    BuildingAnchor(FarmBuildingType.MARKET, gridCol = 11.4f, gridRow = 18.6f, hitRadiusPx = 92f),
-    BuildingAnchor(FarmBuildingType.WEED_WELL, gridCol = 16.8f, gridRow = 18.2f, hitRadiusPx = 86f)
+// Spacious 16x16 estate landmark hitboxes with generous open meadow between zones!
+private val ISO_BUILDINGS = listOf(
+    IsoBuildingHit(FarmBuildingType.FARMHOUSE, 1.5f, 3.6f, 1.4f, 2.8f),
+    IsoBuildingHit(FarmBuildingType.WISH_TREE, 8.3f, 9.8f, 1.3f, 2.8f),
+    IsoBuildingHit(FarmBuildingType.BARN, 11.4f, 13.7f, 4.4f, 7.8f),
+    IsoBuildingHit(FarmBuildingType.MARKET, 3.5f, 5.7f, 12.4f, 13.8f),
+    IsoBuildingHit(FarmBuildingType.WEED_WELL, 9.4f, 10.8f, 12.4f, 13.8f)
 )
 
-// Perimeter orchard trees framing the lush countryside
-private val DECOR_TREES = listOf(
-    Triple(4.8f, 9.2f, 288 to 2176),
-    Triple(18.6f, 7.6f, 288 to 2176),
-    Triple(6.4f, 14.2f, 288 to 0),
-    Triple(20.2f, 14.6f, 768 to 2048),
-    Triple(7.8f, 20.6f, 288 to 0),
-    Triple(19.8f, 20.4f, 288 to 2176),
-    Triple(10.6f, 5.2f, 288 to 512),
-    Triple(14.0f, 22.6f, 288 to 0)
+// Clean airy footpath network linking all spacious estate zones without dead-ends:
+// North Avenue (row 3, cols 2..9) -> North Garden Walk (col 7, rows 3..5)
+// East Barn Lane (row 7, cols 9..11) -> Barn (12,7)
+// South Walk (col 7, rows 9..14 crossing Bridge at 7,11) -> South Riverside Lane (row 14, cols 4..10)
+private fun isEstatePath(col: Int, row: Int): Boolean {
+    if (row == FarmAssetAtlas.RIVER_ROW) return false
+    val northAve = row == 3 && col in 2..9
+    val northWalk = col == 7 && row in 3..5
+    val eastBarnLane = row == 7 && col in 9..11
+    val southWalk = col == 7 && row in 9..14
+    val southLane = row == 14 && col in 4..10
+    return northAve || northWalk || eastBarnLane || southWalk || southLane
+}
+
+private fun isPathConnector(col: Int, row: Int): Boolean =
+    isEstatePath(col, row) || (col == 7 && row == FarmAssetAtlas.RIVER_ROW)
+
+// Curated, uncrowded framing groves (10 tasteful trees around the estate outskirts — airy & breathable!)
+private val SCENIC_TREES: Map<Pair<Int, Int>, Int> = mapOf(
+    (0 to 1) to 2,
+    (5 to 1) to 10,
+    (11 to 1) to 11,
+    (0 to 6) to 10,
+    (1 to 10) to 2,
+    (14 to 4) to 3,
+    (14 to 9) to 12,
+    (2 to 13) to 11,
+    (12 to 13) to 10,
+    (8 to 15) to 0
+)
+
+// Tasteful wildflower accent spots (10 gentle clusters instead of cluttering every tile)
+private val WILDFLOWER_SPOTS: List<Triple<Float, Float, Int>> = listOf(
+    Triple(4.4f, 2.2f, 0),
+    Triple(8.0f, 2.1f, 1),
+    Triple(10.2f, 2.4f, 2),
+    Triple(3.6f, 5.4f, 3),
+    Triple(2.4f, 8.6f, 0),
+    Triple(10.6f, 5.4f, 1),
+    Triple(10.5f, 8.8f, 2),
+    Triple(5.4f, 10.2f, 0),
+    Triple(9.2f, 10.2f, 3),
+    Triple(8.4f, 12.6f, 1)
+)
+
+// 3 cozy wooden lantern posts (Farmhouse courtyard, Wooden Bridge, Wishing Well)
+private val LANTERN_POSTS: List<Pair<Float, Float>> = listOf(
+    3.6f to 3.4f,
+    7.6f to 10.4f,
+    9.4f to 13.4f
 )
 
 /**
- * Full-bleed spacious 2.5D Isometric Estate Canvas.
- * Uses pure 3-point affine parallelogram projection (Matrix.setPolyToPoly with pointCount=3)
- * for all 2.5D walls, pitched thatched roofs, canopies, well masonry, and bridge planks —
- * guaranteeing mathematically exact isometric perspective with zero projective distortion.
+ * Rich, Colorful, Portrait-Framed 2.5D Isometric Living Storybook Farm
+ * powered by Kenney Sketch Town (CC0) + seamless sunlit meadow + rotating Windmill Silo,
+ * 2-story colorful Farmhouse, Blossom & Apple orchard trees, wildflowers, lanterns, butterflies & chibi Farmer!
  */
 @Composable
 fun FarmEstateCanvas(
     state: FarmUiState,
     atlas: FarmAssetAtlas,
     camera: EstateCameraState,
+    toolMode: FarmToolMode,
+    selectedSeedId: String,
+    vfx: WorldVfxController,
     onCameraChange: (EstateCameraState) -> Unit,
-    onPlotTapped: (PlotGrowthState) -> Unit,
-    onBuildingTapped: (FarmBuildingType) -> Unit,
+    onPlotInteracted: (PlotGrowthState, Offset) -> Unit,
+    onBuildingTapped: (FarmBuildingType, Offset) -> Unit,
     isNightMode: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val groundKey = remember(state.plots) {
-        state.plots.joinToString("|") { "${it.plot.plotIndex}:${it.plot.soilType}:${it.isWateredRecently}" }
-    }
-    val groundBitmap = remember(groundKey) { atlas.buildGroundBitmap(state.plots) }
-    val meadowPaint = remember(atlas) {
-        Paint().apply {
-            isFilterBitmap = false
-            isAntiAlias = false
-            shader = BitmapShader(atlas.buildSeamlessMeadowTile(), Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
-        }
-    }
-    val streamPaint = remember(atlas) {
-        val streamTop = (FarmAssetAtlas.STREAM_ROW * FarmAssetAtlas.CELL_PX) - FarmAssetAtlas.MAP_PX * 0.5f
-        val shader = BitmapShader(atlas.buildSeamlessStreamStrip(), Shader.TileMode.REPEAT, Shader.TileMode.CLAMP).apply {
-            setLocalMatrix(Matrix().apply { setTranslate(0f, streamTop) })
-        }
-        Paint().apply {
-            isFilterBitmap = false
-            isAntiAlias = false
-            this.shader = shader
-        }
+    val haptic = LocalHapticFeedback.current
+
+    val farmerCol = remember { mutableFloatStateOf(7.0f) }
+    val farmerRow = remember { mutableFloatStateOf(9.4f) }
+    val farmerFacingRight = remember { mutableStateOf(true) }
+    val farmerMoving = remember { mutableStateOf(false) }
+
+    // 2 plump wandering chickens + 1 peaceful cow grazing in the spacious west meadow
+    val critters = remember {
+        listOf(
+            IsoCritter(false, 5.2f, 3.5f, 6.2f, 3.8f, 4.4f, 6.4f, 3.2f, 4.3f),
+            IsoCritter(false, 10.4f, 8.4f, 11.2f, 9.2f, 9.8f, 11.5f, 8.2f, 9.8f),
+            IsoCritter(true, 2.8f, 7.4f, 3.5f, 8.1f, 2.0f, 3.8f, 6.6f, 8.8f)
+        )
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "estateAnim")
-    val animPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 5200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phase"
-    )
-    val rainPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "rain"
-    )
+    var simTimeSec by remember { mutableFloatStateOf(0f) }
+    var frameTick by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(Unit) {
+        var lastNanos = 0L
+        while (true) {
+            withFrameNanos { now ->
+                val dt = if (lastNanos == 0L) 0.016f else ((now - lastNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                lastNanos = now
+                simTimeSec += dt
+                frameTick++
+
+                val dCol = vfx.farmerTargetCol - farmerCol.floatValue
+                val dRow = vfx.farmerTargetRow - farmerRow.floatValue
+                val dist = hypot(dCol, dRow)
+                if (dist > 0.06f) {
+                    val step = (2.8f * dt).coerceAtMost(dist)
+                    val moveCol = (dCol / dist) * step
+                    val moveRow = (dRow / dist) * step
+                    farmerCol.floatValue += moveCol
+                    farmerRow.floatValue += moveRow
+                    val screenDx = (moveCol - moveRow)
+                    if (abs(screenDx) > 0.005f) farmerFacingRight.value = screenDx > 0f
+                    farmerMoving.value = true
+                } else {
+                    farmerMoving.value = false
+                }
+
+                critters.forEach { cr ->
+                    cr.animTimer += dt
+                    if (cr.restTimer > 0f) {
+                        cr.restTimer -= dt
+                        if (cr.restTimer <= 0f) {
+                            cr.targetCol = cr.minCol + Random.nextFloat() * (cr.maxCol - cr.minCol)
+                            cr.targetRow = cr.minRow + Random.nextFloat() * (cr.maxRow - cr.minRow)
+                        }
+                    } else {
+                        val dc = cr.targetCol - cr.col
+                        val dr = cr.targetRow - cr.row
+                        val d = hypot(dc, dr)
+                        if (d < 0.06f) {
+                            cr.restTimer = 2.0f + Random.nextFloat() * 3.0f
+                        } else {
+                            val spd = if (cr.isCow) 0.34f else 0.72f
+                            val st = (spd * dt).coerceAtMost(d)
+                            val mc = (dc / d) * st
+                            val mr = (dr / d) * st
+                            cr.col += mc
+                            cr.row += mr
+                            val sdx = mc - mr
+                            if (abs(sdx) > 0.003f) cr.facingRight = sdx > 0f
+                        }
+                    }
+                }
+
+                vfx.step(dt)
+            }
+        }
+    }
 
     var canvasSize by remember { mutableStateOf(Size.Zero) }
     val currentCamera = remember { mutableStateOf(camera) }
     currentCamera.value = camera
     val currentPlots = remember { mutableStateOf(state.plots) }
     currentPlots.value = state.plots
+    val currentTool = remember { mutableStateOf(toolMode) }
+    currentTool.value = toolMode
+    val lastSwipedPlot = remember { mutableStateOf(-1) }
 
-    val isoSquash = 0.54f
-    val cos45 = (sqrt(2.0) / 2.0).toFloat()
-
-    // Generous 2x enlarged visual scale tuned for crisp framing on tall phones
-    fun baseIsoScale(size: Size): Float {
-        if (size.width <= 0f) return 1.8f
-        return (size.width / 260f).coerceIn(1.45f, 3.35f)
+    fun baseScale(size: Size): Float {
+        if (size.width <= 0f) return 0.82f
+        // Airy, relaxed scale (~1380 world px across) with generous room to pan and explore the full-domain countryside!
+        return (size.width / 1380f).coerceIn(0.42f, 1.85f)
     }
 
-    fun mapToScreen(mx: Float, my: Float, size: Size, cam: EstateCameraState): Offset {
-        val scale = baseIsoScale(size) * cam.zoom
-        val cx = size.width * 0.50f + cam.panX
-        val cy = size.height * 0.53f + cam.panY
-        val centerMap = FarmAssetAtlas.MAP_PX * 0.5f
-        val lx = (mx - centerMap) * scale
-        val ly = (my - centerMap) * scale
-        val rx = (lx - ly) * cos45
-        val ry = (lx + ly) * cos45 * isoSquash
-        return Offset(cx + rx, cy + ry)
+    fun worldToScreen(wx: Float, wy: Float, size: Size, cam: EstateCameraState): Offset {
+        val sc = baseScale(size) * cam.zoom
+        // Focus right on the central 3x3 garden (iso 7,7 -> world 0, 700)
+        val focusX = 0f
+        val focusY = 720f
+        return Offset(
+            x = size.width * 0.5f + cam.panX + (wx - focusX) * sc,
+            y = size.height * 0.50f + cam.panY + (wy - focusY) * sc
+        )
     }
 
-    fun screenToMap(tap: Offset, size: Size, cam: EstateCameraState): Offset {
-        val scale = baseIsoScale(size) * cam.zoom
-        val cx = size.width * 0.50f + cam.panX
-        val cy = size.height * 0.53f + cam.panY
-        val rx = tap.x - cx
-        val ry = (tap.y - cy) / isoSquash
-        val lx = (rx + ry) * cos45 / scale
-        val ly = (ry - rx) * cos45 / scale
-        val centerMap = FarmAssetAtlas.MAP_PX * 0.5f
-        return Offset(lx + centerMap, ly + centerMap)
+    fun screenToWorld(pt: Offset, size: Size, cam: EstateCameraState): Offset {
+        val sc = baseScale(size) * cam.zoom
+        val focusX = 0f
+        val focusY = 720f
+        return Offset(
+            x = focusX + (pt.x - (size.width * 0.5f + cam.panX)) / sc,
+            y = focusY + (pt.y - (size.height * 0.50f + cam.panY)) / sc
+        )
     }
 
-    val labelTextPaint = remember {
+    fun trySwipePlotAt(screenPt: Offset) {
+        if (canvasSize.width <= 0f) return
+        val wp = screenToWorld(screenPt, canvasSize, currentCamera.value)
+        val (colF, rowF) = worldToIso(wp.x, wp.y)
+        val col = floor(colF + 0.5f).toInt()
+        val row = floor(rowF + 0.5f).toInt()
+        val sc = FarmAssetAtlas.FARM_START_COL
+        val sr = FarmAssetAtlas.FARM_START_ROW
+        if (col in sc..(sc + 2) && row in sr..(sr + 2)) {
+            val idx = (row - sr) * 3 + (col - sc)
+            if (idx != lastSwipedPlot.value) {
+                lastSwipedPlot.value = idx
+                val ps = currentPlots.value.firstOrNull { it.plot.plotIndex == idx } ?: return
+                val centerW = isoToWorld(col.toFloat(), row.toFloat())
+                vfx.sendFarmerToIso(col.toFloat() + 0.35f, row.toFloat() + 0.55f)
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onPlotInteracted(ps, centerW)
+            }
+        } else {
+            lastSwipedPlot.value = -1
+        }
+    }
+
+    val calloutPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 30f
+            textSize = 36f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
     }
 
-    Canvas(
-        modifier = modifier
-            .fillMaxSize()
+    val gestureModifier = if (toolMode == FarmToolMode.HAND) {
+        Modifier
             .pointerInput(Unit) {
                 detectTransformGestures { _, pan, zoom, _ ->
                     val cur = currentCamera.value
-                    val nextZoom = (cur.zoom * zoom).coerceIn(0.60f, 1.65f)
-                    val maxPanX = (canvasSize.width * 0.95f * nextZoom).coerceAtLeast(320f)
-                    val maxPanY = (canvasSize.height * 0.55f * nextZoom).coerceAtLeast(280f)
+                    val nextZoom = (cur.zoom * zoom).coerceIn(0.55f, 2.20f)
+                    // Wide full-domain pan bounds so the user can freely explore the whole countryside!
+                    val maxPanX = (canvasSize.width * 1.45f * nextZoom).coerceAtLeast(1100f)
+                    val maxPanY = (canvasSize.height * 0.95f * nextZoom).coerceAtLeast(1100f)
                     onCameraChange(
                         EstateCameraState(
                             panX = (cur.panX + pan.x).coerceIn(-maxPanX, maxPanX),
@@ -211,918 +442,564 @@ fun FarmEstateCanvas(
                 }
             }
             .pointerInput(Unit) {
-                detectTapGestures { tapOffset ->
-                    val sz = canvasSize
-                    if (sz.width <= 0f) return@detectTapGestures
-                    val cam = currentCamera.value
-                    val zoomScale = cam.zoom
+                detectTapGestures { tap ->
+                    if (canvasSize.width <= 0f) return@detectTapGestures
+                    val wp = screenToWorld(tap, canvasSize, currentCamera.value)
+                    val (colF, rowF) = worldToIso(wp.x, wp.y)
+                    val col = floor(colF + 0.5f).toInt()
+                    val row = floor(rowF + 0.5f).toInt()
+                    val sc = FarmAssetAtlas.FARM_START_COL
+                    val sr = FarmAssetAtlas.FARM_START_ROW
 
-                    val localMap = screenToMap(tapOffset, sz, cam)
-                    val gc = (localMap.x / FarmAssetAtlas.CELL_PX).toInt()
-                    val gr = (localMap.y / FarmAssetAtlas.CELL_PX).toInt()
-                    val startC = FarmAssetAtlas.FARM_START_COL
-                    val startR = FarmAssetAtlas.FARM_START_ROW
-                    if (gc in startC..(startC + 2) && gr in startR..(startR + 2)) {
-                        val plotIdx = (gr - startR) * 3 + (gc - startC)
-                        val match = currentPlots.value.firstOrNull { it.plot.plotIndex == plotIdx }
-                        if (match != null) {
-                            onPlotTapped(match)
+                    if (col in sc..(sc + 2) && row in sr..(sr + 2)) {
+                        val idx = (row - sr) * 3 + (col - sc)
+                        val ps = currentPlots.value.firstOrNull { it.plot.plotIndex == idx }
+                        if (ps != null) {
+                            val centerW = isoToWorld(col.toFloat(), row.toFloat())
+                            vfx.sendFarmerToIso(col.toFloat() + 0.35f, row.toFloat() + 0.55f)
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onPlotInteracted(ps, centerW)
                             return@detectTapGestures
                         }
                     }
 
-                    var bestBuilding: FarmBuildingType? = null
-                    var bestDist = Float.MAX_VALUE
-                    val widthFactor = (sz.width / 400f).coerceIn(0.9f, 2.8f)
-                    ESTATE_BUILDINGS.forEach { anchor ->
-                        val screenPos = mapToScreen(
-                            anchor.gridCol * FarmAssetAtlas.CELL_PX,
-                            anchor.gridRow * FarmAssetAtlas.CELL_PX,
-                            sz,
-                            cam
-                        )
-                        val visualCenter = Offset(screenPos.x, screenPos.y - 38f * zoomScale * (widthFactor * 0.52f))
-                        val dist = hypot(tapOffset.x - visualCenter.x, tapOffset.y - visualCenter.y)
-                        val hitR = anchor.hitRadiusPx * zoomScale * (widthFactor * 0.56f)
-                        if (dist <= hitR && dist < bestDist) {
-                            bestDist = dist
-                            bestBuilding = anchor.type
-                        }
+                    val (bColF, bRowF) = worldToIso(wp.x, wp.y + 65f)
+                    val hit = ISO_BUILDINGS.firstOrNull {
+                        (colF in it.minCol..it.maxCol && rowF in it.minRow..it.maxRow) ||
+                            (bColF in it.minCol..it.maxCol && bRowF in it.minRow..it.maxRow)
                     }
-                    if (bestBuilding != null) {
-                        onBuildingTapped(bestBuilding!!)
+                    if (hit != null) {
+                        val midC = (hit.minCol + hit.maxCol) * 0.5f
+                        val midR = (hit.minRow + hit.maxRow) * 0.5f
+                        val centerW = isoToWorld(midC, midR)
+                        vfx.sendFarmerToIso(midC, hit.maxRow + 0.4f)
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onBuildingTapped(hit.type, Offset(centerW.x, centerW.y - 95f))
+                    } else {
+                        vfx.sendFarmerToIso(colF, rowF)
                     }
                 }
             }
-    ) {
+    } else {
+        Modifier
+            .pointerInput(toolMode, selectedSeedId) {
+                detectTapGestures { tap ->
+                    lastSwipedPlot.value = -1
+                    trySwipePlotAt(tap)
+                }
+            }
+            .pointerInput(toolMode, selectedSeedId) {
+                detectDragGestures(
+                    onDragStart = { start ->
+                        lastSwipedPlot.value = -1
+                        trySwipePlotAt(start)
+                    },
+                    onDragEnd = { lastSwipedPlot.value = -1 },
+                    onDragCancel = { lastSwipedPlot.value = -1 }
+                ) { change, _ ->
+                    change.consume()
+                    trySwipePlotAt(change.position)
+                }
+            }
+    }
+
+    Canvas(modifier = modifier.fillMaxSize().then(gestureModifier)) {
+        val tick = frameTick
+        val t = simTimeSec
         canvasSize = size
         val cam = camera
-        val scale = baseIsoScale(size) * cam.zoom
-        val cx = size.width * 0.50f + cam.panX
-        val cy = size.height * 0.53f + cam.panY
-        val toScreen: (Float, Float) -> Offset = { col, row -> mapToScreen(col * 32f, row * 32f, size, cam) }
+        val sc = baseScale(size) * cam.zoom
 
-        // 1. Meadow Fallback
-        drawRect(color = if (isNightMode) Color(0xFF1E3A2A) else Color(0xFF5D9647))
+        // Bright sunny spring meadow base (matches Sketch Town native #A7D65A!)
+        drawRect(if (isNightMode) Color(0xFF1A283A) else Color(0xFFA7D65A))
 
-        // 2. Infinite Full-Bleed Seamless 2.5D Meadow + Stream + 26x26 Estate Ground
-        drawIntoCanvas { canvas ->
-            val nc = canvas.nativeCanvas
-            nc.save()
-            nc.translate(cx, cy)
-            nc.scale(1f, isoSquash)
-            nc.rotate(45f)
-            nc.scale(scale, scale)
-            nc.drawRect(-2200f, -2200f, 2200f, 2200f, meadowPaint)
-            val half = FarmAssetAtlas.MAP_PX * 0.5f
-            val streamY0 = FarmAssetAtlas.STREAM_ROW * FarmAssetAtlas.CELL_PX - half
-            nc.drawRect(-2200f, streamY0, 2200f, streamY0 + FarmAssetAtlas.CELL_PX, streamPaint)
-            nc.translate(-half, -half)
+        fun drawIsoTile(img: ImageBitmap, col: Int, row: Int, z: Int = 0) {
+            val wx = (col - row) * FarmAssetAtlas.ISO_DX - FarmAssetAtlas.ANCHOR_X
+            val wy = (col + row) * FarmAssetAtlas.ISO_DY - z * FarmAssetAtlas.ISO_DZ - FarmAssetAtlas.ANCHOR_Y
+            val tl = worldToScreen(wx, wy, size, cam)
+            val dw = FarmAssetAtlas.TILE_W * sc
+            val dh = FarmAssetAtlas.TILE_H * sc
+            if (tl.x + dw < -40f || tl.x > size.width + 40f || tl.y + dh < -40f || tl.y > size.height + 40f) return
             drawImage(
-                image = groundBitmap,
-                srcOffset = IntOffset.Zero,
-                srcSize = IntSize(groundBitmap.width, groundBitmap.height),
-                dstOffset = IntOffset.Zero,
-                dstSize = IntSize(groundBitmap.width, groundBitmap.height),
-                filterQuality = FilterQuality.None
+                image = img,
+                dstOffset = IntOffset(tl.x.roundToInt(), tl.y.roundToInt()),
+                dstSize = IntSize(dw.roundToInt().coerceAtLeast(1), dh.roundToInt().coerceAtLeast(1))
             )
-            nc.restore()
         }
 
-        drawStreamShimmer(animPhase, size, cam, ::mapToScreen)
+        // 1. TRUE INFINITE FULL-DOMAIN PAINTERLY MEADOW, SEAMLESS ROADS & SILKY RIVER!
+        // Zero 3D cube walls, zero tile seams, zero cross-bars, zero black river edges!
+        val cTL = screenToWorld(Offset(0f, 0f), size, cam).let { worldToIso(it.x, it.y) }
+        val cTR = screenToWorld(Offset(size.width, 0f), size, cam).let { worldToIso(it.x, it.y) }
+        val cBL = screenToWorld(Offset(0f, size.height), size, cam).let { worldToIso(it.x, it.y) }
+        val cBR = screenToWorld(Offset(size.width, size.height), size, cam).let { worldToIso(it.x, it.y) }
+        val visMinCol = (minOf(cTL.first, cTR.first, cBL.first, cBR.first).toInt() - 3)
+        val visMaxCol = (maxOf(cTL.first, cTR.first, cBL.first, cBR.first).toInt() + 3)
+        val visMinRow = (minOf(cTL.second, cTR.second, cBL.second, cBR.second).toInt() - 3)
+        val visMaxRow = (maxOf(cTL.second, cTR.second, cBL.second, cBR.second).toInt() + 4)
 
-        // 3. True 2.5D Isometric Wooden Bridge flush with cobblestone road at col 12.5, row 16.5
-        drawIsometricBridge(atlas, 12.5f, FarmAssetAtlas.STREAM_ROW + 0.5f, scale, toScreen)
-
-        // 4. Depth-sorted True 2.5D Isometric Buildings, Orchard Trees, 9 Farm Crops & Props
-        val drawList = mutableListOf<Pair<Float, () -> Unit>>()
-
-        DECOR_TREES.forEach { (tc, tr, spriteXY) ->
-            drawList += (tc + tr) to {
-                val pos = toScreen(tc, tr)
-                drawGroundShadow(pos, 26f * scale, 10f * scale)
-                val dw = (96f * scale * 0.78f).roundToInt()
-                val dh = (128f * scale * 0.78f).roundToInt()
-                drawImage(
-                    image = atlas.trees,
-                    srcOffset = IntOffset(spriteXY.first, spriteXY.second),
-                    srcSize = IntSize(96, 128),
-                    dstOffset = IntOffset((pos.x - dw / 2f).roundToInt(), (pos.y - dh + 14f * scale).roundToInt()),
-                    dstSize = IntSize(dw, dh),
-                    filterQuality = FilterQuality.None
-                )
+        // 1a. Soft rolling sunlit lawn dapples anchored in infinite world space (gives painterly meadow depth!)
+        for (r in (visMinRow / 2 - 1)..(visMaxRow / 2 + 1)) {
+            for (c in (visMinCol / 2 - 1)..(visMaxCol / 2 + 1)) {
+                val h = abs((c * 73856093) xor (r * 19349663)) % 100
+                if (h < 42) {
+                    val pW = isoToWorld(c * 2f + 0.5f, r * 2f + 0.5f)
+                    val pS = worldToScreen(pW.x, pW.y, size, cam)
+                    val col = if (h % 2 == 0) Color(0x45B7E36B) else Color(0x2E8CC248)
+                    val rw = (170f + (h % 5) * 32f) * sc
+                    val rh = rw * 0.46f
+                    drawOval(col, Offset(pS.x - rw * 0.5f, pS.y - rh * 0.5f), Size(rw, rh))
+                }
             }
         }
 
-        // True 2.5D Isometric Farmhouse Cottage (col 8.4, row 10.0)
-        drawList += (8.4f + 10.0f) to {
-            val labelAnchor = drawIso25DFarmhouse(atlas, 8.4f, 10.0f, scale, isNightMode, toScreen)
-            drawBuildingLabel(
-                text = "农舍小屋",
-                pos = labelAnchor,
-                highlightDot = state.canSettleYesterday || state.canClaimZeroSpendToday,
-                paint = labelTextPaint,
-                density = density
+        // 1b. Silky-smooth continuous isometric village footpath network (zero cross-bars, zero broken junctions!)
+        val roadSegments = listOf(
+            (2.0f to 3.0f) to (9.0f to 3.0f),   // North Avenue: Farmhouse <-> North Walk <-> Wish Tree
+            (7.0f to 3.0f) to (7.0f to 5.4f),   // North Garden approach
+            (8.6f to 7.0f) to (11.8f to 7.0f),  // East Barn Lane
+            (7.0f to 8.6f) to (7.0f to 14.0f),  // South Walk straight across the Wooden Bridge
+            (4.0f to 14.0f) to (10.0f to 14.0f) // South Riverside Lane: Market <-> Bridge <-> Wishing Well
+        )
+        // Outer soft grass-edge shadow trim -> Warm sandy border -> Bright sunlit ochre road center!
+        roadSegments.forEach { (a, b) ->
+            val sA = isoToWorld(a.first, a.second).let { worldToScreen(it.x, it.y, size, cam) }
+            val sB = isoToWorld(b.first, b.second).let { worldToScreen(it.x, it.y, size, cam) }
+            drawLine(Color(0xFF8CC04B), sA, sB, strokeWidth = 66f * sc, cap = StrokeCap.Round)
+        }
+        roadSegments.forEach { (a, b) ->
+            val sA = isoToWorld(a.first, a.second).let { worldToScreen(it.x, it.y, size, cam) }
+            val sB = isoToWorld(b.first, b.second).let { worldToScreen(it.x, it.y, size, cam) }
+            drawLine(Color(0xFFD5A16A), sA, sB, strokeWidth = 54f * sc, cap = StrokeCap.Round)
+        }
+        roadSegments.forEach { (a, b) ->
+            val sA = isoToWorld(a.first, a.second).let { worldToScreen(it.x, it.y, size, cam) }
+            val sB = isoToWorld(b.first, b.second).let { worldToScreen(it.x, it.y, size, cam) }
+            drawLine(Color(0xFFEDC694), sA, sB, strokeWidth = 42f * sc, cap = StrokeCap.Round)
+        }
+        // Subtle warm stepping pebbles scattered delicately along the smooth footpaths
+        listOf(
+            3.2f to 3.0f, 5.4f to 3.0f, 8.1f to 3.0f,
+            7.0f to 4.2f, 10.2f to 7.0f, 7.0f to 9.8f,
+            7.0f to 12.6f, 5.5f to 14.0f, 8.6f to 14.0f
+        ).forEachIndexed { idx, (pc, pr) ->
+            val pW = isoToWorld(pc, pr)
+            val pS = worldToScreen(pW.x + (if (idx % 2 == 0) 8f else -9f), pW.y + 3f, size, cam)
+            drawOval(Color(0x66B8824C), Offset(pS.x - 10f * sc, pS.y - 4.5f * sc), Size(20f * sc, 9f * sc))
+        }
+
+        // 1c. Silky-smooth continuous crystal-blue isometric river extending infinitely along row = 11!
+        val rStart = isoToWorld(visMinCol - 3f, FarmAssetAtlas.RIVER_ROW.toFloat()).let { worldToScreen(it.x, it.y, size, cam) }
+        val rEnd = isoToWorld(visMaxCol + 3f, FarmAssetAtlas.RIVER_ROW.toFloat()).let { worldToScreen(it.x, it.y, size, cam) }
+        // Layered riverbank -> warm sandy shore -> shallow turquoise -> sparkling azure stream core!
+        drawLine(Color(0xFF88BE4A), rStart, rEnd, strokeWidth = 104f * sc, cap = StrokeCap.Square)
+        drawLine(Color(0xFFE4D5A3), rStart, rEnd, strokeWidth = 88f * sc, cap = StrokeCap.Square)
+        drawLine(Color(0xFF86DCF7), rStart, rEnd, strokeWidth = 72f * sc, cap = StrokeCap.Square)
+        drawLine(Color(0xFF56C6EE), rStart, rEnd, strokeWidth = 46f * sc, cap = StrokeCap.Square)
+
+        // Subtle animated white water-foam glints gliding smoothly downstream
+        val riverSpan = (visMaxCol - visMinCol + 4).coerceAtLeast(8)
+        for (i in 0 until riverSpan) {
+            val cf = visMinCol - 1f + ((i * 1.45f + t * 0.45f) % riverSpan.toFloat())
+            if (cf in 6.35f..7.65f) continue // hide cleanly beneath wooden arch footbridge
+            val laneOff = if (i % 2 == 0) -0.10f else 0.12f
+            val p1 = isoToWorld(cf, FarmAssetAtlas.RIVER_ROW.toFloat() + laneOff)
+            val p2 = isoToWorld(cf + 0.36f, FarmAssetAtlas.RIVER_ROW.toFloat() + laneOff)
+            drawLine(
+                color = Color.White.copy(alpha = 0.68f),
+                start = worldToScreen(p1.x, p1.y, size, cam),
+                end = worldToScreen(p2.x, p2.y, size, cam),
+                strokeWidth = (3.4f * sc).coerceAtLeast(1.4f),
+                cap = StrokeCap.Round
             )
         }
 
-        // Hero Wish Fruit Tree on North-East Stone Plaza (col 14.2, row 7.6)
-        drawList += (14.2f + 7.6f) to {
-            val pos = toScreen(14.2f, 7.6f)
-            val treeRect = FarmCatalog.wishTreeRects[state.wishTreeStage.coerceIn(0, 4)]
-            drawGroundShadow(pos, 32f * scale, 12f * scale)
-            val dw = (96f * scale * 1.00f).roundToInt()
-            val dh = (128f * scale * 1.00f).roundToInt()
-            drawImage(
-                image = atlas.trees,
-                srcOffset = IntOffset(treeRect.x, treeRect.y),
-                srcSize = IntSize(treeRect.w, treeRect.h),
-                dstOffset = IntOffset((pos.x - dw / 2f).roundToInt(), (pos.y - dh + 14f * scale).roundToInt()),
-                dstSize = IntSize(dw, dh),
-                filterQuality = FilterQuality.None
-            )
-            drawBuildingLabel(
-                text = "心愿果树",
-                pos = Offset(pos.x, pos.y - dh + 4f * scale),
-                highlightDot = false,
-                paint = labelTextPaint,
-                density = density
+        // Subtle wildflower accent spots on sunlit grass
+        WILDFLOWER_SPOTS.forEach { (wc, wr, variant) ->
+            val pW = isoToWorld(wc, wr)
+            val pS = worldToScreen(pW.x, pW.y, size, cam)
+            drawCelWildflowers(pS, 1.9f * sc, variant)
+        }
+
+        // 2. Depth-Sorted 2.5D Architecture, Wooden Arch Bridge, Curated Trees, Garden, Critters & Farmer!
+        val drawList = mutableListOf<Pair<Float, () -> Unit>>()
+
+        // 2-bridge: Crisp 2.5D Cel-Shaded Wooden Arch Footbridge seamlessly spanning river at (7, 11)!
+        drawList += (7 + FarmAssetAtlas.RIVER_ROW + 0.06f) to {
+            val brW = isoToWorld(7.0f, FarmAssetAtlas.RIVER_ROW.toFloat())
+            drawCelIsoBridge(worldToScreen(brW.x, brW.y, size, cam), sc)
+        }
+
+        // 2a. Curated estate perimeter trees + sparse natural countryside groves across infinite outer world
+        for (r in visMinRow..visMaxRow) {
+            for (c in visMinCol..visMaxCol) {
+                val inCore = c in 0..15 && r in 0..15
+                val treeType = if (inCore) {
+                    SCENIC_TREES[c to r]
+                } else if (r != FarmAssetAtlas.RIVER_ROW) {
+                    val h = abs((c * 73856093) xor (r * 19349663)) % 100
+                    when {
+                        h > 96 -> 10 + (h % 3)
+                        h > 92 -> h % 4
+                        else -> null
+                    }
+                } else null
+
+                if (treeType != null) {
+                    val depth = c + r + 0.16f
+                    drawList += depth to {
+                        if (treeType >= 10) {
+                            val bW = isoToWorld(c.toFloat(), r.toFloat())
+                            val bS = worldToScreen(bW.x, bW.y + 12f, size, cam)
+                            drawCelBlossomTree(bS, 2.3f * sc, treeType - 10, t)
+                        } else {
+                            val bmp = when (treeType) {
+                                0 -> atlas.treeSingle
+                                1 -> atlas.treeMultiple
+                                2 -> atlas.treePine
+                                else -> atlas.treePineLarge
+                            }
+                            drawIsoTile(bmp, c, r, z = 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Subtle mossy stones near Wish Tree & Wishing Well
+        listOf(
+            Triple(10, 2, atlas.rocksGrassN),
+            Triple(11, 13, atlas.rocksGrassE)
+        ).forEach { (rc, rr, bmp) ->
+            drawList += (rc + rr + 0.05f) to { drawIsoTile(bmp, rc, rr, z = 1) }
+        }
+
+        // 2b. Cozy Wooden Fence Courtyard around 3x3 Garden (cols 5..9, rows 5..9) with 3 open path gates!
+        val fenceItems = listOf(
+            Triple(5, 5, atlas.fenceCornerN),
+            Triple(9, 5, atlas.fenceCornerE),
+            Triple(9, 9, atlas.fenceCornerS),
+            Triple(5, 9, atlas.fenceCornerW),
+            Triple(6, 5, atlas.fenceWoodE),
+            Triple(8, 5, atlas.fenceWoodE), // North gate open at (7,5)
+            Triple(6, 9, atlas.fenceWoodE),
+            Triple(8, 9, atlas.fenceWoodE), // South gate open at (7,9)
+            Triple(5, 6, atlas.fenceWoodN),
+            Triple(5, 7, atlas.fenceWoodN),
+            Triple(5, 8, atlas.fenceWoodN),
+            Triple(9, 6, atlas.fenceWoodN),
+            Triple(9, 8, atlas.fenceWoodN)  // East gate open at (9,7)
+        )
+        fenceItems.forEach { (fc, fr, bmp) ->
+            drawList += (fc + fr + 0.08f) to { drawIsoTile(bmp, fc, fr, z = 1) }
+        }
+
+        // 2c. Hero Building 1: Colorful 2-Story Storybook Farmhouse (cols 2..3, row 2) + Balcony + Smoke
+        drawList += (2 + 2 + 0.25f) to {
+            drawIsoTile(atlas.buildingWindowsBeigeS, 2, 2, z = 1)
+            drawIsoTile(atlas.buildingStackBeigeE, 2, 2, z = 2)
+            drawIsoTile(atlas.balconyWoodE, 2, 2, z = 2)
+            drawIsoTile(atlas.roofGablePurpleN, 2, 2, z = 3)
+            if (isNightMode) {
+                val w1 = isoToWorld(2.0f, 2.0f)
+                val s1 = worldToScreen(w1.x - 16f, w1.y - 105f, size, cam)
+                drawCircle(Brush.radialGradient(listOf(Color(0x99FFB347), Color.Transparent), s1, 64f * sc), 64f * sc, s1)
+            }
+        }
+        drawList += (3 + 2 + 0.25f) to {
+            drawIsoTile(atlas.buildingDoorBeigeE, 3, 2, z = 1)
+            drawIsoTile(atlas.roofGableGreenN, 3, 2, z = 2)
+            if (isNightMode) {
+                val w2 = isoToWorld(3.0f, 2.0f)
+                val s2 = worldToScreen(w2.x - 8f, w2.y - 55f, size, cam)
+                drawCircle(Brush.radialGradient(listOf(Color(0xAAFFB347), Color.Transparent), s2, 68f * sc), 68f * sc, s2)
+            }
+            val roofTop = isoToWorld(2.2f, 1.9f)
+            for (sIdx in 0 until 3) {
+                val p = ((t * 0.42f + sIdx * 0.33f) % 1f)
+                val smPos = worldToScreen(roofTop.x + sin(t * 2f + sIdx) * 16f, roofTop.y - 310f - p * 95f, size, cam)
+                drawCircle(Color.White.copy(alpha = (1f - p) * 0.65f), (12f + p * 20f) * sc, smPos)
+            }
+            if (state.canSettleYesterday || state.canClaimZeroSpendToday) {
+                val bob = sin(t * 5f) * 8f
+                val front = isoToWorld(3.0f, 2.2f)
+                val badgePos = worldToScreen(front.x, front.y - 255f + bob, size, cam)
+                drawDiegeticBadge(badgePos, Color(0xFF10B981), Color(0xFFFEF3C7), sc)
+            }
+        }
+
+        // 2d. Hero Building 2: Serene 5-Stage Wish Tree Sanctuary (col 9, row 2 -> spacious open hillside!)
+        drawList += (9 + 2 + 0.28f) to {
+            val baseW = isoToWorld(9.0f, 2.0f)
+            val baseS = worldToScreen(baseW.x, baseW.y + 12f, size, cam)
+            drawCelWishTree(
+                stageIndex = state.wishTreeStage,
+                baseCenter = baseS,
+                unit = 2.85f * sc,
+                swayTime = t
             )
         }
 
-        // True 2.5D Isometric Wooden Barn (col 16.6, row 12.2)
-        drawList += (16.6f + 12.2f) to {
-            val labelAnchor = drawIso25DBarn(atlas, 16.6f, 12.2f, scale, isNightMode, toScreen)
-            val badge = if (state.inventoryItemCount > 0) "丰收粮仓 (${state.inventoryItemCount})" else "丰收粮仓"
-            drawBuildingLabel(
-                text = badge,
-                pos = labelAnchor,
-                highlightDot = state.inventoryItemCount > 0,
-                paint = labelTextPaint,
-                density = density
-            )
+        // 2e. Hero Building 3: Tall Rotating Windmill Silo (12,5) + Wheat (12..13, 6) + Rustic Barn (12..13, 7)
+        drawList += (12 + 5 + 0.25f) to {
+            drawIsoTile(atlas.castleTowerBaseN, 12, 5, z = 1)
+            drawIsoTile(atlas.castleTowerTopN, 12, 5, z = 2)
+            drawIsoTile(atlas.roofPointGreenN, 12, 5, z = 3)
+            val hubW = isoToWorld(12.0f, 5.0f)
+            val hubS = worldToScreen(hubW.x - 40f, hubW.y - 252f, size, cam)
+            drawCelWindmillSails(hubS, 1.85f * sc, t * 0.72f)
+        }
+        drawList += (12 + 7 + 0.25f) to {
+            drawIsoTile(atlas.buildingDoorBarnE, 12, 7, z = 1)
+            drawIsoTile(atlas.roofRoundBrownN, 12, 7, z = 2)
+            if (isNightMode) {
+                val bw = isoToWorld(12.0f, 7.0f)
+                val bs = worldToScreen(bw.x - 10f, bw.y - 52f, size, cam)
+                drawCircle(Brush.radialGradient(listOf(Color(0x99FFB347), Color.Transparent), bs, 64f * sc), 64f * sc, bs)
+            }
+        }
+        drawList += (13 + 7 + 0.25f) to {
+            drawIsoTile(atlas.buildingWindowBarnE, 13, 7, z = 1)
+            drawIsoTile(atlas.roofRoundBrownN, 13, 7, z = 2)
+            if (state.inventoryItemCount > 0) {
+                val bob = sin(t * 4.6f) * 8f
+                val bCenter = isoToWorld(12.5f, 7.0f)
+                val badgePos = worldToScreen(bCenter.x, bCenter.y - 255f + bob, size, cam)
+                drawDiegeticBadge(badgePos, Color(0xFFF59E0B), Color(0xFFFEF3C7), sc)
+            }
+        }
+        drawList += (12 + 6 + 0.10f) to { drawIsoTile(atlas.furrowWheatE, 12, 6, z = 1) }
+        drawList += (13 + 6 + 0.10f) to { drawIsoTile(atlas.furrowWheatE, 13, 6, z = 1) }
+        drawList += (12.4f + 8.3f) to {
+            val hW = isoToWorld(12.4f, 8.3f)
+            drawCelHayBales(worldToScreen(hW.x, hW.y, size, cam), 2.05f * sc)
+        }
+        drawList += (13.2f + 5.8f) to {
+            val scW = isoToWorld(13.2f, 5.8f)
+            drawCelScarecrow(worldToScreen(scW.x, scW.y, size, cam), 1.9f * sc, t)
         }
 
-        // Central 3x3 Enlarged Farm Crops (cols 11..13, rows 11..13)
+        // 2f. Hero Building 4: Riverside Farmers' Market Stall (cols 4..5, row 13) + Produce Baskets
+        drawList += (4 + 13 + 0.25f) to {
+            drawIsoTile(atlas.structureHighN, 4, 13, z = 1)
+            val basketW = isoToWorld(4.05f, 13.12f)
+            drawCelMarketBaskets(worldToScreen(basketW.x, basketW.y - 6f, size, cam), 2.15f * sc)
+            drawIsoTile(atlas.roofSlantGreenN, 4, 13, z = 2)
+        }
+        drawList += (5 + 13 + 0.25f) to {
+            drawIsoTile(atlas.structureArchE, 5, 13, z = 1)
+            val basketW = isoToWorld(5.05f, 13.12f)
+            drawCelMarketBaskets(worldToScreen(basketW.x, basketW.y - 6f, size, cam), 2.15f * sc)
+            drawIsoTile(atlas.roofSlantPurpleN, 5, 13, z = 2)
+        }
+
+        // 2g. Hero Building 5: Mossy Stone Wishing Well (col 10, row 13)
+        drawList += (10 + 13 + 0.25f) to {
+            drawIsoTile(atlas.wellS, 10, 13, z = 1)
+        }
+
+        // 2h. Cozy Wooden Lantern Posts along the paths & bridge
+        LANTERN_POSTS.forEach { (lc, lr) ->
+            drawList += (lc + lr + 0.26f) to {
+                val lW = isoToWorld(lc, lr)
+                drawCelLanternPost(worldToScreen(lW.x, lW.y, size, cam), 2.0f * sc, isNightMode)
+            }
+        }
+
+        // 2i. Central 3x3 Interactive Farm Plots (cols 5..7, rows 5..7)
         state.plots.forEach { ps ->
             val idx = ps.plot.plotIndex
             val gc = FarmAssetAtlas.FARM_START_COL + (idx % 3)
             val gr = FarmAssetAtlas.FARM_START_ROW + (idx / 3)
-            drawList += (gc + gr + 0.5f) to {
-                val pos = toScreen(gc + 0.5f, gr + 0.5f)
-                drawPlotCropAndDome(atlas, ps, pos, scale, animPhase, isNightMode)
+            val depth = gc + gr + 0.12f
+
+            drawList += depth to {
+                val soil = PlotSoilType.fromName(ps.plot.soilType)
+                drawIsoTile(atlas.furrowE, gc, gr, z = 1)
+
+                val centerW = isoToWorld(gc.toFloat(), gr.toFloat())
+                val centerS = worldToScreen(centerW.x, centerW.y, size, cam)
+
+                if (ps.isWateredRecently || soil != PlotSoilType.NORMAL) {
+                    val rx = 74f * sc
+                    val ry = 34f * sc
+                    val diamond = Path().apply {
+                        moveTo(centerS.x, centerS.y - ry)
+                        lineTo(centerS.x + rx, centerS.y)
+                        lineTo(centerS.x, centerS.y + ry)
+                        lineTo(centerS.x - rx, centerS.y)
+                        close()
+                    }
+                    val alpha = if (ps.isWateredRecently) 0.28f else 0.16f
+                    drawPath(diamond, Color(0xFF2D1608).copy(alpha = alpha))
+                }
+
+                val crop = ps.crop
+                if (crop != null) {
+                    val sway = if (ps.isMature) sin(t * 2.5f + idx) * 2.2f else 0f
+                    val isGolden = ps.effectiveContractStatus == ContractStatus.GOLDEN || soil != PlotSoilType.NORMAL
+                    drawCelCrop(
+                        cropId = crop.id,
+                        stageIndex = ps.stageIndex,
+                        baseCenter = Offset(centerS.x, centerS.y + 8f * sc),
+                        unit = 2.6f * sc,
+                        sway = sway,
+                        isGolden = isGolden
+                    )
+                    if (ps.isMature) {
+                        val bob = sin(t * 4.8f + idx) * 6f
+                        val starPos = worldToScreen(centerW.x, centerW.y - 100f + bob, size, cam)
+                        drawDiegeticBadge(
+                            center = starPos,
+                            accent = if (isGolden) Color(0xFFD97706) else Color(0xFF10B981),
+                            bg = Color(0xFFFEF9C3),
+                            sc = sc * 0.80f
+                        )
+                    } else if (!ps.isWateredRecently) {
+                        // Delicate diegetic shimmering water-need glints instead of stark 2D HUD badge!
+                        val pulse = 0.45f + 0.55f * abs(sin(t * 2.8f + idx))
+                        val gPos = worldToScreen(centerW.x + 28f, centerW.y - 18f, size, cam)
+                        drawCircle(Color(0xFF38BDF8).copy(alpha = 0.35f * pulse), 12f * sc, gPos)
+                        drawCircle(Color(0xFFBAE6FD).copy(alpha = 0.85f * pulse), 5f * sc, gPos)
+                    }
+                }
+
+                if (soil == PlotSoilType.GREENHOUSE) {
+                    val hw = 78f * sc
+                    val dome = Path().apply {
+                        moveTo(centerS.x - hw, centerS.y + 6f * sc)
+                        cubicTo(
+                            centerS.x - hw, centerS.y - 110f * sc,
+                            centerS.x + hw, centerS.y - 110f * sc,
+                            centerS.x + hw, centerS.y + 6f * sc
+                        )
+                        quadraticTo(centerS.x, centerS.y + 34f * sc, centerS.x - hw, centerS.y + 6f * sc)
+                        close()
+                    }
+                    drawPath(dome, Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color(0x28BAE6FD))))
+                    drawPath(dome, Color(0xCCFFFFFF), style = Stroke((3.2f * sc).coerceAtLeast(1.5f)))
+                }
             }
         }
 
-        // True 2.5D Isometric Seed Market Stall (col 11.4, row 18.6)
-        drawList += (11.4f + 18.6f) to {
-            val labelAnchor = drawIso25DMarketStall(atlas, 11.4f, 18.6f, scale, toScreen)
-            drawBuildingLabel(
-                text = "种子集市",
-                pos = labelAnchor,
-                highlightDot = state.emptyPlotIndex != null,
-                paint = labelTextPaint,
-                density = density
-            )
+        // 2j. Living Plump Chickens (scaled up 1.6x, off fences!) & Visible Grazing Cow!
+        critters.forEach { cr ->
+            drawList += (cr.col + cr.row + 0.24f) to {
+                val posW = isoToWorld(cr.col, cr.row)
+                val posS = worldToScreen(posW.x, posW.y, size, cam)
+                if (cr.isCow) {
+                    drawCelCow(posS, 2.35f * sc, cr.facingRight, cr.animTimer, cr.restTimer > 0f)
+                } else {
+                    drawCelChicken(posS, 2.75f * sc, cr.facingRight, cr.animTimer, cr.restTimer > 0f)
+                }
+            }
         }
 
-        // True 2.5D Isometric Stream-side Wishing Well (col 16.8, row 18.2)
-        drawList += (16.8f + 18.2f) to {
-            val labelAnchor = drawIso25DWishingWell(atlas, 16.8f, 18.2f, scale, animPhase, toScreen)
-            drawBuildingLabel(
-                text = "溪畔许愿井",
-                pos = labelAnchor,
-                highlightDot = false,
-                paint = labelTextPaint,
-                density = density
-            )
+        // 2k. Adorable Chibi Straw-Hat Farmer (higher depth bias so never clipped behind sprouts!)
+        drawList += (farmerCol.floatValue + farmerRow.floatValue + 0.38f) to {
+            val fW = isoToWorld(farmerCol.floatValue, farmerRow.floatValue)
+            val fS = worldToScreen(fW.x, fW.y, size, cam)
+            drawCelFarmer(fS, 2.35f * sc, farmerFacingRight.value, t, farmerMoving.value)
         }
 
         drawList.sortBy { it.first }
         drawList.forEach { it.second.invoke() }
 
-        // 5. Full-Screen Atmospheric Lighting Overlay
+        // 3. In-World Flying Cel-Shaded Crops arcing into the Barn!
+        vfx.flyingCrops.forEach { fc ->
+            val p = fc.t.coerceIn(0f, 1f)
+            val wx = fc.sx + (fc.tx - fc.sx) * p
+            val wy = fc.sy + (fc.ty - fc.sy) * p - sin(p * PI.toFloat()) * 210f
+            val sPos = worldToScreen(wx, wy, size, cam)
+            drawCelCrop(fc.cropId, 3, sPos, 2.0f * sc, 0f, isGolden = false)
+        }
+
+        // 4. Particles (water splashes, harvest bursts, emerald weeding sparkles)
+        vfx.particles.forEach { pt ->
+            val alpha = (1f - pt.age / pt.maxAge).coerceIn(0f, 1f)
+            val sPos = worldToScreen(pt.x, pt.y, size, cam)
+            drawCircle(pt.color.copy(alpha = alpha), pt.radius * sc, sPos)
+        }
+
+        // 5. Atmosphere: Sunlit Butterflies & Warm Sunbeam / Rain / Glowing Fireflies Night Mode!
         if (isNightMode) {
-            drawRect(color = Color(0x6E0B152C))
-            drawFireflies(animPhase)
+            drawRect(color = Color(0x4E0F1D3A))
+            // Re-bloom warm lantern halos above night tint so lights truly shine!
+            LANTERN_POSTS.forEach { (lc, lr) ->
+                val lW = isoToWorld(lc, lr)
+                val lS = worldToScreen(lW.x + 14f, lW.y - 54f, size, cam)
+                drawCircle(
+                    Brush.radialGradient(listOf(Color(0x66FFB347), Color(0x20FDE047), Color.Transparent), lS, 92f * sc),
+                    92f * sc,
+                    lS
+                )
+            }
+            for (i in 0 until 20) {
+                val fx = size.width * (0.08f + ((i * 73) % 84) / 100f) + sin(t * 1.1f + i) * 18f
+                val fy = size.height * (0.18f + ((i * 41) % 64) / 100f) + sin(t * 1.4f + i * 2) * 14f
+                val glow = (0.3f + 0.7f * abs(sin(t * 1.8f + i))).coerceIn(0f, 1f)
+                drawCircle(Color(0xFFFDE047).copy(alpha = glow * 0.40f), 15f, Offset(fx, fy))
+                drawCircle(Color(0xFFFEF9C3).copy(alpha = glow), 3.8f, Offset(fx, fy))
+            }
         } else if (state.weather == FarmWeather.RAINY) {
-            drawRect(color = Color(0x281E3A5F))
-            drawRainOverlay(rainPhase)
+            drawRect(color = Color(0x261E3A5F))
+            val rainCycle = (t * 1.25f) % 1f
+            for (i in 0 until 38) {
+                val seed = abs((i * 1973 + 9277) % 1000) / 1000f
+                val rx = ((seed * size.width * 1.25f) - rainCycle * 70f) % (size.width + 60f)
+                val ry = (((i * 0.073f + rainCycle) % 1f) * size.height)
+                drawLine(Color(0x88BAE6FD), Offset(rx, ry), Offset(rx - 7f, ry + 24f), 2.2f, StrokeCap.Round)
+            }
         } else {
-            drawSunbeamOverlay()
-            if (state.weather == FarmWeather.RAINBOW) {
-                drawRainbowArc()
+            // Warm golden sunlight wash + 5 colorful fluttering butterflies + drifting sakura petals!
+            drawRect(
+                Brush.linearGradient(
+                    listOf(Color(0x28FFF7CC), Color.Transparent),
+                    start = Offset.Zero,
+                    end = Offset(size.width * 0.80f, size.height * 0.65f)
+                )
+            )
+            val butterflyColors = listOf(Color(0xFFFDE047), Color(0xFFF472B6))
+            for (b in 0 until 2) {
+                val bc = 5.2f + b * 2.8f + sin(t * (0.42f + b * 0.1f) + b * 2f) * 1.1f
+                val br = 5.0f + b * 2.4f + kotlin.math.cos(t * (0.36f + b * 0.08f) + b) * 1.0f
+                val bW = isoToWorld(bc, br)
+                val bS = worldToScreen(bW.x, bW.y - 55f + sin(t * 4f + b) * 12f, size, cam)
+                drawCelButterfly(bS, 1.55f * sc, t * 14f + b * 2.1f, butterflyColors[b])
+            }
+            for (i in 0 until 10) {
+                val px = ((i * 137f + t * 22f) % (size.width + 40f)) - 20f
+                val py = ((i * 211f + t * 18f) % (size.height + 40f)) - 20f
+                drawCircle(Color(0x99FBCFE8), 4.2f, Offset(px + sin(t * 2f + i) * 8f, py))
+            }
+        }
+
+        // 6. Floating In-World Callout Texts
+        vfx.callouts.forEach { c ->
+            val alpha = (1f - (c.age / c.maxAge) * (c.age / c.maxAge)).coerceIn(0f, 1f)
+            val sPos = worldToScreen(c.x, c.y, size, cam)
+            calloutPaint.textSize = 13.5f * density
+            val tw = calloutPaint.measureText(c.text)
+            val padX = 10f * density
+            val pillH = 24f * density
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.94f * alpha),
+                topLeft = Offset(sPos.x - tw / 2f - padX, sPos.y - pillH / 2f),
+                size = Size(tw + padX * 2f, pillH),
+                cornerRadius = CornerRadius(pillH / 2f, pillH / 2f)
+            )
+            drawIntoCanvas { canvas ->
+                calloutPaint.color = c.color
+                calloutPaint.alpha = (alpha * 255).toInt()
+                canvas.nativeCanvas.drawText(c.text, sPos.x, sPos.y + 4.5f * density, calloutPaint)
             }
         }
     }
 }
 
-// =============================================================================
-// Pure 3-Point Affine Parallelogram Renderer (Zero Projective Blowup!)
-// =============================================================================
-
-/**
- * Maps a rectangular bitmap onto an EXACT parallelogram defined by (tl, tr, bl),
- * where br = tr + bl - tl. Uses 3-point affine setPolyToPoly which can never
- * produce projective horizon singularities in Skia hardware Canvas.
- */
-private fun drawAffineParallelogram(
-    nc: android.graphics.Canvas,
-    bmp: Bitmap,
-    tl: Offset,
-    tr: Offset,
-    bl: Offset,
-    shadeArgb: Int = 0
-) {
-    val w = bmp.width.toFloat()
-    val h = bmp.height.toFloat()
-    val src = floatArrayOf(0f, 0f, w, 0f, 0f, h)
-    val dst = floatArrayOf(tl.x, tl.y, tr.x, tr.y, bl.x, bl.y)
-    val mat = Matrix()
-    if (!mat.setPolyToPoly(src, 0, dst, 0, 3)) return
-    val paint = Paint().apply {
-        isFilterBitmap = false
-        isAntiAlias = true
-    }
-    nc.drawBitmap(bmp, mat, paint)
-    if (shadeArgb != 0) {
-        val br = Offset(tr.x + bl.x - tl.x, tr.y + bl.y - tl.y)
-        val path = android.graphics.Path().apply {
-            moveTo(tl.x, tl.y)
-            lineTo(tr.x, tr.y)
-            lineTo(br.x, br.y)
-            lineTo(bl.x, bl.y)
-            close()
-        }
-        nc.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = shadeArgb })
-    }
-}
-
-private fun lerpOffset(a: Offset, b: Offset, t: Float): Offset =
-    Offset(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
-
-private fun DrawScope.drawIsoQuad(
-    tl: Offset,
-    tr: Offset,
-    br: Offset,
-    bl: Offset,
-    color: Color,
-    strokeColor: Color? = null,
-    strokeWidth: Float = 1.5f
-) {
-    val path = Path().apply {
-        moveTo(tl.x, tl.y)
-        lineTo(tr.x, tr.y)
-        lineTo(br.x, br.y)
-        lineTo(bl.x, bl.y)
-        close()
-    }
-    drawPath(path, color = color)
-    if (strokeColor != null) {
-        drawPath(path, color = strokeColor, style = Stroke(width = strokeWidth))
-    }
-}
-
-/**
- * True 2.5D Isometric Farmhouse Cottage (all walls & roof slopes are exact 3-point affine parallelograms).
- */
-private fun DrawScope.drawIso25DFarmhouse(
-    atlas: FarmAssetAtlas,
-    gc: Float,
-    gr: Float,
-    scale: Float,
-    isNightMode: Boolean,
-    toScreen: (Float, Float) -> Offset
-): Offset {
-    val hw = 1.10f
-    val hd = 0.88f
-    val wallH = 32f * scale
-    val roofH = 24f * scale
-
-    val gBack = toScreen(gc - hw, gr - hd)
-    val gRight = toScreen(gc + hw, gr - hd)
-    val gFront = toScreen(gc + hw, gr + hd)
-    val gLeft = toScreen(gc - hw, gr + hd)
-
-    val tBack = Offset(gBack.x, gBack.y - wallH)
-    val tRight = Offset(gRight.x, gRight.y - wallH)
-    val tFront = Offset(gFront.x, gFront.y - wallH)
-    val tLeft = Offset(gLeft.x, gLeft.y - wallH)
-
-    val shOffset = Offset(12f * scale, 5f * scale)
-    drawIsoQuad(gBack + shOffset, gRight + shOffset, gFront + shOffset, gLeft + shOffset, Color(0x360F172A))
-
-    drawIntoCanvas { canvas ->
-        val nc = canvas.nativeCanvas
-        drawAffineParallelogram(nc, atlas.cottageWallTex, tLeft, tFront, gLeft, shadeArgb = 0x0AFFF8E7)
-        drawAffineParallelogram(nc, atlas.cottageWallTex, tFront, tRight, gFront, shadeArgb = 0x3C1A1008)
-    }
-
-    // Isometric wooden door on Left-Front wall
-    val dL0 = lerpOffset(gLeft, gFront, 0.36f)
-    val dR0 = lerpOffset(gLeft, gFront, 0.60f)
-    val dL1 = Offset(dL0.x, dL0.y - wallH * 0.62f)
-    val dR1 = Offset(dR0.x, dR0.y - wallH * 0.62f)
-    drawIsoQuad(dL1, dR1, dR0, dL0, Color(0xFF6B3E26), Color(0xFF3E2212), 1.4f * scale)
-    drawCircle(Color(0xFFFDE68A), 1.6f * scale, lerpOffset(dL0, dR1, 0.72f))
-
-    val winGlow = if (isNightMode) Color(0xFFFDE047) else Color(0xFFBAE6FD)
-    val lw0 = lerpOffset(gLeft, gFront, 0.70f)
-    val lw1 = lerpOffset(gLeft, gFront, 0.88f)
-    drawIsoQuad(
-        Offset(lw0.x, lw0.y - wallH * 0.70f),
-        Offset(lw1.x, lw1.y - wallH * 0.70f),
-        Offset(lw1.x, lw1.y - wallH * 0.34f),
-        Offset(lw0.x, lw0.y - wallH * 0.34f),
-        winGlow,
-        Color(0xFF4A2B16),
-        1.6f * scale
-    )
-    val rw0 = lerpOffset(gFront, gRight, 0.34f)
-    val rw1 = lerpOffset(gFront, gRight, 0.66f)
-    val rwCenter = Offset((rw0.x + rw1.x) * 0.5f, (rw0.y + rw1.y) * 0.5f - wallH * 0.52f)
-    drawIsoQuad(
-        Offset(rw0.x, rw0.y - wallH * 0.70f),
-        Offset(rw1.x, rw1.y - wallH * 0.70f),
-        Offset(rw1.x, rw1.y - wallH * 0.34f),
-        Offset(rw0.x, rw0.y - wallH * 0.34f),
-        winGlow,
-        Color(0xFF3A2010),
-        1.6f * scale
-    )
-    if (isNightMode) {
-        drawCircle(
-            brush = Brush.radialGradient(listOf(Color(0x66FDE047), Color.Transparent), center = rwCenter, radius = 24f * scale),
-            radius = 24f * scale,
-            center = rwCenter
-        )
-    }
-
-    // Exact parallelogram roof eaves & ridge (ridgeL -> ridgeR == eaveLeft -> eaveFront == eaveBack -> eaveRight!)
-    val over = 0.16f
-    val eaveBack = toScreen(gc - hw - over, gr - hd - over).let { Offset(it.x, it.y - wallH + 3f * scale) }
-    val eaveRight = toScreen(gc + hw + over, gr - hd - over).let { Offset(it.x, it.y - wallH + 3f * scale) }
-    val eaveFront = toScreen(gc + hw + over, gr + hd + over).let { Offset(it.x, it.y - wallH + 3f * scale) }
-    val eaveLeft = toScreen(gc - hw - over, gr + hd + over).let { Offset(it.x, it.y - wallH + 3f * scale) }
-    val ridgeL = Offset((eaveBack.x + eaveLeft.x) * 0.5f, (eaveBack.y + eaveLeft.y) * 0.5f - roofH)
-    val ridgeR = Offset((eaveRight.x + eaveFront.x) * 0.5f, (eaveRight.y + eaveFront.y) * 0.5f - roofH)
-
-    // Right-Front plaster gable triangle
-    val gablePeak = Offset((tRight.x + tFront.x) * 0.5f, (tRight.y + tFront.y) * 0.5f - roofH)
-    val gablePath = Path().apply {
-        moveTo(gablePeak.x, gablePeak.y)
-        lineTo(tRight.x, tRight.y)
-        lineTo(tFront.x, tFront.y)
-        close()
-    }
-    drawPath(gablePath, color = Color(0xFFD9C7AE))
-    drawPath(gablePath, color = Color(0xFF5C3A21), style = Stroke(width = 1.5f * scale))
-
-    drawIntoCanvas { canvas ->
-        val nc = canvas.nativeCanvas
-        // Upper back slope (exact parallelogram: tl=ridgeL, tr=ridgeR, bl=eaveBack)
-        drawAffineParallelogram(nc, atlas.goldenRoofTex, ridgeL, ridgeR, eaveBack, shadeArgb = 0x2620140A)
-        // Main front sunlit thatched slope (exact parallelogram: tl=ridgeL, tr=ridgeR, bl=eaveLeft)
-        drawAffineParallelogram(nc, atlas.goldenRoofTex, ridgeL, ridgeR, eaveLeft, shadeArgb = 0x08FFF4D4)
-    }
-
-    drawLine(Color(0xFF8C5A2B), ridgeL, ridgeR, strokeWidth = 2.4f * scale, cap = StrokeCap.Round)
-    drawLine(Color(0xFF6B4220), ridgeR, eaveFront, strokeWidth = 2.2f * scale, cap = StrokeCap.Round)
-    drawLine(Color(0xFF523015), ridgeR, eaveRight, strokeWidth = 2.0f * scale, cap = StrokeCap.Round)
-
-    // Brick chimney
-    val chBase = lerpOffset(ridgeL, ridgeR, 0.34f)
-    val chW = 5.5f * scale
-    val chH = 11f * scale
-    drawIsoQuad(
-        Offset(chBase.x - chW, chBase.y - chH),
-        Offset(chBase.x, chBase.y - chH + 2.8f * scale),
-        Offset(chBase.x, chBase.y + 2.8f * scale),
-        Offset(chBase.x - chW, chBase.y),
-        Color(0xFFB45309), Color(0xFF7C2D12), 1f * scale
-    )
-    drawIsoQuad(
-        Offset(chBase.x, chBase.y - chH + 2.8f * scale),
-        Offset(chBase.x + chW, chBase.y - chH),
-        Offset(chBase.x + chW, chBase.y),
-        Offset(chBase.x, chBase.y + 2.8f * scale),
-        Color(0xFF92400E), Color(0xFF5C210C), 1f * scale
-    )
-
-    return Offset((ridgeL.x + ridgeR.x) * 0.5f, minOf(ridgeL.y, ridgeR.y) - 16f * scale)
-}
-
-/**
- * True 2.5D Isometric Wooden Barn (exact 3-point affine parallelograms).
- */
-private fun DrawScope.drawIso25DBarn(
-    atlas: FarmAssetAtlas,
-    gc: Float,
-    gr: Float,
-    scale: Float,
-    isNightMode: Boolean,
-    toScreen: (Float, Float) -> Offset
-): Offset {
-    val hw = 1.00f
-    val hd = 1.12f
-    val wallH = 34f * scale
-    val roofH = 26f * scale
-
-    val gBack = toScreen(gc - hw, gr - hd)
-    val gRight = toScreen(gc + hw, gr - hd)
-    val gFront = toScreen(gc + hw, gr + hd)
-    val gLeft = toScreen(gc - hw, gr + hd)
-
-    val tBack = Offset(gBack.x, gBack.y - wallH)
-    val tRight = Offset(gRight.x, gRight.y - wallH)
-    val tFront = Offset(gFront.x, gFront.y - wallH)
-    val tLeft = Offset(gLeft.x, gLeft.y - wallH)
-
-    val shOffset = Offset(12f * scale, 5f * scale)
-    drawIsoQuad(gBack + shOffset, gRight + shOffset, gFront + shOffset, gLeft + shOffset, Color(0x360F172A))
-
-    drawIntoCanvas { canvas ->
-        val nc = canvas.nativeCanvas
-        drawAffineParallelogram(nc, atlas.barnWallTex, tLeft, tFront, gLeft, shadeArgb = 0x10FFF0D8)
-        drawAffineParallelogram(nc, atlas.barnWallTex, tFront, tRight, gFront, shadeArgb = 0x42180C06)
-    }
-
-    // Wide isometric double barn door on Left-Front wall
-    val dL0 = lerpOffset(gLeft, gFront, 0.25f)
-    val dR0 = lerpOffset(gLeft, gFront, 0.75f)
-    val dL1 = Offset(dL0.x, dL0.y - wallH * 0.72f)
-    val dR1 = Offset(dR0.x, dR0.y - wallH * 0.72f)
-    drawIsoQuad(dL1, dR1, dR0, dL0, Color(0xFF7C2D12), Color(0xFF451A03), 1.6f * scale)
-    drawLine(Color(0xFFB45309), dL1, dR0, strokeWidth = 1.5f * scale)
-    drawLine(Color(0xFFB45309), dR1, dL0, strokeWidth = 1.5f * scale)
-
-    val over = 0.15f
-    val eaveBack = toScreen(gc - hw - over, gr - hd - over).let { Offset(it.x, it.y - wallH + 3f * scale) }
-    val eaveRight = toScreen(gc + hw + over, gr - hd - over).let { Offset(it.x, it.y - wallH + 3f * scale) }
-    val eaveFront = toScreen(gc + hw + over, gr + hd + over).let { Offset(it.x, it.y - wallH + 3f * scale) }
-    val eaveLeft = toScreen(gc - hw - over, gr + hd + over).let { Offset(it.x, it.y - wallH + 3f * scale) }
-    val peakBack = Offset((eaveBack.x + eaveRight.x) * 0.5f, (eaveBack.y + eaveRight.y) * 0.5f - roofH)
-    val peakFront = Offset((eaveLeft.x + eaveFront.x) * 0.5f, (eaveLeft.y + eaveFront.y) * 0.5f - roofH)
-
-    val gablePeak = Offset((tLeft.x + tFront.x) * 0.5f, (tLeft.y + tFront.y) * 0.5f - roofH)
-    val gable = Path().apply {
-        moveTo(gablePeak.x, gablePeak.y)
-        lineTo(tLeft.x, tLeft.y)
-        lineTo(tFront.x, tFront.y)
-        close()
-    }
-    drawPath(gable, color = Color(0xFFC89B6E))
-    drawPath(gable, color = Color(0xFF5C3A21), style = Stroke(width = 1.5f * scale))
-    val loftC = Offset(gablePeak.x, gablePeak.y + roofH * 0.52f)
-    drawCircle(if (isNightMode) Color(0xFFFDE047) else Color(0xFF3E2212), 4.2f * scale, loftC)
-
-    drawIntoCanvas { canvas ->
-        val nc = canvas.nativeCanvas
-        // Exact parallelograms: (tl=peakBack, tr=peakFront, bl=eaveBack) and (tl=peakBack, tr=peakFront, bl=eaveRight)
-        drawAffineParallelogram(nc, atlas.brownRoofTex, peakBack, peakFront, eaveBack, shadeArgb = 0x10FFF0D8)
-        drawAffineParallelogram(nc, atlas.brownRoofTex, peakBack, peakFront, eaveRight, shadeArgb = 0x36120804)
-    }
-
-    drawLine(Color(0xFF5C3A21), peakBack, peakFront, strokeWidth = 2.4f * scale, cap = StrokeCap.Round)
-    drawLine(Color(0xFF6B4220), peakFront, eaveLeft, strokeWidth = 2.1f * scale, cap = StrokeCap.Round)
-    drawLine(Color(0xFF4A2B14), peakFront, eaveFront, strokeWidth = 2.1f * scale, cap = StrokeCap.Round)
-
-    val sackPos = toScreen(gc - hw - 0.25f, gr + hd + 0.22f)
-    val sackSz = (36f * scale).roundToInt()
-    drawImage(
-        image = atlas.props,
-        srcOffset = IntOffset(96, 64),
-        srcSize = IntSize(64, 64),
-        dstOffset = IntOffset((sackPos.x - sackSz / 2f).roundToInt(), (sackPos.y - sackSz * 0.72f).roundToInt()),
-        dstSize = IntSize(sackSz, sackSz),
-        filterQuality = FilterQuality.None
-    )
-
-    return Offset((peakBack.x + peakFront.x) * 0.5f, minOf(peakBack.y, peakFront.y) - 16f * scale)
-}
-
-/**
- * True 2.5D Isometric Seed Market Stall.
- */
-private fun DrawScope.drawIso25DMarketStall(
-    atlas: FarmAssetAtlas,
-    gc: Float,
-    gr: Float,
-    scale: Float,
-    toScreen: (Float, Float) -> Offset
-): Offset {
-    val hw = 1.00f
-    val hd = 0.62f
-    val counterH = 13f * scale
-    val postH = 36f * scale
-
-    val gBack = toScreen(gc - hw, gr - hd)
-    val gRight = toScreen(gc + hw, gr - hd)
-    val gFront = toScreen(gc + hw, gr + hd)
-    val gLeft = toScreen(gc - hw, gr + hd)
-
-    drawIsoQuad(
-        gBack + Offset(8f * scale, 4f * scale),
-        gRight + Offset(8f * scale, 4f * scale),
-        gFront + Offset(8f * scale, 4f * scale),
-        gLeft + Offset(8f * scale, 4f * scale),
-        Color(0x300F172A)
-    )
-
-    drawLine(Color(0xFF6B3E26), gBack, Offset(gBack.x, gBack.y - postH), strokeWidth = 2.8f * scale)
-    drawLine(Color(0xFF6B3E26), gRight, Offset(gRight.x, gRight.y - postH), strokeWidth = 2.8f * scale)
-
-    val cBack = Offset(gBack.x, gBack.y - counterH)
-    val cRight = Offset(gRight.x, gRight.y - counterH)
-    val cFront = Offset(gFront.x, gFront.y - counterH)
-    val cLeft = Offset(gLeft.x, gLeft.y - counterH)
-    drawIsoQuad(cBack, cRight, cFront, cLeft, Color(0xFFE6C296), Color(0xFF8B5A2B), 1.2f * scale)
-    drawIsoQuad(cLeft, cFront, gFront, gLeft, Color(0xFFC89660), Color(0xFF6B3E26), 1.3f * scale)
-    drawIsoQuad(cFront, cRight, gRight, gFront, Color(0xFFA67442), Color(0xFF523015), 1.3f * scale)
-
-    listOf(0.28f to 256, 0.52f to 288, 0.76f to 352).forEach { (t, sx) ->
-        val p = lerpOffset(cLeft, cFront, t)
-        val sz = (17f * scale).roundToInt()
-        drawImage(
-            image = atlas.props,
-            srcOffset = IntOffset(sx, 288),
-            srcSize = IntSize(32, 32),
-            dstOffset = IntOffset((p.x - sz / 2f).roundToInt(), (p.y - sz * 0.75f).roundToInt()),
-            dstSize = IntSize(sz, sz),
-            filterQuality = FilterQuality.None
-        )
-    }
-
-    drawLine(Color(0xFF7C4A2B), gLeft, Offset(gLeft.x, gLeft.y - postH * 0.84f), strokeWidth = 2.8f * scale)
-    drawLine(Color(0xFF5C341C), gFront, Offset(gFront.x, gFront.y - postH * 0.84f), strokeWidth = 2.8f * scale)
-
-    val aBack = toScreen(gc - hw - 0.14f, gr - hd - 0.14f).let { Offset(it.x, it.y - postH) }
-    val aRight = toScreen(gc + hw + 0.14f, gr - hd - 0.14f).let { Offset(it.x, it.y - postH) }
-    val aFront = toScreen(gc + hw + 0.14f, gr + hd + 0.16f).let { Offset(it.x, it.y - postH * 0.78f) }
-    val aLeft = toScreen(gc - hw - 0.14f, gr + hd + 0.16f).let { Offset(it.x, it.y - postH * 0.78f) }
-
-    val stripes = 6
-    for (i in 0 until stripes) {
-        val t0 = i.toFloat() / stripes
-        val t1 = (i + 1).toFloat() / stripes
-        val stripeColor = if (i % 2 == 0) Color(0xFF10B981) else Color(0xFFFFFBEB)
-        val valColor = if (i % 2 == 0) Color(0xFF047857) else Color(0xFFE2E8F0)
-        val sTL = lerpOffset(aBack, aRight, t0)
-        val sTR = lerpOffset(aBack, aRight, t1)
-        val sBR = lerpOffset(aLeft, aFront, t1)
-        val sBL = lerpOffset(aLeft, aFront, t0)
-        drawIsoQuad(sTL, sTR, sBR, sBL, stripeColor)
-        val drop = 5f * scale
-        drawIsoQuad(sBL, sBR, Offset(sBR.x, sBR.y + drop), Offset(sBL.x, sBL.y + drop), valColor)
-    }
-    drawIsoQuad(aBack, aRight, aFront, aLeft, Color.Transparent, Color(0xFF065F46), 1.3f * scale)
-
-    return Offset((aBack.x + aRight.x) * 0.5f, minOf(aBack.y, aRight.y) - 16f * scale)
-}
-
-/**
- * True 2.5D Isometric Wishing Well (strictly 3-point affine parallelograms — zero blowup!).
- */
-private fun DrawScope.drawIso25DWishingWell(
-    atlas: FarmAssetAtlas,
-    gc: Float,
-    gr: Float,
-    scale: Float,
-    animPhase: Float,
-    toScreen: (Float, Float) -> Offset
-): Offset {
-    val r = 0.62f
-    val baseH = 15f * scale
-    val postH = 36f * scale
-    val roofH = 14f * scale
-
-    val gBack = toScreen(gc - r, gr - r)
-    val gRight = toScreen(gc + r, gr - r)
-    val gFront = toScreen(gc + r, gr + r)
-    val gLeft = toScreen(gc - r, gr + r)
-
-    val tBack = Offset(gBack.x, gBack.y - baseH)
-    val tRight = Offset(gRight.x, gRight.y - baseH)
-    val tFront = Offset(gFront.x, gFront.y - baseH)
-    val tLeft = Offset(gLeft.x, gLeft.y - baseH)
-
-    drawGroundShadow(toScreen(gc, gr), 26f * scale, 12f * scale)
-
-    drawIntoCanvas { canvas ->
-        val nc = canvas.nativeCanvas
-        drawAffineParallelogram(nc, atlas.stoneWallTex, tLeft, tFront, gLeft, shadeArgb = 0x10FFFFFF)
-        drawAffineParallelogram(nc, atlas.stoneWallTex, tFront, tRight, gFront, shadeArgb = 0x3C0F172A)
-    }
-    drawIsoQuad(tBack, tRight, tFront, tLeft, Color(0xFF94A3B8), Color(0xFF475569), 1.4f * scale)
-    val waterCenter = Offset((tBack.x + tFront.x) * 0.5f, (tBack.y + tFront.y) * 0.5f)
-    drawOval(
-        color = Color(0xFF0284C7),
-        topLeft = Offset(waterCenter.x - 10f * scale, waterCenter.y - 5f * scale),
-        size = Size(20f * scale, 10f * scale)
-    )
-    val shimmer = 0.4f + 0.5f * abs(sin(animPhase * 1.5f))
-    drawLine(
-        Color.White.copy(alpha = shimmer),
-        Offset(waterCenter.x - 5f * scale, waterCenter.y),
-        Offset(waterCenter.x + 3f * scale, waterCenter.y),
-        strokeWidth = 1.6f * scale,
-        cap = StrokeCap.Round
-    )
-
-    val postL = Offset((tBack.x + tLeft.x) * 0.5f, (tBack.y + tLeft.y) * 0.5f)
-    val postR = Offset((tRight.x + tFront.x) * 0.5f, (tRight.y + tFront.y) * 0.5f)
-    val topL = Offset(postL.x, postL.y - (postH - baseH))
-    val topR = Offset(postR.x, postR.y - (postH - baseH))
-    drawLine(Color(0xFF6B3E26), postL, topL, strokeWidth = 3f * scale)
-    drawLine(Color(0xFF523015), postR, topR, strokeWidth = 3f * scale)
-    val midBar = lerpOffset(topL, topR, 0.5f)
-    drawLine(Color(0xFFD6B284), topL, topR, strokeWidth = 2f * scale)
-    drawLine(Color(0xFFE5C89E), midBar, waterCenter, strokeWidth = 1.5f * scale)
-
-    // Exact 3-point affine parallelograms for Wishing Well pitched roof!
-    val over = 0.16f
-    val eBack = toScreen(gc - r - over, gr - r - over).let { Offset(it.x, it.y - postH + 2f * scale) }
-    val eRight = toScreen(gc + r + over, gr - r - over).let { Offset(it.x, it.y - postH + 2f * scale) }
-    val eFront = toScreen(gc + r + over, gr + r + over).let { Offset(it.x, it.y - postH + 2f * scale) }
-    val eLeft = toScreen(gc - r - over, gr + r + over).let { Offset(it.x, it.y - postH + 2f * scale) }
-    val ridgeL = Offset((eBack.x + eLeft.x) * 0.5f, (eBack.y + eLeft.y) * 0.5f - roofH)
-    val ridgeR = Offset((eRight.x + eFront.x) * 0.5f, (eRight.y + eFront.y) * 0.5f - roofH)
-
-    drawIntoCanvas { canvas ->
-        val nc = canvas.nativeCanvas
-        drawAffineParallelogram(nc, atlas.brownRoofTex, ridgeL, ridgeR, eBack, shadeArgb = 0x26120804)
-        drawAffineParallelogram(nc, atlas.brownRoofTex, ridgeL, ridgeR, eLeft, shadeArgb = 0x08FFEBD2)
-    }
-    drawLine(Color(0xFF5C3A21), ridgeL, ridgeR, strokeWidth = 2.2f * scale, cap = StrokeCap.Round)
-    drawLine(Color(0xFF4A2B14), ridgeR, eFront, strokeWidth = 1.8f * scale, cap = StrokeCap.Round)
-    drawLine(Color(0xFF4A2B14), ridgeR, eRight, strokeWidth = 1.8f * scale, cap = StrokeCap.Round)
-
-    return Offset((ridgeL.x + ridgeR.x) * 0.5f, minOf(ridgeL.y, ridgeR.y) - 16f * scale)
-}
-
-/**
- * True 2.5D Isometric Wooden Bridge aligned strictly across the diagonal stream (3-point affine!).
- */
-private fun DrawScope.drawIsometricBridge(
-    atlas: FarmAssetAtlas,
-    gc: Float,
-    gr: Float,
-    scale: Float,
-    toScreen: (Float, Float) -> Offset
-) {
-    val hw = 0.68f
-    val hd = 0.72f
-    val pBack = toScreen(gc - hw, gr - hd)
-    val pRight = toScreen(gc + hw, gr - hd)
-    val pFront = toScreen(gc + hw, gr + hd)
-    val pLeft = toScreen(gc - hw, gr + hd)
-
-    drawIsoQuad(
-        pBack + Offset(0f, 5f * scale),
-        pRight + Offset(0f, 5f * scale),
-        pFront + Offset(0f, 5f * scale),
-        pLeft + Offset(0f, 5f * scale),
-        Color(0x400C243B)
-    )
-
-    drawIntoCanvas { canvas ->
-        drawAffineParallelogram(canvas.nativeCanvas, atlas.woodPlankTex, pBack, pRight, pLeft)
-    }
-
-    val railH = 8.5f * scale
-    drawLine(Color(0xFF7C4A2B), pBack, Offset(pBack.x, pBack.y - railH), strokeWidth = 2.2f * scale)
-    drawLine(Color(0xFF7C4A2B), pLeft, Offset(pLeft.x, pLeft.y - railH), strokeWidth = 2.2f * scale)
-    drawLine(Color(0xFFD6A876), Offset(pBack.x, pBack.y - railH), Offset(pLeft.x, pLeft.y - railH), strokeWidth = 2.4f * scale, cap = StrokeCap.Round)
-
-    drawLine(Color(0xFF5C341C), pRight, Offset(pRight.x, pRight.y - railH), strokeWidth = 2.2f * scale)
-    drawLine(Color(0xFF5C341C), pFront, Offset(pFront.x, pFront.y - railH), strokeWidth = 2.2f * scale)
-    drawLine(Color(0xFFB38252), Offset(pRight.x, pRight.y - railH), Offset(pFront.x, pFront.y - railH), strokeWidth = 2.4f * scale, cap = StrokeCap.Round)
-}
-
-// =============================================================================
-// Shared Crops, Labels & Atmospheric Effects
-// =============================================================================
-
-private fun DrawScope.drawGroundShadow(center: Offset, rx: Float, ry: Float) {
-    drawOval(
-        color = Color(0x3A0F172A),
-        topLeft = Offset(center.x - rx, center.y - ry * 0.4f),
-        size = Size(rx * 2f, ry * 1.4f)
-    )
-}
-
-private fun DrawScope.drawPlotCropAndDome(
-    atlas: FarmAssetAtlas,
-    ps: PlotGrowthState,
-    pos: Offset,
-    scale: Float,
-    animPhase: Float,
-    isNightMode: Boolean
-) {
-    val crop = ps.crop
-    val soil = PlotSoilType.fromName(ps.plot.soilType)
-
-    if (crop != null) {
-        val sr = crop.stageRects[ps.stageIndex.coerceIn(0, 3)]
-        val isTall = sr.h == 64
-        val spriteScale = scale * 1.04f
-        val dw = (sr.w * spriteScale).roundToInt()
-        val dh = (sr.h * spriteScale).roundToInt()
-        val swayX = if (ps.isMature) sin(animPhase + ps.plot.plotIndex) * 1.3f * scale else 0f
-
-        drawGroundShadow(pos, 12f * scale, 5.5f * scale)
-        drawImage(
-            image = atlas.crops,
-            srcOffset = IntOffset(sr.x, sr.y),
-            srcSize = IntSize(sr.w, sr.h),
-            dstOffset = IntOffset(
-                (pos.x - dw / 2f + swayX).roundToInt(),
-                (pos.y - dh + 8f * scale).roundToInt()
-            ),
-            dstSize = IntSize(dw, dh),
-            filterQuality = FilterQuality.None
-        )
-
-        if (ps.isMature) {
-            val bob = sin(animPhase * 2f + ps.plot.plotIndex) * 2.4f * scale
-            val badgeY = pos.y - (if (isTall) 60f else 30f) * scale + bob
-            val isGolden = ps.effectiveContractStatus == ContractStatus.GOLDEN || soil != PlotSoilType.NORMAL
-            drawCircle(
-                color = if (isGolden) Color(0xFFFEF3C7) else Color.White,
-                radius = 6.2f * scale,
-                center = Offset(pos.x, badgeY)
-            )
-            drawCircle(
-                color = if (isGolden) Color(0xFFD97706) else Color(0xFF10B981),
-                radius = 3.0f * scale,
-                center = Offset(pos.x, badgeY)
-            )
-        } else if (!ps.isWateredRecently) {
-            val bob = sin(animPhase * 1.6f + ps.plot.plotIndex) * 1.8f * scale
-            drawCircle(
-                color = Color(0xFF38BDF8),
-                radius = 3.6f * scale,
-                center = Offset(pos.x + 11f * scale, pos.y - 21f * scale + bob)
-            )
-        }
-    } else {
-        val r = 4.2f * scale
-        drawLine(Color.White.copy(alpha = 0.42f), Offset(pos.x - r, pos.y), Offset(pos.x + r, pos.y), strokeWidth = 1.6f * scale, cap = StrokeCap.Round)
-        drawLine(Color.White.copy(alpha = 0.42f), Offset(pos.x, pos.y - r), Offset(pos.x, pos.y + r), strokeWidth = 1.6f * scale, cap = StrokeCap.Round)
-    }
-
-    if (soil == PlotSoilType.GREENHOUSE) {
-        val hw = 21f * scale
-        val hh = 11f * scale
-        if (isNightMode) {
-            drawCircle(
-                brush = Brush.radialGradient(
-                    listOf(Color(0x66FDE047), Color.Transparent),
-                    center = Offset(pos.x, pos.y - 12f * scale),
-                    radius = 28f * scale
-                ),
-                radius = 28f * scale,
-                center = Offset(pos.x, pos.y - 12f * scale)
-            )
-        }
-        val dome = Path().apply {
-            moveTo(pos.x - hw, pos.y + 2f * scale)
-            cubicTo(pos.x - hw, pos.y - 36f * scale, pos.x + hw, pos.y - 36f * scale, pos.x + hw, pos.y + 2f * scale)
-            quadraticTo(pos.x, pos.y + hh + 2f * scale, pos.x - hw, pos.y + 2f * scale)
-            close()
-        }
-        drawPath(
-            path = dome,
-            brush = Brush.verticalGradient(listOf(Color(0x78FFFFFF), Color(0x38BAE6FD), Color(0x55FFFFFF)))
-        )
-        drawPath(dome, color = Color.White.copy(alpha = 0.85f), style = Stroke(width = 1.4f * scale))
-    }
-}
-
-private fun DrawScope.drawBuildingLabel(
-    text: String,
-    pos: Offset,
-    highlightDot: Boolean,
-    paint: Paint,
-    density: Float
-) {
-    val textPx = 11.5f * density
-    paint.textSize = textPx
-    val textW = paint.measureText(text)
-    val padX = 10f * density
-    val dotSpace = if (highlightDot) 10f * density else 0f
-    val pillW = textW + padX * 2 + dotSpace
-    val pillH = textPx + 10f * density
-    val left = pos.x - pillW / 2f
-    val top = pos.y - pillH / 2f
-
-    drawRoundRect(
-        color = Color(0xECFFFFFF),
-        topLeft = Offset(left, top),
-        size = Size(pillW, pillH),
-        cornerRadius = CornerRadius(pillH / 2f, pillH / 2f)
-    )
-    drawRoundRect(
-        color = Color(0x382563EB),
-        topLeft = Offset(left, top),
-        size = Size(pillW, pillH),
-        cornerRadius = CornerRadius(pillH / 2f, pillH / 2f),
-        style = Stroke(width = 1f * density)
-    )
-
-    if (highlightDot) {
-        drawCircle(
-            color = Color(0xFF10B981),
-            radius = 3.6f * density,
-            center = Offset(left + 9.5f * density, pos.y)
-        )
-    }
-
-    drawIntoCanvas { canvas ->
-        paint.color = android.graphics.Color.rgb(15, 23, 42)
-        val textX = pos.x + if (highlightDot) 4.5f * density else 0f
-        val baseline = pos.y + textPx * 0.35f
-        canvas.nativeCanvas.drawText(text, textX, baseline, paint)
-    }
-}
-
-private fun DrawScope.drawStreamShimmer(
-    animPhase: Float,
-    size: Size,
-    cam: EstateCameraState,
-    mapToScreen: (Float, Float, Size, EstateCameraState) -> Offset
-) {
-    val streamY = (FarmAssetAtlas.STREAM_ROW + 0.48f) * 32f
-    for (i in 0 until 14) {
-        val col = (i * 1.9f + (animPhase / (2f * PI.toFloat())) * 1.8f) % 25f
-        val p1 = mapToScreen(col * 32f, streamY, size, cam)
-        val p2 = mapToScreen((col + 0.5f) * 32f, streamY, size, cam)
-        drawLine(
-            color = Color.White.copy(alpha = 0.55f),
-            start = p1,
-            end = p2,
-            strokeWidth = 2.4f * cam.zoom,
-            cap = StrokeCap.Round
-        )
-    }
-}
-
-private fun DrawScope.drawRainbowArc() {
-    val colors = listOf(Color(0x2EFB7185), Color(0x2EFBBF24), Color(0x2E34D399), Color(0x2E38BDF8))
-    colors.forEachIndexed { idx, color ->
-        val inset = 24f + idx * 14f
-        drawArc(
-            color = color,
-            startAngle = 195f,
-            sweepAngle = 150f,
-            useCenter = false,
-            topLeft = Offset(inset, size.height * 0.08f + inset * 0.5f),
-            size = Size(size.width - inset * 2, size.width * 0.85f),
-            style = Stroke(width = 12f, cap = StrokeCap.Round)
-        )
-    }
-}
-
-private fun DrawScope.drawSunbeamOverlay() {
-    val beam = Path().apply {
-        moveTo(0f, 0f)
-        lineTo(size.width * 0.42f, 0f)
-        lineTo(size.width * 0.90f, size.height * 0.58f)
-        lineTo(size.width * 0.25f, size.height * 0.58f)
-        close()
-    }
-    drawPath(
-        path = beam,
-        brush = Brush.linearGradient(
-            colors = listOf(Color(0x28FFFBE0), Color.Transparent),
-            start = Offset.Zero,
-            end = Offset(size.width * 0.80f, size.height * 0.58f)
-        )
-    )
-}
-
-private fun DrawScope.drawRainOverlay(rainPhase: Float) {
-    val dropColor = Color(0x88BAE6FD)
-    for (i in 0 until 40) {
-        val seed = abs((i * 1973 + 9277) % 1000) / 1000f
-        val x = ((seed * size.width * 1.25f) - rainPhase * 70f) % (size.width + 60f)
-        val y = (((i * 0.073f + rainPhase) % 1f) * size.height)
-        drawLine(
-            color = dropColor,
-            start = Offset(x, y),
-            end = Offset(x - 7f, y + 24f),
-            strokeWidth = 2.2f,
-            cap = StrokeCap.Round
-        )
-    }
-}
-
-private fun DrawScope.drawFireflies(animPhase: Float) {
-    for (i in 0 until 18) {
-        val fx = size.width * (0.08f + ((i * 73) % 84) / 100f) + sin(animPhase + i) * 16f
-        val fy = size.height * (0.18f + ((i * 41) % 64) / 100f) + sin(animPhase * 1.3f + i * 2) * 12f
-        val glow = (0.3f + 0.7f * abs(sin(animPhase * 1.5f + i))).coerceIn(0f, 1f)
-        drawCircle(color = Color(0xFFFDE047).copy(alpha = glow * 0.35f), radius = 13f, center = Offset(fx, fy))
-        drawCircle(color = Color(0xFFFEF9C3).copy(alpha = glow), radius = 3.4f, center = Offset(fx, fy))
-    }
+private fun DrawScope.drawDiegeticBadge(center: Offset, accent: Color, bg: Color, sc: Float) {
+    drawCircle(Color(0x2B0F172A), radius = 25f * sc, center = Offset(center.x, center.y + 4f * sc))
+    drawCircle(Color(0xFF2B2320), radius = 24f * sc, center = center)
+    drawCircle(bg, radius = 21f * sc, center = center)
+    drawCircle(accent, radius = 10.5f * sc, center = center)
 }

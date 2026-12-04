@@ -257,10 +257,10 @@ object FarmCatalog {
     }
 
     val wishTreeRects: List<SpriteRect> = listOf(
-        SpriteRect(0, 384, 96, 128),    // Stage 0: Sapling
-        SpriteRect(0, 128, 96, 128),    // Stage 1: Medium young
-        SpriteRect(288, 0, 96, 128),    // Stage 2: Lush leafy
-        SpriteRect(288, 512, 96, 128),  // Stage 3: Cherry blossom flowering
-        SpriteRect(384, 2048, 96, 128)  // Stage 4: Heavy ripe golden citrus
+        SpriteRect(28, 451, 39, 60),    // Stage 0: Oak sapling
+        SpriteRect(20, 313, 50, 71),    // Stage 1: Young oak
+        SpriteRect(11, 155, 71, 101),   // Stage 2: Lush leafy oak
+        SpriteRect(292, 2054, 83, 122), // Stage 3: Full fruited oak
+        SpriteRect(388, 2054, 83, 122)  // Stage 4: Heavy ripe golden citrus oak
     )
 }
