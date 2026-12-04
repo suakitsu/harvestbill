@@ -27,7 +27,7 @@ class ShakeTriggerManager(
 
     fun setEnabled(enabled: Boolean) {
         if (enabled && !isRegistered && accelerometer != null) {
-            sensorManager?.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_UI)
+            sensorManager?.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_NORMAL)
             isRegistered = true
         } else if (!enabled && isRegistered) {
             sensorManager?.unregisterListener(this)

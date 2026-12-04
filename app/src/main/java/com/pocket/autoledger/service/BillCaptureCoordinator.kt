@@ -38,16 +38,22 @@ class BillCaptureCoordinator(
     )
     private val overlayManager = ConfirmOverlayManager(context)
 
-    fun onCandidateCaptured(candidate: BillCandidate, sourcePackage: String, bypassEnabledCheck: Boolean = false) {
+    fun onCandidateCaptured(
+        candidate: BillCandidate,
+        sourcePackage: String,
+        bypassEnabledCheck: Boolean = false,
+        bypassDedup: Boolean = false
+    ) {
         scope.launch {
-            processCandidate(candidate, sourcePackage, bypassEnabledCheck)
+            processCandidate(candidate, sourcePackage, bypassEnabledCheck, bypassDedup)
         }
     }
 
     suspend fun processCandidate(
         candidate: BillCandidate,
         sourcePackage: String,
-        bypassEnabledCheck: Boolean = false
+        bypassEnabledCheck: Boolean = false,
+        bypassDedup: Boolean = false
     ) {
         repository.ensureInitialized()
         val settings = settingsStore.current()
@@ -64,67 +70,69 @@ class BillCaptureCoordinator(
             if (candidate.type == TransactionType.TRANSFER && !settings.recordTransfers) return
         }
 
-        // If the floating confirmation popup is already showing for this exact bill fingerprint, don't flicker/re-pop
-        if (overlayManager.isShowingFingerprint(candidate.fingerprint)) {
-            return
-        }
-
-        val decision = deduplicator.evaluate(
-            candidate = candidate,
-            findDbRecent = { fp, win -> repository.findRecentDuplicate(fp, win) },
-            findDbRecentCrossChannel = { type, amount, win ->
-                repository.findRecentByAmountAndType(type, amount, win)
-            }
-        )
-
-        when (decision) {
-            is DedupDecision.DropDuplicate -> {
-                repository.logCapture(
-                    source = candidate.source.name,
-                    packageName = sourcePackage,
-                    status = CaptureStatus.IGNORED_DUPLICATE,
-                    summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)} (${decision.reason})",
-                    rawText = candidate.rawSummary
-                )
+        if (!bypassDedup) {
+            // If the floating confirmation popup is already showing for this exact bill fingerprint, don't flicker/re-pop
+            if (overlayManager.isShowingFingerprint(candidate.fingerprint)) {
                 return
             }
 
-            is DedupDecision.MergeIntoExisting -> {
-                val existing = repository.getTransactionById(decision.existingTransactionId)
-                if (existing != null) {
-                    val newMerchant = decision.betterMerchant ?: existing.merchant
-                    val newMethod = decision.betterPaymentMethod ?: existing.paymentMethod
-                    val reClassified = if (decision.betterMerchant != null) {
-                        classifier.classify(
-                            merchant = newMerchant,
-                            rawSummary = candidate.rawSummary,
-                            amountCents = existing.amountCents,
-                            type = TransactionType.fromName(existing.type),
-                            settings = settings
-                        )
-                    } else null
+            val decision = deduplicator.evaluate(
+                candidate = candidate,
+                findDbRecent = { fp, win -> repository.findRecentDuplicate(fp, win) },
+                findDbRecentCrossChannel = { type, amount, win ->
+                    repository.findRecentByAmountAndType(type, amount, win)
+                }
+            )
 
-                    repository.updateTransaction(
-                        existing.copy(
-                            merchant = newMerchant,
-                            paymentMethod = newMethod,
-                            categoryId = reClassified?.categoryId ?: existing.categoryId,
-                            categoryName = reClassified?.categoryName ?: existing.categoryName
-                        ),
-                        learnMerchant = false
-                    )
+            when (decision) {
+                is DedupDecision.DropDuplicate -> {
                     repository.logCapture(
                         source = candidate.source.name,
                         packageName = sourcePackage,
-                        status = CaptureStatus.MERGED,
-                        summary = "合并补全：商户=$newMerchant / 方式=$newMethod",
+                        status = CaptureStatus.IGNORED_DUPLICATE,
+                        summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)} (${decision.reason})",
                         rawText = candidate.rawSummary
                     )
+                    return
                 }
-                return
-            }
 
-            DedupDecision.AcceptNew -> Unit
+                is DedupDecision.MergeIntoExisting -> {
+                    val existing = repository.getTransactionById(decision.existingTransactionId)
+                    if (existing != null) {
+                        val newMerchant = decision.betterMerchant ?: existing.merchant
+                        val newMethod = decision.betterPaymentMethod ?: existing.paymentMethod
+                        val reClassified = if (decision.betterMerchant != null) {
+                            classifier.classify(
+                                merchant = newMerchant,
+                                rawSummary = candidate.rawSummary,
+                                amountCents = existing.amountCents,
+                                type = TransactionType.fromName(existing.type),
+                                settings = settings
+                            )
+                        } else null
+
+                        repository.updateTransaction(
+                            existing.copy(
+                                merchant = newMerchant,
+                                paymentMethod = newMethod,
+                                categoryId = reClassified?.categoryId ?: existing.categoryId,
+                                categoryName = reClassified?.categoryName ?: existing.categoryName
+                            ),
+                            learnMerchant = false
+                        )
+                        repository.logCapture(
+                            source = candidate.source.name,
+                            packageName = sourcePackage,
+                            status = CaptureStatus.MERGED,
+                            summary = "合并补全：商户=$newMerchant / 方式=$newMethod",
+                            rawText = candidate.rawSummary
+                        )
+                    }
+                    return
+                }
+
+                DedupDecision.AcceptNew -> Unit
+            }
         }
 
         val classification = classifier.classify(

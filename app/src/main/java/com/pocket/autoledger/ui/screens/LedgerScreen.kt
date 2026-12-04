@@ -19,7 +19,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -564,18 +563,17 @@ private fun FrostedHeroCard(
     onTapSummary: () -> Unit
 ) {
     val shape = RoundedCornerShape(28.dp)
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(
-                elevation = 14.dp,
-                shape = shape,
-                ambientColor = GlassPrimary.copy(alpha = 0.14f),
-                spotColor = GlassPrimary.copy(alpha = 0.14f)
-            )
-            .clip(shape)
-            .background(Brush.linearGradient(listOf(GlassSkyTop, Color.White, GlassSkyBottom)))
-    ) {
+    val boxModifier = Modifier
+        .fillMaxWidth()
+        .shadow(
+            elevation = 6.dp,
+            shape = shape,
+            ambientColor = GlassPrimary.copy(alpha = 0.12f),
+            spotColor = GlassPrimary.copy(alpha = 0.12f)
+        )
+        .clip(shape)
+        .background(Brush.linearGradient(listOf(GlassSkyTop, Color.White, GlassSkyBottom)))
+    Box(modifier = boxModifier) {
         Box(
             modifier = Modifier
                 .size(160.dp)
@@ -730,6 +728,7 @@ private fun SwipeableTransactionCard(
     var isHolding by remember(tx.id) { mutableStateOf(false) }
     var menuOpenedAtMs by remember(tx.id) { mutableLongStateOf(0L) }
     val currentOnTopMenuOpen by rememberUpdatedState(onTopMenuOpen)
+    val currentIsOpened by rememberUpdatedState(isOpened)
 
     val holdScale by animateFloatAsState(
         targetValue = if (isHolding) 0.982f else 1f,
@@ -753,12 +752,8 @@ private fun SwipeableTransactionCard(
         }
     }
 
-    val revealProgress = (-offsetX.value / revealWidthPx).coerceIn(0f, 1f)
-
     Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(IntrinsicSize.Min)
+        modifier = modifier.fillMaxWidth()
     ) {
         // Floating frosted 3-option capsule directly above the card on >= 1s long press
         if (showTopMenu) {
@@ -839,49 +834,56 @@ private fun SwipeableTransactionCard(
             }
         }
 
-        // Right-side 3 action buttons revealed on right-to-left swipe: 编辑 / 置顶 / 删除
-        Row(
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .width(revealWidthDp)
-                .fillMaxHeight()
-                .padding(start = 8.dp)
-                .graphicsLayer {
-                    alpha = (revealProgress * 1.25f).coerceIn(0f, 1f)
-                    val scale = 0.90f + 0.10f * revealProgress
-                    scaleX = scale
-                    scaleY = scale
-                },
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+        // Right-side 3 action buttons matched to parent card height via matchParentSize (zero IntrinsicSize double-measure!)
+        // Reads offsetX.value exclusively inside graphicsLayer so swiping causes ZERO recompositions.
+        Box(
+            modifier = Modifier.matchParentSize(),
+            contentAlignment = Alignment.CenterEnd
         ) {
-            SwipeActionTile(
-                icon = Icons.Rounded.Edit,
-                label = "编辑",
-                containerColor = GlassPrimary,
-                onClick = onEdit,
-                modifier = Modifier.weight(1f).fillMaxHeight()
-            )
-            SwipeActionTile(
-                icon = Icons.Rounded.PushPin,
-                label = if (tx.isPinned) "取消" else "置顶",
-                containerColor = if (tx.isPinned) Color(0xFFD97706) else Color(0xFF0284C7),
-                onClick = onTogglePin,
-                modifier = Modifier.weight(1f).fillMaxHeight()
-            )
-            SwipeActionTile(
-                icon = Icons.Rounded.DeleteOutline,
-                label = "删除",
-                containerColor = ExpenseRed,
-                onClick = onDelete,
-                modifier = Modifier.weight(1f).fillMaxHeight()
-            )
+            Row(
+                modifier = Modifier
+                    .width(revealWidthDp)
+                    .fillMaxHeight()
+                    .padding(start = 8.dp)
+                    .graphicsLayer {
+                        val progress = (-offsetX.value / revealWidthPx).coerceIn(0f, 1f)
+                        alpha = (progress * 1.25f).coerceIn(0f, 1f)
+                        val scale = 0.90f + 0.10f * progress
+                        scaleX = scale
+                        scaleY = scale
+                    },
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SwipeActionTile(
+                    icon = Icons.Rounded.Edit,
+                    label = "编辑",
+                    containerColor = GlassPrimary,
+                    onClick = onEdit,
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                )
+                SwipeActionTile(
+                    icon = Icons.Rounded.PushPin,
+                    label = if (tx.isPinned) "取消" else "置顶",
+                    containerColor = if (tx.isPinned) Color(0xFFD97706) else Color(0xFF0284C7),
+                    onClick = onTogglePin,
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                )
+                SwipeActionTile(
+                    icon = Icons.Rounded.DeleteOutline,
+                    label = "删除",
+                    containerColor = ExpenseRed,
+                    onClick = onDelete,
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                )
+            }
         }
 
         // Foreground bill card:
-        // - Single tap: ignored (closes if swiped open) -> zero accidental edit
-        // - Swipe right-to-left: reveals 3 action buttons
-        // - Hold >= 1 second: blooms floating 3-option frosted capsule directly above the card
+        // - Must use lambda Modifier.offset { IntOffset(...) } so the card's touch hit-box actually moves
+        //   left and exposes the 3 right-side buttons (编辑 / 置顶 / 删除) for direct clicks!
+        // - Single tap: ignored when closed; closes smoothly when swiped open.
+        // - Hold >= 1 second (only when NOT swiped open): blooms floating 3-option capsule above the card.
         TransactionRowCard(
             tx = tx,
             category = category,
@@ -894,6 +896,9 @@ private fun SwipeableTransactionCard(
                             requireUnconsumed = false,
                             pass = PointerEventPass.Initial
                         )
+                        // Never start long-press timer when row is swiped open (prevents conflict with swipe actions)
+                        if (currentIsOpened || offsetX.value < -4f) return@awaitEachGesture
+
                         val startPos = down.position
                         val slop = viewConfiguration.touchSlop * 1.5f
                         isHolding = true
@@ -906,6 +911,9 @@ private fun SwipeableTransactionCard(
                                     if (change == null || !change.pressed) {
                                         return@withTimeoutOrNull true
                                     }
+                                    if (currentIsOpened || offsetX.value < -4f) {
+                                        return@withTimeoutOrNull true
+                                    }
                                     if ((change.position - startPos).getDistance() > slop) {
                                         return@withTimeoutOrNull true
                                     }
@@ -915,7 +923,7 @@ private fun SwipeableTransactionCard(
                             isHolding = false
                         }
 
-                        if (endedEarly == null) {
+                        if (endedEarly == null && !currentIsOpened && offsetX.value > -4f) {
                             // Held still for a full 1000ms -> vibrate & open top frosted 3-action popup
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             currentOnTopMenuOpen()

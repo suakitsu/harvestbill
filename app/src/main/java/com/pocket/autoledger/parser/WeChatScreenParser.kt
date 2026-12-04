@@ -21,9 +21,10 @@ object WeChatScreenParser {
     )
 
     private val NOISE_EXACT = setOf(
-        "完成", "返回", "关闭", "支付成功", "付款成功", "已支付", "交易成功",
+        "完成", "返回", "关闭", "支付成功", "付款成功", "支付完成", "已支付", "交易成功",
         "返回商家", "查看详情", "开发票", "申请开发票", "支付有优惠", "微信支付有优惠",
-        "摇一摇", "立即领取", "去领取", "已存入零钱", "零钱", "支付方式", "收款方",
+        "摇一摇", "摇一摇有优惠", "点击领取优惠", "立即领取", "去领取", "领取",
+        "已存入零钱", "零钱", "支付方式", "收款方", "订单状态", "订单尾号", "支付总额",
         "当前状态", "支付时间", "交易单号", "商户单号", "商品", "商户全称",
         "对订单有疑惑", "账单详情", "全部账单", "常见问题", "微信支付", "¥", "￥",
         "转账成功", "已收款", "已收钱", "待对方收款", "已转账", "转账", "微信转账",
@@ -60,8 +61,10 @@ object WeChatScreenParser {
             return parseBillDetail(lines, nowMs)
         }
 
-        // 2. Payment success page: "支付成功" / "付款成功" + amount + UI anchor
-        val hasPaySuccess = lines.any { it == "支付成功" || it == "付款成功" }
+        // 2. Payment success page: "支付成功" / "付款成功" / "支付完成" + amount + UI anchor
+        val hasPaySuccess = lines.any {
+            it == "支付成功" || it == "付款成功" || it == "支付完成" || it.endsWith("支付成功")
+        }
         if (hasPaySuccess) {
             return parsePaymentSuccess(lines, nowMs)
         }
@@ -124,6 +127,7 @@ object WeChatScreenParser {
     private fun parsePaymentSuccess(lines: List<String>, nowMs: Long): BillCandidate? {
         val hasUiAnchor = lines.any {
             it == "完成" || it == "返回商家" || it == "支付方式" || it == "收款方" ||
+                it == "支付总额" || it == "订单状态" || it == "摇一摇有优惠" ||
                 it.startsWith("¥") || it.startsWith("￥")
         }
         if (!hasUiAnchor) return null

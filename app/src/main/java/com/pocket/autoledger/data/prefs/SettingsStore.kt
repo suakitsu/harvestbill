@@ -22,7 +22,7 @@ data class AppSettings(
     val listenAlipay: Boolean = true,
     val listenEcommerce: Boolean = true,
     val listenNotifications: Boolean = true,
-    val autoOcrFallbackEnabled: Boolean = true,
+    val autoOcrFallbackEnabled: Boolean = false,
     val shakeToOcrEnabled: Boolean = false,
     val recordTransfers: Boolean = true,
     val recordBillDetailPage: Boolean = false,
@@ -45,7 +45,7 @@ class SettingsStore(private val context: Context) {
         val LISTEN_ALIPAY = booleanPreferencesKey("listen_alipay")
         val LISTEN_ECOMMERCE = booleanPreferencesKey("listen_ecommerce")
         val LISTEN_NOTIFICATIONS = booleanPreferencesKey("listen_notifications")
-        val AUTO_OCR_FALLBACK = booleanPreferencesKey("auto_ocr_fallback")
+        val AUTO_OCR_FALLBACK = booleanPreferencesKey("auto_ocr_fallback_v2")
         val SHAKE_TO_OCR = booleanPreferencesKey("shake_to_ocr")
         val RECORD_TRANSFERS = booleanPreferencesKey("record_transfers")
         val RECORD_BILL_DETAIL = booleanPreferencesKey("record_bill_detail")
@@ -67,7 +67,7 @@ class SettingsStore(private val context: Context) {
             listenAlipay = prefs[Keys.LISTEN_ALIPAY] ?: true,
             listenEcommerce = prefs[Keys.LISTEN_ECOMMERCE] ?: true,
             listenNotifications = prefs[Keys.LISTEN_NOTIFICATIONS] ?: true,
-            autoOcrFallbackEnabled = prefs[Keys.AUTO_OCR_FALLBACK] ?: true,
+            autoOcrFallbackEnabled = prefs[Keys.AUTO_OCR_FALLBACK] ?: false,
             shakeToOcrEnabled = prefs[Keys.SHAKE_TO_OCR] ?: false,
             recordTransfers = prefs[Keys.RECORD_TRANSFERS] ?: true,
             recordBillDetailPage = prefs[Keys.RECORD_BILL_DETAIL] ?: false,

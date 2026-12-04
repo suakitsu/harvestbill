@@ -17,23 +17,28 @@ import com.pocket.autoledger.R
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.service.KeepAliveForegroundService
 
 object NotificationHelper {
 
-    const val CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive"
+    private const val LEGACY_CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive"
+    const val CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive_v2"
     const val CHANNEL_AUTO_RECORD = "auto_ledger_records"
     const val KEEP_ALIVE_NOTIF_ID = 1001
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_KEEP_ALIVE) }
 
         val keepAlive = NotificationChannel(
             CHANNEL_KEEP_ALIVE,
             "自动记账运行守护",
-            NotificationManager.IMPORTANCE_MIN
+            NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "用于保持小米 HyperOS 后台无障碍服务稳定运行，可折叠隐藏"
+            description = "保持后台自动记账稳定运行，并提供下拉栏一键「识别当前页」快捷入口"
             setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
         }
 
         val records = NotificationChannel(
@@ -53,25 +58,43 @@ object NotificationHelper {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
-        val pi = PendingIntent.getActivity(
+        val openPi = PendingIntent.getActivity(
             context,
             0,
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val statusText = if (accessibilityAlive) {
-            "无障碍与通知双引擎守护中（微信 / 支付宝）"
-        } else {
-            "无障碍服务未开启或已休眠，点击前往一键检查"
+
+        val recognizeIntent = Intent(context, KeepAliveForegroundService::class.java).apply {
+            action = KeepAliveForegroundService.ACTION_RECOGNIZE_CURRENT_SCREEN
         }
+        val recognizePi = PendingIntent.getService(
+            context,
+            1002,
+            recognizeIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val title = if (accessibilityAlive) {
+            "HarvestBill 自动记账守护中"
+        } else {
+            "HarvestBill 待开启无障碍"
+        }
+        val statusText = if (accessibilityAlive) {
+            "支持多渠道自动识别 · 漏记时点下方一键识别当前页"
+        } else {
+            "点击前往授权开启无障碍服务，启用自动记账"
+        }
+
         return NotificationCompat.Builder(context, CHANNEL_KEEP_ALIVE)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("HarvestBill 运行中")
+            .setContentTitle(title)
             .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setContentIntent(pi)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openPi)
+            .addAction(0, "识别当前页", recognizePi)
             .build()
     }
 

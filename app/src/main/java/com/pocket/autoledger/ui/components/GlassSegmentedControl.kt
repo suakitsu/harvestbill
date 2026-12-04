@@ -2,7 +2,6 @@ package com.pocket.autoledger.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -17,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,9 +27,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
@@ -86,28 +84,24 @@ fun <T> GlassSegmentedControl(
                 .fillMaxSize()
                 .padding(3.dp)
         ) {
+            val density = LocalDensity.current
             val slotWidth = maxWidth / items.size
-            val indicatorOffset by animateDpAsState(
-                targetValue = slotWidth * selectedIndex,
+            val targetOffsetPx = with(density) { (slotWidth * selectedIndex).toPx() }
+            val indicatorOffsetPx by animateFloatAsState(
+                targetValue = targetOffsetPx,
                 animationSpec = spring(
                     dampingRatio = 0.80f,
                     stiffness = 460f
                 ),
-                label = "segmented_pill_offset"
+                label = "segmented_pill_offset_px"
             )
 
-            // Gliding frosted pill indicator
+            // GPU-only translationX sliding pill (zero layout pass / zero Accessibility bounds thrash)
             Box(
                 modifier = Modifier
-                    .offset(x = indicatorOffset)
+                    .graphicsLayer { translationX = indicatorOffsetPx }
                     .width(slotWidth)
                     .fillMaxHeight()
-                    .shadow(
-                        elevation = 4.dp,
-                        shape = RoundedCornerShape(innerRadius),
-                        ambientColor = indicatorColor.copy(alpha = 0.28f),
-                        spotColor = indicatorColor.copy(alpha = 0.28f)
-                    )
                     .clip(RoundedCornerShape(innerRadius))
                     .background(indicatorColor)
             )

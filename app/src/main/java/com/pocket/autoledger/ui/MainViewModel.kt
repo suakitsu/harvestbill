@@ -21,6 +21,7 @@ import com.pocket.autoledger.service.AutoLedgerAccessibilityService
 import com.pocket.autoledger.service.KeepAliveForegroundService
 import com.pocket.autoledger.util.HyperOsHelper
 import com.pocket.autoledger.util.PermissionHealth
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -99,22 +100,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val baseTransactions: StateFlow<List<TransactionEntity>> = _searchQuery
+        .flatMapLatest { raw ->
+            val q = raw.trim()
+            if (q.isEmpty()) monthlyTransactions else repository.searchTransactions(q)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val displayedTransactions: StateFlow<List<TransactionEntity>> = combine(
-        _searchQuery,
-        _ledgerFilter,
-        monthlyTransactions
-    ) { q, filter, monthly ->
-        Triple(q.trim(), filter, monthly)
-    }.flatMapLatest { (q, filter, monthly) ->
-        val baseFlow = if (q.isEmpty()) {
-            MutableStateFlow(monthly)
-        } else {
-            repository.searchTransactions(q)
-        }
-        combine(baseFlow, MutableStateFlow(filter)) { list, f ->
-            val targetType = f.txType?.name
-            if (targetType == null) list else list.filter { it.type == targetType }
-        }
+        baseTransactions,
+        _ledgerFilter
+    ) { list, filter ->
+        val targetType = filter.txType?.name
+        if (targetType == null) list else list.filter { it.type == targetType }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val monthlySummary: StateFlow<MonthlySummary> = monthlyTransactions
@@ -152,7 +150,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshPermissions() {
-        _permissionHealth.value = HyperOsHelper.inspectHealth(app)
+        viewModelScope.launch(Dispatchers.IO) {
+            _permissionHealth.value = HyperOsHelper.inspectHealth(app)
+        }
     }
 
     fun consumeToast() {

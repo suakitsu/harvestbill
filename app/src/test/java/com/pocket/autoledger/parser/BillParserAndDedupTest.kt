@@ -542,4 +542,41 @@ class BillParserAndDedupTest {
             )
         )
     }
+
+    @Test
+    fun wechatMiniProgramAndH5PaySuccess_bothRecognizedCleanly() {
+        // Native WeChat Pay success screen with "摇一摇有优惠" + "完成"
+        val nativePayNodes = listOf(
+            "支付成功",
+            "杭州深度求索",
+            "¥",
+            "10.00",
+            "摇一摇有优惠",
+            "点击领取优惠",
+            "领取",
+            "完成"
+        )
+        val r1 = WeChatScreenParser.parse(nativePayNodes)
+        assertNotNull(r1)
+        assertEquals(1000L, r1!!.amountCents)
+        assertEquals("杭州深度求索", r1.merchant)
+        assertEquals(TransactionType.EXPENSE, r1.type)
+
+        // WeChat H5 / WebView post-payment page ("支付完成" + "订单状态 支付成功" + "支付总额 ¥ 10.00")
+        val h5PayNodes = listOf(
+            "支付完成",
+            "杭州深度求索",
+            "订单状态",
+            "支付成功",
+            "订单尾号",
+            "0000",
+            "支付总额",
+            "¥ 10.00"
+        )
+        val r2 = WeChatScreenParser.parse(h5PayNodes)
+        assertNotNull(r2)
+        assertEquals(1000L, r2!!.amountCents)
+        assertEquals("杭州深度求索", r2.merchant)
+        assertEquals(TransactionType.EXPENSE, r2.type)
+    }
 }
