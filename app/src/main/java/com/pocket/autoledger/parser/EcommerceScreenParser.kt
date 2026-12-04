@@ -37,10 +37,24 @@ object EcommerceScreenParser {
         "com.MobileTicket" to PaymentChannel.OTHER
     )
 
-    // Cut off node list before product recommendation feeds so their prices never pollute extraction
+    // Cut off node list before product recommendation feeds & post-payment promo cards
+    // so ad/group-buy prices (e.g. Meituan "¥89 7折 半年售1.4万+") never pollute extraction
     private val FEED_CUTOFF_MARKERS = listOf(
         "猜你喜欢", "为你推荐", "你可能还喜欢", "热卖推荐", "看了又看",
-        "附近好店", "逛一逛", "精选推荐", "好物推荐", "大家都在买"
+        "附近好店", "逛一逛", "精选推荐", "好物推荐", "大家都在买",
+        "查看权益", "成长值", "福利红包", "外卖福利", "半年售", "月售",
+        "回头客", "人气榜", "热卖榜", "点评收录"
+    )
+
+    // Action buttons that terminate the order-summary header (paid amount always appears ABOVE these)
+    private val HEADER_END_BUTTONS = setOf(
+        "订单详情", "查看订单", "返回首页", "返回商家", "返回商户", "继续逛逛", "再买一单", "再来一单"
+    )
+
+    // Signals that a nearby price belongs to a group-buy/takeout/feed ad card rather than the user's paid order
+    private val AD_PRICE_CONTEXT_MARKERS = listOf(
+        "折", "月售", "半年售", "已售", "热销", "团购", "闪购", "回头客",
+        "人气榜", "热卖榜", "点评收录", "起送", "福利红包", "领", "km"
     )
 
     private val SUCCESS_TRIGGERS = listOf(
@@ -58,7 +72,7 @@ object EcommerceScreenParser {
     )
 
     private val BANK_CARD_REGEX = Regex(
-        """[\u4e00-\u9fa5]{2,8}银行(?:储蓄卡|信用卡|借记卡|贷记卡)?(?:[（(][0-9]{4}[)）]|尾号[0-9]{4})?"""
+        """[\u4e00-\u9fa5]{2,8}银行(?:储蓄卡|信用卡|借记卡|贷记卡)?(?:\s*[（(][0-9]{4}[)）]|\s*尾号[0-9]{4})?"""
     )
 
     private val CREDIT_METHODS = listOf(
@@ -125,22 +139,43 @@ object EcommerceScreenParser {
     }
 
     private fun extractPaidAmount(lines: List<String>): Long? {
+        // Real paid order amount always appears BEFORE bottom navigation buttons like "订单详情" / "查看订单".
+        // Pages like Meituan's post-payment status page ("支付成功 -> 预计送达 -> 订单详情 -> 团购推荐流")
+        // contain NO paid amount above "订单详情", so cutting here prevents grabbing ad card prices below.
+        val buttonEndIdx = lines.indexOfFirst { it in HEADER_END_BUTTONS }
+        val amountScope = if (buttonEndIdx > 0) lines.subList(0, buttonEndIdx) else lines
+
+        // Filter out any ad/promo listing price lines (e.g. "领22元福利红包", "¥89 7折 半年售1.4万+")
+        val safeScope = amountScope.filterIndexed { idx, line ->
+            !isAdOrPromoPriceContext(amountScope, idx, line)
+        }
+        if (safeScope.isEmpty()) return null
+
         // 1. Prefer explicitly labeled paid amount ("实付 ¥89.00" or ["实付款", "¥89.00"])
-        for (i in lines.indices) {
-            val line = lines[i]
+        for (i in safeScope.indices) {
+            val line = safeScope[i]
             if (PAID_AMOUNT_HINTS.any { line.contains(it) } && !ParserUtils.isDiscountLine(line)) {
                 ParserUtils.extractAmountCentsFromLine(line)?.let { return it }
-                if (i + 1 < lines.size) {
-                    val next = lines[i + 1]
-                    if ((next == "¥" || next == "￥") && i + 2 < lines.size) {
-                        ParserUtils.parsePlainDecimal(lines[i + 2])?.let { return it }
+                if (i + 1 < safeScope.size) {
+                    val next = safeScope[i + 1]
+                    if ((next == "¥" || next == "￥") && i + 2 < safeScope.size) {
+                        ParserUtils.parsePlainDecimal(safeScope[i + 2])?.let { return it }
                     }
                     ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
                 }
             }
         }
         // 2. Fallback to primary non-discount currency amount in header section
-        return ParserUtils.extractPrimaryAmountCents(lines)?.first
+        return ParserUtils.extractPrimaryAmountCents(safeScope)?.first
+    }
+
+    private fun isAdOrPromoPriceContext(lines: List<String>, index: Int, line: String): Boolean {
+        if (AD_PRICE_CONTEXT_MARKERS.any { line.contains(it, ignoreCase = true) }) return true
+        val next = lines.getOrNull(index + 1).orEmpty()
+        if (next.contains("折") || next.contains("月售") || next.contains("半年售") || next.contains("已售")) {
+            return true
+        }
+        return false
     }
 
     private fun extractPaymentMethod(lines: List<String>, channel: PaymentChannel): String {

@@ -1,17 +1,28 @@
 package com.pocket.autoledger.ui.screens
 
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,9 +41,12 @@ import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Eco
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -42,10 +56,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,11 +71,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.TransactionEntity
 import com.pocket.autoledger.data.model.CaptureSource
@@ -70,6 +98,7 @@ import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.GlassBrandLogo
 import com.pocket.autoledger.ui.components.GlassSegmentedControl
 import com.pocket.autoledger.ui.components.QuickRecordSheet
+import com.pocket.autoledger.ui.theme.ExpenseRed
 import com.pocket.autoledger.ui.theme.GlassAccent
 import com.pocket.autoledger.ui.theme.GlassCardBg
 import com.pocket.autoledger.ui.theme.GlassCardBorder
@@ -83,11 +112,13 @@ import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
 import com.pocket.autoledger.ui.theme.TransferSlate
 import com.pocket.autoledger.ui.theme.categoryIconForKey
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun LedgerScreen(
@@ -109,6 +140,8 @@ fun LedgerScreen(
 
     var showSearch by remember { mutableStateOf(false) }
     var editingTx by remember { mutableStateOf<TransactionEntity?>(null) }
+    var openedSwipeTxId by remember { mutableStateOf<Long?>(null) }
+    var longPressMenuTxId by remember { mutableStateOf<Long?>(null) }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -120,8 +153,11 @@ fun LedgerScreen(
     val dayFmt = remember { SimpleDateFormat("MM月dd日 EEEE", Locale.CHINA) }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
+    val pinnedItems = remember(transactions) {
+        transactions.filter { it.isPinned }
+    }
     val grouped = remember(transactions) {
-        transactions.groupBy { dayFmt.format(Date(it.timestamp)) }
+        transactions.filterNot { it.isPinned }.groupBy { dayFmt.format(Date(it.timestamp)) }
     }
 
     val elapsedDays = remember(selectedMonth) {
@@ -167,7 +203,9 @@ fun LedgerScreen(
                                 text = "${selectedMonth.year}年${selectedMonth.monthValue}月",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = InkPrimary
+                                color = InkPrimary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                             IconButton(onClick = { viewModel.nextMonth() }, modifier = Modifier.size(28.dp)) {
                                 Icon(Icons.Rounded.ChevronRight, contentDescription = "下月", tint = InkPrimary, modifier = Modifier.size(18.dp))
@@ -202,7 +240,9 @@ fun LedgerScreen(
                                 text = if (alive) "自动守护中" else "去开启自动",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (alive) Color(0xFF047857) else GlassPrimary
+                                color = if (alive) Color(0xFF047857) else GlassPrimary,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -372,6 +412,67 @@ fun LedgerScreen(
                 }
             }
         } else {
+            // Pinned section at top of bill list
+            if (pinnedItems.isNotEmpty()) {
+                item(key = "header_pinned") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem()
+                            .padding(top = 4.dp, bottom = 1.dp, start = 4.dp, end = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(Icons.Rounded.PushPin, contentDescription = null, tint = GlassPrimary, modifier = Modifier.size(13.dp))
+                            Text("已置顶 (${pinnedItems.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = GlassPrimary)
+                        }
+                        Text("左滑或长按可操作", fontSize = 11.sp, color = InkSecondary)
+                    }
+                }
+
+                items(pinnedItems, key = { "pin_${it.id}" }) { tx ->
+                    val cat = categoryMap[tx.categoryId]
+                    SwipeableTransactionCard(
+                        tx = tx,
+                        category = cat,
+                        timeText = timeFmt.format(Date(tx.timestamp)),
+                        isOpened = openedSwipeTxId == tx.id,
+                        showTopMenu = longPressMenuTxId == tx.id,
+                        onOpenChange = { open ->
+                            if (open) longPressMenuTxId = null
+                            openedSwipeTxId = if (open) tx.id else if (openedSwipeTxId == tx.id) null else openedSwipeTxId
+                        },
+                        onTopMenuOpen = {
+                            openedSwipeTxId = null
+                            longPressMenuTxId = tx.id
+                        },
+                        onTopMenuDismiss = {
+                            if (longPressMenuTxId == tx.id) longPressMenuTxId = null
+                        },
+                        onEdit = {
+                            openedSwipeTxId = null
+                            longPressMenuTxId = null
+                            editingTx = tx
+                        },
+                        onTogglePin = {
+                            openedSwipeTxId = null
+                            longPressMenuTxId = null
+                            viewModel.togglePinTransaction(tx)
+                        },
+                        onDelete = {
+                            openedSwipeTxId = null
+                            longPressMenuTxId = null
+                            viewModel.deleteTransaction(tx)
+                        },
+                        modifier = Modifier.animateItem()
+                    )
+                }
+            }
+
             grouped.forEach { (dayLabel, dayItems) ->
                 val dayExpense = dayItems
                     .filter { it.type == TransactionType.EXPENSE.name }
@@ -414,11 +515,38 @@ fun LedgerScreen(
 
                 items(dayItems, key = { it.id }) { tx ->
                     val cat = categoryMap[tx.categoryId]
-                    TransactionRowCard(
+                    SwipeableTransactionCard(
                         tx = tx,
                         category = cat,
                         timeText = timeFmt.format(Date(tx.timestamp)),
-                        onClick = { editingTx = tx },
+                        isOpened = openedSwipeTxId == tx.id,
+                        showTopMenu = longPressMenuTxId == tx.id,
+                        onOpenChange = { open ->
+                            if (open) longPressMenuTxId = null
+                            openedSwipeTxId = if (open) tx.id else if (openedSwipeTxId == tx.id) null else openedSwipeTxId
+                        },
+                        onTopMenuOpen = {
+                            openedSwipeTxId = null
+                            longPressMenuTxId = tx.id
+                        },
+                        onTopMenuDismiss = {
+                            if (longPressMenuTxId == tx.id) longPressMenuTxId = null
+                        },
+                        onEdit = {
+                            openedSwipeTxId = null
+                            longPressMenuTxId = null
+                            editingTx = tx
+                        },
+                        onTogglePin = {
+                            openedSwipeTxId = null
+                            longPressMenuTxId = null
+                            viewModel.togglePinTransaction(tx)
+                        },
+                        onDelete = {
+                            openedSwipeTxId = null
+                            longPressMenuTxId = null
+                            viewModel.deleteTransaction(tx)
+                        },
                         modifier = Modifier.animateItem()
                     )
                 }
@@ -541,18 +669,17 @@ private fun FrostedHeroCard(
     onTapSummary: () -> Unit
 ) {
     val shape = RoundedCornerShape(28.dp)
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(
-                elevation = 14.dp,
-                shape = shape,
-                ambientColor = GlassPrimary.copy(alpha = 0.14f),
-                spotColor = GlassPrimary.copy(alpha = 0.14f)
-            )
-            .clip(shape)
-            .background(Brush.linearGradient(listOf(GlassSkyTop, Color.White, GlassSkyBottom)))
-    ) {
+    val boxModifier = Modifier
+        .fillMaxWidth()
+        .shadow(
+            elevation = 6.dp,
+            shape = shape,
+            ambientColor = GlassPrimary.copy(alpha = 0.12f),
+            spotColor = GlassPrimary.copy(alpha = 0.12f)
+        )
+        .clip(shape)
+        .background(Brush.linearGradient(listOf(GlassSkyTop, Color.White, GlassSkyBottom)))
+    Box(modifier = boxModifier) {
         Box(
             modifier = Modifier
                 .size(160.dp)
@@ -684,11 +811,353 @@ private fun FrostedHeroCard(
 }
 
 @Composable
+private fun SwipeableTransactionCard(
+    tx: TransactionEntity,
+    category: CategoryEntity?,
+    timeText: String,
+    isOpened: Boolean,
+    showTopMenu: Boolean,
+    onOpenChange: (Boolean) -> Unit,
+    onTopMenuOpen: () -> Unit,
+    onTopMenuDismiss: () -> Unit,
+    onEdit: () -> Unit,
+    onTogglePin: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val revealWidthDp = 186.dp
+    val revealWidthPx = with(density) { revealWidthDp.toPx() }
+    val offsetX = remember(tx.id) { Animatable(0f) }
+    var isHolding by remember(tx.id) { mutableStateOf(false) }
+    var menuOpenedAtMs by remember(tx.id) { mutableLongStateOf(0L) }
+    val currentOnTopMenuOpen by rememberUpdatedState(onTopMenuOpen)
+    val currentIsOpened by rememberUpdatedState(isOpened)
+
+    val holdScale by animateFloatAsState(
+        targetValue = if (isHolding) 0.985f else 1f,
+        animationSpec = spring(dampingRatio = 1.0f, stiffness = 420f),
+        label = "hold_scale"
+    )
+
+    LaunchedEffect(showTopMenu) {
+        if (showTopMenu) {
+            menuOpenedAtMs = SystemClock.uptimeMillis()
+        }
+    }
+
+    LaunchedEffect(isOpened) {
+        val target = if (isOpened) -revealWidthPx else 0f
+        if (offsetX.value != target) {
+            offsetX.animateTo(
+                targetValue = target,
+                animationSpec = spring(dampingRatio = 1.0f, stiffness = 420f)
+            )
+        }
+    }
+
+    Box(
+        modifier = modifier.fillMaxWidth()
+    ) {
+        // Floating frosted 3-option capsule directly above the card on >= 1s long press
+        if (showTopMenu) {
+            val popupOffsetY = -with(density) { 54.dp.roundToPx() }
+            Popup(
+                alignment = Alignment.TopCenter,
+                offset = IntOffset(0, popupOffsetY),
+                onDismissRequest = {
+                    // Ignore spurious ACTION_OUTSIDE fired while the triggering finger is still pressed
+                    if (SystemClock.uptimeMillis() - menuOpenedAtMs > 350L) {
+                        onTopMenuDismiss()
+                    }
+                },
+                properties = PopupProperties(
+                    focusable = true,
+                    dismissOnBackPress = true,
+                    dismissOnClickOutside = true,
+                    clippingEnabled = false
+                )
+            ) {
+                val popAnim = remember { Animatable(0f) }
+                LaunchedEffect(Unit) {
+                    popAnim.animateTo(
+                        targetValue = 1f,
+                        animationSpec = spring(dampingRatio = 1.0f, stiffness = 520f)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = Color(0xFCFFFFFF),
+                    border = BorderStroke(1.dp, Color(0xFFDCE7F5)),
+                    shadowElevation = 12.dp,
+                    modifier = Modifier.graphicsLayer {
+                        alpha = popAnim.value.coerceIn(0f, 1f)
+                        val s = 0.88f + 0.12f * popAnim.value
+                        scaleX = s
+                        scaleY = s
+                        translationY = (1f - popAnim.value) * with(density) { 8.dp.toPx() }
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        TopPopupActionItem(
+                            icon = Icons.Rounded.Edit,
+                            label = "编辑",
+                            tint = GlassPrimary,
+                            onClick = onEdit
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(18.dp)
+                                .background(GlassStrokeSoft)
+                        )
+                        TopPopupActionItem(
+                            icon = Icons.Rounded.PushPin,
+                            label = if (tx.isPinned) "取消置顶" else "置顶",
+                            tint = if (tx.isPinned) Color(0xFFD97706) else Color(0xFF0284C7),
+                            onClick = onTogglePin
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(18.dp)
+                                .background(GlassStrokeSoft)
+                        )
+                        TopPopupActionItem(
+                            icon = Icons.Rounded.DeleteOutline,
+                            label = "删除",
+                            tint = ExpenseRed,
+                            onClick = onDelete
+                        )
+                    }
+                }
+            }
+        }
+
+        // Right-side 3 action buttons matched to parent card height via matchParentSize (zero IntrinsicSize double-measure!)
+        // Reads offsetX.value exclusively inside graphicsLayer so swiping causes ZERO recompositions.
+        Box(
+            modifier = Modifier.matchParentSize(),
+            contentAlignment = Alignment.CenterEnd
+        ) {
+            Row(
+                modifier = Modifier
+                    .width(revealWidthDp)
+                    .fillMaxHeight()
+                    .padding(start = 8.dp)
+                    .graphicsLayer {
+                        val progress = (-offsetX.value / revealWidthPx).coerceIn(0f, 1f)
+                        alpha = (progress * 1.25f).coerceIn(0f, 1f)
+                        val scale = 0.90f + 0.10f * progress
+                        scaleX = scale
+                        scaleY = scale
+                    },
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SwipeActionTile(
+                    icon = Icons.Rounded.Edit,
+                    label = "编辑",
+                    containerColor = GlassPrimary,
+                    onClick = onEdit,
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                )
+                SwipeActionTile(
+                    icon = Icons.Rounded.PushPin,
+                    label = if (tx.isPinned) "取消" else "置顶",
+                    containerColor = if (tx.isPinned) Color(0xFFD97706) else Color(0xFF0284C7),
+                    onClick = onTogglePin,
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                )
+                SwipeActionTile(
+                    icon = Icons.Rounded.DeleteOutline,
+                    label = "删除",
+                    containerColor = ExpenseRed,
+                    onClick = onDelete,
+                    modifier = Modifier.weight(1f).fillMaxHeight()
+                )
+            }
+        }
+
+        // Foreground bill card:
+        // - Must use lambda Modifier.offset { IntOffset(...) } so the card's touch hit-box actually moves
+        //   left and exposes the 3 right-side buttons (编辑 / 置顶 / 删除) for direct clicks!
+        // - Single tap: ignored when closed; closes smoothly when swiped open.
+        // - Hold >= 1 second (only when NOT swiped open): blooms floating 3-option capsule above the card.
+        TransactionRowCard(
+            tx = tx,
+            category = category,
+            timeText = timeText,
+            modifier = Modifier
+                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .pointerInput(tx.id) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(
+                            requireUnconsumed = false,
+                            pass = PointerEventPass.Initial
+                        )
+                        // Never start long-press timer when row is swiped open (prevents conflict with swipe actions)
+                        if (currentIsOpened || offsetX.value < -4f) return@awaitEachGesture
+
+                        val startPos = down.position
+                        val slop = viewConfiguration.touchSlop * 1.5f
+                        isHolding = true
+
+                        val endedEarly = try {
+                            withTimeoutOrNull(1000L) {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                    if (change == null || !change.pressed) {
+                                        return@withTimeoutOrNull true
+                                    }
+                                    if (currentIsOpened || offsetX.value < -4f) {
+                                        return@withTimeoutOrNull true
+                                    }
+                                    if ((change.position - startPos).getDistance() > slop) {
+                                        return@withTimeoutOrNull true
+                                    }
+                                }
+                            }
+                        } finally {
+                            isHolding = false
+                        }
+
+                        if (endedEarly == null && !currentIsOpened && offsetX.value > -4f) {
+                            // Held still for a full 1000ms -> vibrate & open top frosted 3-action popup
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            currentOnTopMenuOpen()
+                            // Swallow remaining move/up events of this held finger cleanly
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed) {
+                                    change?.consume()
+                                    break
+                                }
+                                change.consume()
+                            }
+                        }
+                    }
+                }
+                .graphicsLayer {
+                    scaleX = holdScale
+                    scaleY = holdScale
+                }
+                .draggable(
+                    orientation = Orientation.Horizontal,
+                    state = rememberDraggableState { delta ->
+                        scope.launch {
+                            val next = (offsetX.value + delta).coerceIn(-revealWidthPx, 0f)
+                            offsetX.snapTo(next)
+                        }
+                    },
+                    onDragStopped = { velocity ->
+                        val shouldOpen = offsetX.value < -revealWidthPx * 0.32f || velocity < -480f
+                        onOpenChange(shouldOpen)
+                        scope.launch {
+                            offsetX.animateTo(
+                                targetValue = if (shouldOpen) -revealWidthPx else 0f,
+                                animationSpec = spring(dampingRatio = 1.0f, stiffness = 420f)
+                            )
+                        }
+                    }
+                )
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {
+                    if (isOpened || offsetX.value < -2f) {
+                        onOpenChange(false)
+                        scope.launch {
+                            offsetX.animateTo(
+                                targetValue = 0f,
+                                animationSpec = spring(dampingRatio = 1.0f, stiffness = 420f)
+                            )
+                        }
+                    }
+                }
+        )
+    }
+}
+
+@Composable
+private fun TopPopupActionItem(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = tint
+        )
+    }
+}
+
+@Composable
+private fun SwipeActionTile(
+    icon: ImageVector,
+    label: String,
+    containerColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = containerColor,
+        modifier = modifier.clickable(onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = Color.White,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 private fun TransactionRowCard(
     tx: TransactionEntity,
     category: CategoryEntity?,
     timeText: String,
-    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val txType = TransactionType.fromName(tx.type)
@@ -699,12 +1168,13 @@ private fun TransactionRowCard(
 
     Card(
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = GlassCardBg),
-        border = BorderStroke(0.9.dp, GlassCardBorder),
+        colors = CardDefaults.cardColors(containerColor = if (tx.isPinned) Color(0xF5FFFFFF) else GlassCardBg),
+        border = BorderStroke(
+            width = if (tx.isPinned) 1.1.dp else 0.9.dp,
+            color = if (tx.isPinned) GlassPrimary.copy(alpha = 0.28f) else GlassCardBorder
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
+        modifier = modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
@@ -732,6 +1202,15 @@ private fun TransactionRowCard(
 
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (tx.isPinned) {
+                        Icon(
+                            Icons.Rounded.PushPin,
+                            contentDescription = "已置顶",
+                            tint = GlassPrimary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
                     Text(
                         text = tx.merchant.ifBlank { tx.categoryName },
                         fontWeight = FontWeight.SemiBold,
@@ -759,7 +1238,7 @@ private fun TransactionRowCard(
                     Surface(
                         color = when (channel) {
                             PaymentChannel.WECHAT -> Color(0xFFDCFCE7)
-                            PaymentChannel.ALIPAY -> Color(0xFFE0F2FE)
+                            PaymentChannel.ALIPAY, PaymentChannel.QQ -> Color(0xFFE0F2FE)
                             PaymentChannel.JD, PaymentChannel.PDD -> Color(0xFFFFE4E6)
                             PaymentChannel.TAOBAO, PaymentChannel.MEITUAN -> Color(0xFFFEF3C7)
                             PaymentChannel.DOUYIN -> Color(0xFFEDE9FE)
@@ -774,7 +1253,7 @@ private fun TransactionRowCard(
                             fontWeight = FontWeight.SemiBold,
                             color = when (channel) {
                                 PaymentChannel.WECHAT -> Color(0xFF15803D)
-                                PaymentChannel.ALIPAY -> Color(0xFF0284C7)
+                                PaymentChannel.ALIPAY, PaymentChannel.QQ -> Color(0xFF0284C7)
                                 PaymentChannel.JD, PaymentChannel.PDD -> Color(0xFFE11D48)
                                 PaymentChannel.TAOBAO, PaymentChannel.MEITUAN -> Color(0xFFD97706)
                                 PaymentChannel.DOUYIN -> Color(0xFF7C3AED)
@@ -821,7 +1300,7 @@ private fun TransactionRowCard(
                     }
                 )
                 if (txType == TransactionType.TRANSFER) {
-                    Text("其他 · 点此改", fontSize = 9.sp, color = GlassPrimary)
+                    Text("其他 · 左滑改", fontSize = 9.sp, color = GlassPrimary)
                 }
             }
         }

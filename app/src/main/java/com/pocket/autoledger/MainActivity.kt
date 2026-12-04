@@ -1,9 +1,13 @@
 package com.pocket.autoledger
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -11,12 +15,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -24,16 +26,14 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -43,11 +43,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -64,6 +64,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -71,14 +72,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.pocket.autoledger.farm.ui.FarmScreen
 import com.pocket.autoledger.farm.ui.FarmViewModel
@@ -95,6 +99,9 @@ import com.pocket.autoledger.ui.theme.GlassCanvasBg
 import com.pocket.autoledger.ui.theme.GlassPrimary
 import com.pocket.autoledger.ui.theme.GlassPrimarySoft
 import com.pocket.autoledger.ui.theme.InkSecondary
+import kotlin.math.abs
+
+private val SilkyOutEasing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
 
 class MainActivity : ComponentActivity() {
 
@@ -126,12 +133,36 @@ class MainActivity : ComponentActivity() {
                 AutoLedgerRoot(viewModel = viewModel, farmViewModel = farmViewModel)
             }
         }
+        syncOwnWindowAccessibilityImportance()
     }
 
     override fun onResume() {
         super.onResume()
+        syncOwnWindowAccessibilityImportance()
         viewModel.refreshPermissions()
         farmViewModel.refreshBudgets()
+    }
+
+    /**
+     * When our own AutoLedgerAccessibilityService is running (without a screen reader / TalkBack),
+     * suppress unnecessary Accessibility traversal & IPC events on HarvestBill's own MainActivity
+     * so Jetpack Compose animations and scrolling remain silky 120fps.
+     */
+    private fun syncOwnWindowAccessibilityImportance() {
+        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        val talkBackActive = am?.isTouchExplorationEnabled == true
+        val mode = if (talkBackActive) {
+            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        } else {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        window.decorView.importantForAccessibility = mode
+        findViewById<ViewGroup>(android.R.id.content)?.let { content ->
+            content.importantForAccessibility = mode
+            for (i in 0 until content.childCount) {
+                content.getChildAt(i)?.importantForAccessibility = mode
+            }
+        }
     }
 }
 
@@ -155,6 +186,7 @@ private fun AutoLedgerRoot(
         )
     }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val visitedTabs = remember { mutableStateListOf(0) }
     var showQuickAdd by remember { mutableStateOf(false) }
     var showFarm by rememberSaveable { mutableStateOf(false) }
 
@@ -163,6 +195,7 @@ private fun AutoLedgerRoot(
     val categories by viewModel.categories.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val farmState by farmViewModel.uiState.collectAsState()
+    val density = LocalDensity.current
 
     BackHandler(enabled = showFarm) {
         showFarm = false
@@ -170,8 +203,22 @@ private fun AutoLedgerRoot(
 
     val ledgerScale by animateFloatAsState(
         targetValue = if (showFarm) 0.93f else 1f,
-        animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 380, easing = SilkyOutEasing),
         label = "ledgerBgScale"
+    )
+
+    fun switchTab(target: Int) {
+        if (target == selectedTab) return
+        if (target !in visitedTabs) visitedTabs.add(target)
+        selectedTab = target
+        if (target == 2) viewModel.refreshPermissions()
+    }
+
+    // Continuous non-bouncing position (0f..3f): zero 1-frame snapTo jump, silky decelerated cross-glide!
+    val animatedTabPos by animateFloatAsState(
+        targetValue = selectedTab.toFloat(),
+        animationSpec = tween(durationMillis = 250, easing = SilkyOutEasing),
+        label = "silkyTabPos"
     )
 
     LaunchedEffect(toastMsg) {
@@ -187,102 +234,103 @@ private fun AutoLedgerRoot(
             .fillMaxSize()
             .background(GlassCanvasBg)
     ) {
-        // Directional cushioned slide + fade transition between tabs
+        // Keep-alive Tab Host: centered with max-width on foldables & tablets, full-width on phones
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .scale(ledgerScale)
-                .statusBarsPadding()
+                .graphicsLayer {
+                    scaleX = ledgerScale
+                    scaleY = ledgerScale
+                }
+                .statusBarsPadding(),
+            contentAlignment = Alignment.TopCenter
         ) {
-            AnimatedContent(
-                targetState = selectedTab,
-                transitionSpec = {
-                    val forward = targetState > initialState
-                    val enterAnim = slideInHorizontally(
-                        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
-                        initialOffsetX = { fullWidth -> if (forward) fullWidth / 10 else -fullWidth / 10 }
-                    ) + fadeIn(animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing))
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxSize()
+            ) {
+                // Solid opaque backdrop between inactive tabs (z=0) and transitioning/active tabs blocks background touches
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(0.5f)
+                        .background(GlassCanvasBg)
+                        .pointerInput(Unit) {}
+                )
 
-                    val exitAnim = slideOutHorizontally(
-                        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                        targetOffsetX = { fullWidth -> if (forward) -fullWidth / 14 else fullWidth / 14 }
-                    ) + fadeOut(animationSpec = tween(durationMillis = 160))
+                val glideDistancePx = with(density) { 26.dp.toPx() }
 
-                    enterAnim.togetherWith(exitAnim)
-                },
-                label = "cushionedTabTransition"
-            ) { tab ->
-                when (tab) {
-                    0 -> LedgerScreen(
-                        viewModel = viewModel,
-                        farmState = farmState,
-                        farmEnabled = settings.farmEnabled,
-                        onOpenFarm = {
-                            farmViewModel.refreshBudgets()
-                            showFarm = true
-                        },
-                        onNavigateToTab = { target ->
-                            selectedTab = target
-                            if (target == 2) viewModel.refreshPermissions()
-                        },
-                        onOpenQuickAdd = { showQuickAdd = true }
-                    )
-                    1 -> StatsScreen(viewModel)
-                    2 -> AutoCenterScreen(viewModel)
-                    3 -> SettingsScreen(viewModel)
+                visitedTabs.forEach { tab ->
+                    val isActive = tab == selectedTab
+                    val delta = tab - animatedTabPos
+                    val visibility = (1f - abs(delta)).coerceIn(0f, 1f)
+                    val layerZ = when {
+                        isActive -> 2f
+                        visibility > 0.01f -> 1f
+                        else -> 0f
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(layerZ)
+                            .graphicsLayer {
+                                alpha = visibility
+                                translationX = delta.coerceIn(-1f, 1f) * glideDistancePx
+                            }
+                    ) {
+                        when (tab) {
+                            0 -> LedgerScreen(
+                                viewModel = viewModel,
+                                farmState = farmState,
+                                farmEnabled = settings.farmEnabled,
+                                onOpenFarm = {
+                                    farmViewModel.refreshBudgets()
+                                    showFarm = true
+                                },
+                                onNavigateToTab = { switchTab(it) },
+                                onOpenQuickAdd = { showQuickAdd = true }
+                            )
+                            1 -> StatsScreen(viewModel)
+                            2 -> AutoCenterScreen(viewModel)
+                            3 -> SettingsScreen(viewModel)
+                        }
+                    }
                 }
             }
         }
-
-        // Subtle slim bottom fade scrim so scrolled cards glide smoothly beneath the dock
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(84.dp)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            Color.Transparent,
-                            GlassCanvasBg.copy(alpha = 0.72f),
-                            GlassCanvasBg.copy(alpha = 0.96f)
-                        )
-                    )
-                )
-        )
 
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .widthIn(max = 520.dp)
                 .padding(bottom = 80.dp, start = 16.dp, end = 16.dp)
         )
 
-        // Slim Liquid-Glass Floating Capsule Dock (glides away when entering 2.5D Farm)
+        // Slim Liquid-Glass Floating Capsule Dock (glides away when entering 2.5D Farm, capped at 460dp)
         AnimatedVisibility(
             visible = !showFarm,
             enter = slideInVertically(
-                animationSpec = tween(300, easing = FastOutSlowInEasing),
+                animationSpec = tween(300, easing = SilkyOutEasing),
                 initialOffsetY = { it }
             ) + fadeIn(tween(240)),
             exit = slideOutVertically(
-                animationSpec = tween(240, easing = FastOutSlowInEasing),
+                animationSpec = tween(240, easing = SilkyOutEasing),
                 targetOffsetY = { it }
             ) + fadeOut(tween(180)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .widthIn(max = 460.dp)
                 .padding(horizontal = 24.dp, vertical = 10.dp)
         ) {
             SlimFrostedFloatingDock(
                 leftTabs = leftTabs,
                 rightTabs = rightTabs,
                 selectedIndex = selectedTab,
-                onSelect = { idx ->
-                    selectedTab = idx
-                    if (idx == 2) viewModel.refreshPermissions()
-                },
+                onSelect = { switchTab(it) },
                 onCenterAddClick = { showQuickAdd = true }
             )
         }
@@ -290,15 +338,15 @@ private fun AutoLedgerRoot(
         // Full-Screen 2.5D Harvest Estate with Silky Sky-Dive Zoom & Fade Transition
         AnimatedVisibility(
             visible = showFarm,
-            enter = fadeIn(animationSpec = tween(360, easing = FastOutSlowInEasing)) +
+            enter = fadeIn(animationSpec = tween(360, easing = SilkyOutEasing)) +
                 scaleIn(
                     initialScale = 1.10f,
                     animationSpec = spring(dampingRatio = 0.84f, stiffness = 260f)
                 ),
-            exit = fadeOut(animationSpec = tween(260, easing = FastOutSlowInEasing)) +
+            exit = fadeOut(animationSpec = tween(260, easing = SilkyOutEasing)) +
                 scaleOut(
                     targetScale = 1.06f,
-                    animationSpec = tween(260, easing = FastOutSlowInEasing)
+                    animationSpec = tween(260, easing = SilkyOutEasing)
                 ),
             modifier = Modifier.fillMaxSize()
         ) {
@@ -338,8 +386,8 @@ private fun SlimFrostedFloatingDock(
     val addInteraction = remember { MutableInteractionSource() }
     val addPressed by addInteraction.collectIsPressedAsState()
     val addScale by animateFloatAsState(
-        targetValue = if (addPressed) 0.88f else 1f,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = 500f),
+        targetValue = if (addPressed) 0.92f else 1f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 500f),
         label = "addScale"
     )
 
@@ -348,10 +396,10 @@ private fun SlimFrostedFloatingDock(
             .fillMaxWidth()
             .height(54.dp)
             .shadow(
-                elevation = 14.dp,
+                elevation = 8.dp,
                 shape = dockShape,
-                ambientColor = Color(0x1E0F172A),
-                spotColor = Color(0x202563EB)
+                ambientColor = Color(0x180F172A),
+                spotColor = Color(0x1C2563EB)
             )
             .clip(dockShape)
             .background(
@@ -367,27 +415,26 @@ private fun SlimFrostedFloatingDock(
             .padding(horizontal = 5.dp, vertical = 4.dp)
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val density = LocalDensity.current
             val tabWidth = (maxWidth - centerSlotWidth) / 4f
-            val targetX = when (selectedIndex) {
+            val targetXDp = when (selectedIndex) {
                 0 -> 0.dp
                 1 -> tabWidth
                 2 -> tabWidth * 2 + centerSlotWidth
                 else -> tabWidth * 3 + centerSlotWidth
             }
-            // Spring-cushioned gliding glass pill indicator
-            val animatedX by animateDpAsState(
-                targetValue = targetX,
-                animationSpec = spring(
-                    dampingRatio = 0.74f,
-                    stiffness = 380f
-                ),
-                label = "pillSlideX"
+            val targetXPx = with(density) { targetXDp.toPx() }
+            // Pure GPU critically-damped glide (NO overshoot / NO jelly bounce!)
+            val animatedXPx by animateFloatAsState(
+                targetValue = targetXPx,
+                animationSpec = tween(durationMillis = 250, easing = SilkyOutEasing),
+                label = "pillSlideXPx"
             )
 
             // Shared sliding pill behind tab items
             Box(
                 modifier = Modifier
-                    .offset(x = animatedX)
+                    .graphicsLayer { translationX = animatedXPx }
                     .width(tabWidth)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(23.dp))
@@ -422,7 +469,7 @@ private fun SlimFrostedFloatingDock(
                     )
                 }
 
-                // Integrated sleek 40dp cobalt orb (zero bloated protrusion)
+                // Integrated sleek 40dp cobalt orb
                 Box(
                     modifier = Modifier
                         .width(centerSlotWidth)
@@ -432,12 +479,15 @@ private fun SlimFrostedFloatingDock(
                     Box(
                         modifier = Modifier
                             .size(40.dp)
-                            .scale(addScale)
+                            .graphicsLayer {
+                                scaleX = addScale
+                                scaleY = addScale
+                            }
                             .shadow(
-                                elevation = 6.dp,
+                                elevation = 5.dp,
                                 shape = CircleShape,
-                                ambientColor = GlassPrimary.copy(alpha = 0.35f),
-                                spotColor = GlassPrimary.copy(alpha = 0.35f)
+                                ambientColor = GlassPrimary.copy(alpha = 0.30f),
+                                spotColor = GlassPrimary.copy(alpha = 0.30f)
                             )
                             .clip(CircleShape)
                             .background(Brush.linearGradient(listOf(GlassAccent, GlassPrimary)))
@@ -476,12 +526,12 @@ private fun SlimDockTabItem(
 ) {
     val tintColor by animateColorAsState(
         targetValue = if (selected) GlassPrimary else InkSecondary.copy(alpha = 0.72f),
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        animationSpec = tween(220, easing = SilkyOutEasing),
         label = "tint"
     )
     val iconScale by animateFloatAsState(
-        targetValue = if (selected) 1.06f else 0.96f,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (selected) 1.04f else 0.98f,
+        animationSpec = tween(220, easing = SilkyOutEasing),
         label = "scale"
     )
 
@@ -493,7 +543,7 @@ private fun SlimDockTabItem(
                 onClick = onClick
             ),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center
+        verticalArrangement = Arrangement.Center
     ) {
         Icon(
             imageVector = tab.icon,
@@ -501,7 +551,10 @@ private fun SlimDockTabItem(
             tint = tintColor,
             modifier = Modifier
                 .size(19.dp)
-                .scale(iconScale)
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                }
         )
         Text(
             text = tab.title,

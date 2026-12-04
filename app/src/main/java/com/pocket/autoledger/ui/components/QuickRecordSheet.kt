@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -46,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -138,14 +140,22 @@ fun QuickRecordSheet(
         }
     }
 
+    val config = LocalConfiguration.current
+    val keyHeight = if (config.screenHeightDp < 640) 42.dp else 48.dp
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = GlassCanvasBg
     ) {
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.TopCenter
+        ) {
         Column(
             modifier = Modifier
+                .widthIn(max = 520.dp)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, bottom = 26.dp),
@@ -302,6 +312,7 @@ fun QuickRecordSheet(
                         listOf(
                             PaymentChannel.WECHAT,
                             PaymentChannel.ALIPAY,
+                            PaymentChannel.QQ,
                             PaymentChannel.JD,
                             PaymentChannel.MEITUAN,
                             PaymentChannel.TAOBAO,
@@ -357,7 +368,7 @@ fun QuickRecordSheet(
                                 border = BorderStroke(0.8.dp, if (isDone) GlassPrimary else GlassStrokeSoft),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(48.dp)
+                                    .height(keyHeight)
                                     .clickable {
                                         if (isDone) {
                                             if (hasOperator) {
@@ -409,6 +420,7 @@ fun QuickRecordSheet(
                     }
                 }
             }
+        }
         }
     }
 }

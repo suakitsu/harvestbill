@@ -48,12 +48,12 @@ object NotificationBillParser {
         "支付", "付款", "消费", "支出", "扣款", "扣费", "代扣", "交易成功", "花呗", "白条", "月付", "转出", "快捷支付"
     )
     private val INCOME_HINTS = listOf(
-        "收款", "到账", "收入", "入账", "退款", "原路退回", "转入", "存入零钱", "工资", "代发"
+        "收款", "到账", "收入", "入账", "退款", "原路退回", "转入", "存入零钱", "存入余额", "收到一笔", "工资", "代发"
     )
     private val IGNORE_HINTS = listOf(
         "验证码", "校验码", "动态码", "登录", "密码", "优惠券", "活动", "签到",
         "提醒还款", "还款提醒", "账单已出", "最低还款", "提升额度", "临时额度", "额度调整", "抽奖", "邀请",
-        "直播", "待支付", "支付失败", "扣款失败", "余额不足", "取消订单"
+        "直播", "待支付", "支付失败", "扣款失败", "余额不足", "取消订单", "退款失败", "申请退款", "退款中"
     )
 
     private val MERCHANT_PATTERNS = listOf(
@@ -85,6 +85,7 @@ object NotificationBillParser {
         val channel = when {
             packageName == WeChatScreenParser.PACKAGE_NAME -> PaymentChannel.WECHAT
             packageName == AlipayScreenParser.PACKAGE_NAME -> PaymentChannel.ALIPAY
+            QQScreenParser.isSupportedPackage(packageName) -> PaymentChannel.QQ
             EcommerceScreenParser.isSupportedPackage(packageName) ->
                 EcommerceScreenParser.SUPPORTED_PACKAGES[packageName] ?: PaymentChannel.OTHER
             packageName == "com.unionpay" -> PaymentChannel.UNIONPAY
@@ -105,6 +106,16 @@ object NotificationBillParser {
             if (!isPaymentNotif) return null
         }
 
+        // For QQ, only accept QQ Wallet / Tenpay payment notifications, never normal friend chats
+        if (channel == PaymentChannel.QQ && !isSms) {
+            val isQqPayNotif = title.contains("QQ钱包") ||
+                title.contains("财付通") ||
+                body.contains("QQ钱包") ||
+                body.contains("QQ红包") ||
+                body.contains("财付通")
+            if (!isQqPayNotif) return null
+        }
+
         val isIncome = INCOME_HINTS.any { body.contains(it) }
         val isExpense = EXPENSE_HINTS.any { body.contains(it) }
         if (!isIncome && !isExpense) return null
@@ -116,10 +127,12 @@ object NotificationBillParser {
 
         val amountCents = ParserUtils.extractAmountCentsFromLine(sanitized) ?: return null
 
+        val isRefund = body.contains("退款") || body.contains("原路退回") || body.contains("退货")
         val isInternalTransfer = body.contains("提现") || body.contains("转入余额宝") ||
             body.contains("转入零钱通") || body.contains("信用卡还款") || body.contains("花呗还款")
 
         val type = when {
+            isRefund -> TransactionType.INCOME
             isIncome && !body.contains("扣款") && !body.contains("消费") && !body.contains("支付成功") ->
                 TransactionType.INCOME
             isInternalTransfer && !isIncome -> TransactionType.TRANSFER

@@ -56,6 +56,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -202,9 +203,10 @@ fun StatsScreen(viewModel: MainViewModel) {
             )
         }
 
-        // 2x2 Frosted KPI Summary Grid: 总支出 / 总收入 / 其他 / 月结余
+        // Responsive KPI Summary: 4-column row on foldables/tablets (>=600dp), 2x2 grid on phones
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val isWideScreen = LocalConfiguration.current.screenWidthDp >= 600
+            if (isWideScreen) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     KpiMiniCard(
                         title = "总支出",
@@ -222,8 +224,6 @@ fun StatsScreen(viewModel: MainViewModel) {
                         onClick = { viewModel.setStatsFilter(BillTypeFilter.INCOME) },
                         modifier = Modifier.weight(1f)
                     )
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     KpiMiniCard(
                         title = "其他记录",
                         value = "¥${MoneyFormat.centsToYuanString(summary.otherCents)}",
@@ -240,6 +240,45 @@ fun StatsScreen(viewModel: MainViewModel) {
                         onClick = { viewModel.setStatsFilter(BillTypeFilter.ALL) },
                         modifier = Modifier.weight(1f)
                     )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KpiMiniCard(
+                            title = "总支出",
+                            value = "¥${MoneyFormat.centsToYuanString(summary.expenseCents)}",
+                            valueColor = InkPrimary,
+                            highlighted = statsFilter == BillTypeFilter.EXPENSE,
+                            onClick = { viewModel.setStatsFilter(BillTypeFilter.EXPENSE) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        KpiMiniCard(
+                            title = "总收入",
+                            value = "+¥${MoneyFormat.centsToYuanString(summary.incomeCents)}",
+                            valueColor = IncomeGreen,
+                            highlighted = statsFilter == BillTypeFilter.INCOME,
+                            onClick = { viewModel.setStatsFilter(BillTypeFilter.INCOME) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KpiMiniCard(
+                            title = "其他记录",
+                            value = "¥${MoneyFormat.centsToYuanString(summary.otherCents)}",
+                            valueColor = TransferSlate,
+                            highlighted = statsFilter == BillTypeFilter.OTHER,
+                            onClick = { viewModel.setStatsFilter(BillTypeFilter.OTHER) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        KpiMiniCard(
+                            title = "月结余",
+                            value = "¥${MoneyFormat.centsToYuanString(summary.balanceCents)}",
+                            valueColor = GlassPrimary,
+                            highlighted = statsFilter == BillTypeFilter.ALL,
+                            onClick = { viewModel.setStatsFilter(BillTypeFilter.ALL) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }

@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -17,23 +18,28 @@ import com.pocket.autoledger.R
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.service.KeepAliveForegroundService
 
 object NotificationHelper {
 
-    const val CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive"
+    private const val LEGACY_CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive"
+    const val CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive_v2"
     const val CHANNEL_AUTO_RECORD = "auto_ledger_records"
     const val KEEP_ALIVE_NOTIF_ID = 1001
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_KEEP_ALIVE) }
 
         val keepAlive = NotificationChannel(
             CHANNEL_KEEP_ALIVE,
             "自动记账运行守护",
-            NotificationManager.IMPORTANCE_MIN
+            NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "用于保持小米 HyperOS 后台无障碍服务稳定运行，可折叠隐藏"
+            description = "保持后台自动记账稳定运行，并提供下拉栏一键「识别当前页」快捷入口"
             setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
         }
 
         val records = NotificationChannel(
@@ -53,25 +59,43 @@ object NotificationHelper {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
-        val pi = PendingIntent.getActivity(
+        val openPi = PendingIntent.getActivity(
             context,
             0,
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val statusText = if (accessibilityAlive) {
-            "无障碍与通知双引擎守护中（微信 / 支付宝）"
-        } else {
-            "无障碍服务未开启或已休眠，点击前往一键检查"
+
+        val recognizeIntent = Intent(context, KeepAliveForegroundService::class.java).apply {
+            action = KeepAliveForegroundService.ACTION_RECOGNIZE_CURRENT_SCREEN
         }
+        val recognizePi = PendingIntent.getForegroundService(
+            context,
+            1002,
+            recognizeIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val title = if (accessibilityAlive) "HarvestBill 守护中" else "HarvestBill 待授权"
+        val subtitle = if (accessibilityAlive) "自动记账运行中" else "点击前往开启无障碍"
+
+        val compactView = RemoteViews(context.packageName, R.layout.notification_keep_alive).apply {
+            setTextViewText(R.id.tv_notif_title, title)
+            setTextViewText(R.id.tv_notif_subtitle, subtitle)
+            setOnClickPendingIntent(R.id.btn_recognize_screen, recognizePi)
+        }
+
         return NotificationCompat.Builder(context, CHANNEL_KEEP_ALIVE)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("HarvestBill 运行中")
-            .setContentText(statusText)
+            .setContentTitle(title)
+            .setContentText(subtitle)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
+            .setCustomContentView(compactView)
+            .setCustomBigContentView(compactView)
             .setOngoing(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setContentIntent(pi)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(openPi)
             .build()
     }
 

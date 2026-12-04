@@ -110,6 +110,10 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         runCatching { changeListener?.onTransactionUpdated(previous, transaction) }
     }
 
+    suspend fun setTransactionPinned(id: Long, pinned: Boolean) {
+        transactionDao.setPinned(id, pinned)
+    }
+
     suspend fun deleteTransaction(transaction: TransactionEntity) {
         transactionDao.delete(transaction)
         runCatching { changeListener?.onTransactionDeleted(transaction) }
@@ -295,6 +299,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                     .put("captureSource", t.captureSource)
                     .put("rawSummary", t.rawSummary)
                     .put("fingerprint", t.fingerprint)
+                    .put("isPinned", t.isPinned)
             )
         }
         root.put("transactions", txArr)
@@ -372,7 +377,8 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                         timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
                         captureSource = obj.optString("captureSource", "MANUAL"),
                         rawSummary = obj.optString("rawSummary", ""),
-                        fingerprint = obj.optString("fingerprint", "")
+                        fingerprint = obj.optString("fingerprint", ""),
+                        isPinned = obj.optBoolean("isPinned", false)
                     )
                 )
                 importedTx++

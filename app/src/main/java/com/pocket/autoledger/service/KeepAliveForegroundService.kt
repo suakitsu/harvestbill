@@ -6,7 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.pocket.autoledger.AutoLedgerApp
 import com.pocket.autoledger.util.NotificationHelper
@@ -15,6 +18,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 class KeepAliveForegroundService : Service() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = NotificationHelper.buildKeepAliveNotification(
@@ -30,12 +35,26 @@ class KeepAliveForegroundService : Service() {
         } else {
             startForeground(NotificationHelper.KEEP_ALIVE_NOTIF_ID, notification)
         }
+
+        if (intent?.action == ACTION_RECOGNIZE_CURRENT_SCREEN) {
+            val started = AutoLedgerAccessibilityService.requestShadeDismissAndRecognize()
+            if (!started) {
+                mainHandler.post {
+                    Toast.makeText(
+                        this,
+                        "请先开启 HarvestBill 无障碍服务后再使用一键识屏",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        const val ACTION_RECOGNIZE_CURRENT_SCREEN = "com.pocket.autoledger.ACTION_RECOGNIZE_CURRENT_SCREEN"
         fun syncState(context: Context, enabled: Boolean) {
             val intent = Intent(context, KeepAliveForegroundService::class.java)
             if (enabled) {

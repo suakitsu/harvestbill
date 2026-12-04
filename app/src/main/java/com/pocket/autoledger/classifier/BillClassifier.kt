@@ -61,17 +61,24 @@ class BillClassifier(
         }
 
         // Layer 2: Keyword & Regex local dictionary
-        val keywordHit = rules
-            .filter { it.matchMode != RuleMatchMode.EXACT_MERCHANT.name }
-            .firstOrNull { rule ->
-                when (RuleMatchMode.fromName(rule.matchMode)) {
-                    RuleMatchMode.CONTAINS_KEYWORD ->
-                        searchHaystack.contains(rule.keyword.lowercase())
-                    RuleMatchMode.REGEX ->
-                        runCatching { Regex(rule.keyword, RegexOption.IGNORE_CASE).containsMatchIn(searchHaystack) }
-                            .getOrDefault(false)
-                    RuleMatchMode.EXACT_MERCHANT -> false
-                }
+        // Match against merchant first so promo/UI text in rawSummary never hijacks a specific merchant's category!
+        val merchantLower = merchant.trim().lowercase()
+        val nonExactRules = rules.filter { it.matchMode != RuleMatchMode.EXACT_MERCHANT.name }
+        fun findKeywordHit(targetText: String) = nonExactRules.firstOrNull { rule ->
+            when (RuleMatchMode.fromName(rule.matchMode)) {
+                RuleMatchMode.CONTAINS_KEYWORD ->
+                    targetText.contains(rule.keyword.lowercase())
+                RuleMatchMode.REGEX ->
+                    runCatching { Regex(rule.keyword, RegexOption.IGNORE_CASE).containsMatchIn(targetText) }
+                        .getOrDefault(false)
+                RuleMatchMode.EXACT_MERCHANT -> false
+            }
+        }
+        val keywordHit = findKeywordHit(merchantLower)
+            ?: if (LedgerRepository.isGenericMerchant(normalizedMerchant)) {
+                findKeywordHit(searchHaystack)
+            } else {
+                null
             }
 
         if (keywordHit != null) {

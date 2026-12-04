@@ -454,4 +454,373 @@ class BillParserAndDedupTest {
             )
         )
     }
+
+    @Test
+    fun douyinPaySuccessWithTwoColumnDiscount_extractsActualPaidAmountNotDiscount() {
+        // Case 1: ImageView ¥ icon (so "2.97" has no ¥) + two-column discount ["立减优惠", "-¥0.03"]
+        val nodesNoCurrency = listOf(
+            "支付成功",
+            "2.97",
+            "立减优惠",
+            "-¥0.03",
+            "收款方",
+            "瑞幸咖啡",
+            "支付方式",
+            "农业银行储蓄卡 (0000)",
+            "返回商户"
+        )
+        val r1 = EcommerceScreenParser.parse("com.ss.android.ugc.aweme", nodesNoCurrency)
+        assertNotNull(r1)
+        assertEquals(297L, r1!!.amountCents)
+        assertEquals("瑞幸咖啡", r1.merchant)
+        assertEquals(PaymentChannel.DOUYIN, r1.channel)
+
+        // Case 2: Split big/small font nodes ["¥", "2", ".97"] + two-column discount ["立减优惠", "-¥0.03"]
+        val nodesSplitFont = listOf(
+            "支付成功",
+            "¥",
+            "2",
+            ".97",
+            "立减优惠",
+            "-¥0.03",
+            "收款方",
+            "瑞幸咖啡",
+            "支付方式",
+            "农业银行储蓄卡 (0000)"
+        )
+        val r2 = EcommerceScreenParser.parse("com.ss.android.ugc.aweme", nodesSplitFont)
+        assertNotNull(r2)
+        assertEquals(297L, r2!!.amountCents)
+        assertEquals("瑞幸咖啡", r2.merchant)
+
+        // Case 3: Split without currency ["2", ".97"] + two-column discount ["立减优惠", "-¥0.03"]
+        val nodesSplitNoYuan = listOf(
+            "支付成功",
+            "2",
+            ".97",
+            "立减优惠",
+            "-¥0.03",
+            "收款方",
+            "瑞幸咖啡"
+        )
+        val r3 = EcommerceScreenParser.parse("com.ss.android.ugc.aweme", nodesSplitNoYuan)
+        assertNotNull(r3)
+        assertEquals(297L, r3!!.amountCents)
+    }
+
+    @Test
+    fun meituanPostPaymentStatusPageWithGroupBuyFeed_mustNotGrabAdPrices() {
+        val meituanFeedNodes = listOf(
+            "首页",
+            "支付成功",
+            "预计 12:26-12:41 送达",
+            "商家正在备餐",
+            "订单详情",
+            "黄金会员",
+            "成长值+18",
+            "查看权益",
+            "美团外卖",
+            "领22元福利红包",
+            "领取",
+            "团购",
+            "9.0km",
+            "示例鲜切牛肉自助火锅",
+            "回头客1千+",
+            "¥89",
+            "7折",
+            "半年售1.4万+",
+            "闪购",
+            "¥21.80",
+            "月售1.9万+"
+        )
+        assertNull(EcommerceScreenParser.parse("com.sankuai.meituan", meituanFeedNodes))
+        assertNull(
+            com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+                rawOcrLines = meituanFeedNodes,
+                sourcePackage = "com.sankuai.meituan",
+                strictPaymentContext = true
+            )
+        )
+    }
+
+    @Test
+    fun wechatMiniProgramAndH5PaySuccess_bothRecognizedCleanly() {
+        // Native WeChat Pay success screen with "摇一摇有优惠" + "完成"
+        val nativePayNodes = listOf(
+            "支付成功",
+            "杭州深度求索",
+            "¥",
+            "10.00",
+            "摇一摇有优惠",
+            "点击领取优惠",
+            "领取",
+            "完成"
+        )
+        val r1 = WeChatScreenParser.parse(nativePayNodes)
+        assertNotNull(r1)
+        assertEquals(1000L, r1!!.amountCents)
+        assertEquals("杭州深度求索", r1.merchant)
+        assertEquals(TransactionType.EXPENSE, r1.type)
+
+        // WeChat H5 / WebView post-payment page ("支付完成" + "订单状态 支付成功" + "支付总额 ¥ 10.00")
+        val h5PayNodes = listOf(
+            "支付完成",
+            "杭州深度求索",
+            "订单状态",
+            "支付成功",
+            "订单尾号",
+            "0000",
+            "支付总额",
+            "¥ 10.00"
+        )
+        val r2 = WeChatScreenParser.parse(h5PayNodes)
+        assertNotNull(r2)
+        assertEquals(1000L, r2!!.amountCents)
+        assertEquals("杭州深度求索", r2.merchant)
+        assertEquals(TransactionType.EXPENSE, r2.type)
+    }
+
+    @Test
+    fun qqWechatAlipaySentRedPackets_parsedAndChatGuarded() {
+        // QQ Red Packet detail screen ("已领取0/1个，剩余0.02元") -> EXPENSE 2 cents
+        val qqRedPacketNodes = listOf(
+            "QQ红包",
+            "红包记录",
+            "示例用户发送的红包",
+            "恭喜发财",
+            "已领取0/1个，剩余0.02元"
+        )
+        val qqSent = QQScreenParser.parse(qqRedPacketNodes)
+        assertNotNull(qqSent)
+        assertEquals(2L, qqSent!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, qqSent.type)
+        assertEquals(PaymentChannel.QQ, qqSent.channel)
+        assertEquals("发QQ红包", qqSent.merchant)
+
+        // QQ chat screen containing a red packet bubble must NOT false-trigger
+        val qqChatNodes = listOf(
+            "示例好友",
+            "在线 >",
+            "恭喜发财",
+            "普通红包",
+            "发送"
+        )
+        assertNull(QQScreenParser.parse(qqChatNodes))
+
+        // WeChat Sent Red Packet detail -> EXPENSE
+        val wcSent = WeChatScreenParser.parse(
+            listOf(
+                "示例用户的红包",
+                "恭喜发财，大吉大利",
+                "已领取0/1个，共10.00元"
+            )
+        )
+        assertNotNull(wcSent)
+        assertEquals(1000L, wcSent!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, wcSent.type)
+        assertEquals("发微信红包", wcSent.merchant)
+
+        // Alipay Sent Red Packet -> EXPENSE
+        val aliSent = AlipayScreenParser.parse(
+            listOf(
+                "红包已发出",
+                "1个红包共20.00元",
+                "余额宝"
+            )
+        )
+        assertNotNull(aliSent)
+        assertEquals(2000L, aliSent!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, aliSent.type)
+        assertEquals("发支付宝红包", aliSent.merchant)
+    }
+
+    @Test
+    fun qqWechatAlipayReceiveMoneyAndGroupRedPackets_extractUserShareNotGroupTotal() {
+        // 1. QQ Receive Group Red Packet: user got 0.88 out of 10.00 group total -> must record INCOME 88L (NOT 1000L!)
+        val qqGroupRp = QQScreenParser.parse(
+            listOf(
+                "QQ红包",
+                "红包记录",
+                "示例好友发送的红包",
+                "恭喜发财",
+                "0.88元",
+                "已存入余额，可直接消费",
+                "已领取3/5个，共10.00元"
+            )
+        )
+        assertNotNull(qqGroupRp)
+        assertEquals(88L, qqGroupRp!!.amountCents)
+        assertEquals(TransactionType.INCOME, qqGroupRp.type)
+        assertEquals(PaymentChannel.QQ, qqGroupRp.channel)
+
+        // 2. QQ Transfer Receive -> INCOME
+        val qqReceiveTransfer = QQScreenParser.parse(
+            listOf(
+                "收款成功",
+                "¥66.00",
+                "已存入QQ钱包",
+                "完成"
+            )
+        )
+        assertNotNull(qqReceiveTransfer)
+        assertEquals(6600L, qqReceiveTransfer!!.amountCents)
+        assertEquals(TransactionType.INCOME, qqReceiveTransfer.type)
+
+        // 3. WeChat Receive Group Red Packet: user got 1.28 out of 20.00 -> must record INCOME 128L (NOT 2000L!)
+        val wcGroupRp = WeChatScreenParser.parse(
+            listOf(
+                "示例好友的红包",
+                "恭喜发财，大吉大利",
+                "1.28",
+                "元",
+                "已存入零钱，可直接消费",
+                "已领取3/5个，共20.00元"
+            )
+        )
+        assertNotNull(wcGroupRp)
+        assertEquals(128L, wcGroupRp!!.amountCents)
+        assertEquals(TransactionType.INCOME, wcGroupRp.type)
+        assertEquals("示例好友的红包", wcGroupRp.merchant)
+
+        // 4. WeChat Transfer / QR Receive -> INCOME
+        val wcTransferIn = WeChatScreenParser.parse(
+            listOf(
+                "已收款",
+                "¥150.00",
+                "已存入零钱",
+                "查看零钱",
+                "转账时间"
+            )
+        )
+        assertNotNull(wcTransferIn)
+        assertEquals(15000L, wcTransferIn!!.amountCents)
+        assertEquals(TransactionType.INCOME, wcTransferIn.type)
+
+        // 5. Alipay Receive Group Red Packet: user got 2.56 out of 50.00 -> must record INCOME 256L (NOT 5000L!)
+        val aliGroupRp = AlipayScreenParser.parse(
+            listOf(
+                "示例好友的红包",
+                "恭喜发财",
+                "2.56元",
+                "已存入余额，可直接消费",
+                "已领取2/5个，共50.00元"
+            )
+        )
+        assertNotNull(aliGroupRp)
+        assertEquals(256L, aliGroupRp!!.amountCents)
+        assertEquals(TransactionType.INCOME, aliGroupRp.type)
+        assertEquals("示例好友的红包", aliGroupRp.merchant)
+
+        // 6. Alipay QR / Transfer Receive -> INCOME
+        val aliReceive = AlipayScreenParser.parse(
+            listOf(
+                "收款成功",
+                "¥88.50",
+                "示例付款人",
+                "完成"
+            )
+        )
+        assertNotNull(aliReceive)
+        assertEquals(8850L, aliReceive!!.amountCents)
+        assertEquals(TransactionType.INCOME, aliReceive.type)
+
+        // 7. Notifications: WeChat / Alipay / QQ receive notifications -> INCOME (and normal QQ chat ignored!)
+        val wcNotif = NotificationBillParser.parse(
+            packageName = WeChatScreenParser.PACKAGE_NAME,
+            title = "微信收款助手",
+            text = "二维码收款到账15.00元"
+        )
+        assertNotNull(wcNotif)
+        assertEquals(1500L, wcNotif!!.amountCents)
+        assertEquals(TransactionType.INCOME, wcNotif.type)
+
+        val aliNotif = NotificationBillParser.parse(
+            packageName = AlipayScreenParser.PACKAGE_NAME,
+            title = "支付宝",
+            text = "你收到一笔转账88.00元，已存入余额"
+        )
+        assertNotNull(aliNotif)
+        assertEquals(8800L, aliNotif!!.amountCents)
+        assertEquals(TransactionType.INCOME, aliNotif.type)
+
+        val qqNotif = NotificationBillParser.parse(
+            packageName = "com.tencent.mobileqq",
+            title = "QQ钱包",
+            text = "QQ红包到账1.88元，已存入余额"
+        )
+        assertNotNull(qqNotif)
+        assertEquals(188L, qqNotif!!.amountCents)
+        assertEquals(TransactionType.INCOME, qqNotif.type)
+        assertEquals(PaymentChannel.QQ, qqNotif.channel)
+
+        val qqNormalChatNotif = NotificationBillParser.parse(
+            packageName = "com.tencent.mobileqq",
+            title = "示例好友",
+            text = "我刚转了50元给你"
+        )
+        assertNull(qqNormalChatNotif)
+    }
+
+    @Test
+    fun redTeamEdgeCases_missedRedPacketsRefundsUnconfirmedTransferAndSplitYuan() {
+        // 1. Missed / expired group red packets must NEVER be falsely recorded as sent expenses
+        assertNull(
+            QQScreenParser.parse(
+                listOf("QQ红包", "红包记录", "示例好友发送的红包", "手慢了，红包派完了", "已领取5/5个，共10.00元")
+            )
+        )
+        assertNull(
+            WeChatScreenParser.parse(
+                listOf("示例好友的红包", "恭喜发财，大吉大利", "手慢了，红包派完了", "已领取5/5个，共20.00元")
+            )
+        )
+        assertNull(
+            AlipayScreenParser.parse(
+                listOf("示例好友的红包", "手慢了，红包派完了", "已领取5/5个，共50.00元")
+            )
+        )
+
+        // 2. Pending unconfirmed WeChat incoming transfer ("待你收款") must NOT trigger before accepting
+        assertNull(
+            WeChatScreenParser.parse(
+                listOf("待你收款", "¥200.00", "确认收款", "1天内未确认，将退还给对方")
+            )
+        )
+
+        // 3. Refund notification mentioning BOTH "消费" and "退款" must be INCOME (not EXPENSE),
+        //    and pending/failed refund notifications must be ignored!
+        val refundNotif = NotificationBillParser.parse(
+            packageName = WeChatScreenParser.PACKAGE_NAME,
+            title = "微信支付",
+            text = "你在瑞幸咖啡消费的18.50元已退款，已原路退回"
+        )
+        assertNotNull(refundNotif)
+        assertEquals(1850L, refundNotif!!.amountCents)
+        assertEquals(TransactionType.INCOME, refundNotif.type)
+
+        assertNull(
+            NotificationBillParser.parse(
+                packageName = WeChatScreenParser.PACKAGE_NAME,
+                title = "微信支付",
+                text = "你在瑞幸咖啡申请退款18.50元，退款中"
+            )
+        )
+
+        // 4. Split integer + "元" (["100", "元"]) and comma-formatted bank SMS amounts ("1,299.00元")
+        val splitYuanRp = WeChatScreenParser.parse(
+            listOf("示例好友的红包", "恭喜发财", "100", "元", "已存入零钱，可直接消费")
+        )
+        assertNotNull(splitYuanRp)
+        assertEquals(10000L, splitYuanRp!!.amountCents)
+        assertEquals(TransactionType.INCOME, splitYuanRp.type)
+
+        val commaSms = NotificationBillParser.parse(
+            packageName = "com.android.mms",
+            title = "95555",
+            text = "【招商银行】您尾号1234的储蓄卡消费人民币1,299.50元，可用余额5,200.00元。"
+        )
+        assertNotNull(commaSms)
+        assertEquals(129950L, commaSms!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, commaSms.type)
+    }
 }

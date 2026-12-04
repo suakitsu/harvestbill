@@ -38,7 +38,8 @@ data class TransactionEntity(
     val timestamp: Long = System.currentTimeMillis(),
     val captureSource: String, // CaptureSource.name
     val rawSummary: String = "",
-    val fingerprint: String = ""
+    val fingerprint: String = "",
+    val isPinned: Boolean = false
 )
 
 @Entity(

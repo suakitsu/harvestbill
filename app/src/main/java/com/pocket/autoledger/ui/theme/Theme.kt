@@ -51,14 +51,27 @@ private val LightColorScheme = lightColorScheme(
     onPrimaryContainer = Color(0xFF1D4ED8),
     secondary = GlassAccent,
     onSecondary = Color.White,
+    secondaryContainer = GlassPrimarySoft,
+    onSecondaryContainer = Color(0xFF1D4ED8),
+    tertiary = IncomeGreen,
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFECFDF5),
+    onTertiaryContainer = Color(0xFF047857),
     background = GlassCanvasBg,
     onBackground = InkPrimary,
     surface = GlassCardSolid,
     onSurface = InkPrimary,
     surfaceVariant = Color(0xFFF1F5F9),
     onSurfaceVariant = InkSecondary,
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF8FAFC),
+    surfaceContainer = Color(0xFFF1F5F9),
+    surfaceContainerHigh = Color(0xFFEAF1FA),
+    surfaceContainerHighest = Color(0xFFE2ECF8),
     outline = Color(0xFFCBD5E1),
-    error = ExpenseRed
+    outlineVariant = GlassStrokeSoft,
+    error = ExpenseRed,
+    onError = Color.White
 )
 
 @Composable

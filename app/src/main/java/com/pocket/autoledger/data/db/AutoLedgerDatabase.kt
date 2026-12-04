@@ -33,7 +33,7 @@ import kotlinx.coroutines.sync.withLock
         FarmRewardLedgerEntity::class,
         FarmSavingRecordEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AutoLedgerDatabase : RoomDatabase() {
@@ -48,14 +48,35 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
     abstract fun farmSavingRecordDao(): FarmSavingRecordDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AutoLedgerDatabase? = null
         private val seedMutex = Mutex()
         @Volatile
         private var seededCategoriesOnce = false
 
-        val MIGRATION_1_2 = object : Migration(1, 2) {
+        val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
+                // Support both origin/main v2 installs (have isPinned) and prior farm v2 dev installs (missing isPinned)
+                val hasIsPinned = db.query("PRAGMA table_info(transactions)").use { cursor ->
+                    val nameIdx = cursor.getColumnIndex("name")
+                    var found = false
+                    while (cursor.moveToNext()) {
+                        if (nameIdx >= 0 && cursor.getString(nameIdx) == "isPinned") {
+                            found = true
+                            break
+                        }
+                    }
+                    found
+                }
+                if (!hasIsPinned) {
+                    db.execSQL("ALTER TABLE transactions ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
+                }
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS `farm_profile` (
@@ -154,7 +175,7 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                     AutoLedgerDatabase::class.java,
                     "auto_ledger.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -163,14 +184,12 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
         suspend fun ensureSeeded(db: AutoLedgerDatabase) {
             seedMutex.withLock {
                 if (!seededCategoriesOnce || db.categoryDao().count() == 0) {
-                    // Uses OnConflictStrategy.IGNORE on unique(name, type) so newly added system categories
-                    // are seamlessly backfilled on existing installations without overwriting user data.
+                    // Uses OnConflictStrategy.IGNORE on unique keys so newly added system categories
+                    // and built-in rules (e.g. QQ红包) are seamlessly backfilled on upgrades without overwriting user data.
                     db.categoryDao().insertAll(DefaultSeedData.defaultCategories())
-                    seededCategoriesOnce = true
-                }
-                if (db.merchantRuleDao().count() == 0) {
                     val categories = db.categoryDao().getAll()
                     db.merchantRuleDao().insertAllIgnore(DefaultSeedData.buildDefaultRules(categories))
+                    seededCategoriesOnce = true
                 }
                 if (db.farmProfileDao().getProfile() == null) {
                     db.farmProfileDao().insertIgnore(FarmProfileEntity(unlockedPlots = 4))

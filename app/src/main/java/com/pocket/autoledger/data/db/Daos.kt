@@ -52,7 +52,7 @@ interface TransactionDao {
         """
         SELECT * FROM transactions
         WHERE timestamp >= :startMs AND timestamp < :endMs
-        ORDER BY timestamp DESC, id DESC
+        ORDER BY isPinned DESC, timestamp DESC, id DESC
         """
     )
     fun observeInRange(startMs: Long, endMs: Long): Flow<List<TransactionEntity>>
@@ -61,7 +61,7 @@ interface TransactionDao {
         """
         SELECT * FROM transactions
         WHERE (merchant LIKE '%' || :query || '%' OR categoryName LIKE '%' || :query || '%' OR note LIKE '%' || :query || '%')
-        ORDER BY timestamp DESC, id DESC
+        ORDER BY isPinned DESC, timestamp DESC, id DESC
         LIMIT 200
         """
     )
@@ -129,6 +129,9 @@ interface TransactionDao {
 
     @Update
     suspend fun update(transaction: TransactionEntity)
+
+    @Query("UPDATE transactions SET isPinned = :pinned WHERE id = :id")
+    suspend fun setPinned(id: Long, pinned: Boolean)
 
     @Delete
     suspend fun delete(transaction: TransactionEntity)

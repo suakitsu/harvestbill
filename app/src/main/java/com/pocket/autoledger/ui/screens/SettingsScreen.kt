@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -182,7 +183,10 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     }
 
                     if (settings.aiEnabled) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             FilterChip(
                                 selected = !useCustomProvider,
                                 onClick = {
@@ -201,7 +205,10 @@ fun SettingsScreen(viewModel: MainViewModel) {
 
                         if (!useCustomProvider) {
                             Text("官方接口：https://api.deepseek.com（2026 V4 系列推荐 deepseek-flash）", fontSize = 11.sp, color = InkSecondary)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 AiCategoryClient.DEEPSEEK_RECOMMENDED_MODELS.forEach { dsModel ->
                                     FilterChip(selected = modelName == dsModel, onClick = { modelName = dsModel }, label = { Text(dsModel, fontSize = 12.sp) })
                                 }
@@ -273,7 +280,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                                     }
                                     viewModel.postToast("已保存 AI 接口配置")
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary),
+                                colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
                                 modifier = Modifier.weight(1f)
                             ) { Text("保存配置") }
                             OutlinedButton(onClick = { viewModel.testAiConnection(effectiveUrl, apiKey, modelName) }, modifier = Modifier.weight(1f)) {
@@ -297,7 +304,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     Text("当前共有 ${rules.size} 条规则（含 $userLearnedCount 条手动/AI学习的商户记忆）", fontSize = 12.sp, color = InkSecondary)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { showRulesDialog = true }, modifier = Modifier.weight(1f)) { Text("管理规则库") }
-                        Button(onClick = { showAddRuleDialog = true }, colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary), modifier = Modifier.weight(1f)) {
+                        Button(onClick = { showAddRuleDialog = true }, colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White), modifier = Modifier.weight(1f)) {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("新增规则")
@@ -529,7 +536,7 @@ private fun AddCategoryDialog(onDismiss: () -> Unit, onConfirm: (String, Transac
             }
         },
         confirmButton = {
-            Button(onClick = { if (name.isNotBlank()) onConfirm(name.trim(), type) }, colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary)) { Text("添加") }
+            Button(onClick = { if (name.isNotBlank()) onConfirm(name.trim(), type) }, colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White)) { Text("添加") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
@@ -567,7 +574,7 @@ private fun AddRuleDialog(categories: List<CategoryEntity>, onDismiss: () -> Uni
                     val cat = selectedCat ?: return@Button
                     if (keyword.isNotBlank()) onConfirm(keyword.trim(), mode, cat)
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary)
+                colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White)
             ) { Text("保存规则") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }

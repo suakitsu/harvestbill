@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -17,6 +18,8 @@ import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
@@ -103,8 +106,13 @@ class ConfirmOverlayManager(private val context: Context) {
             var countdownPaused = false
             var actionCommitted = false
 
+            // Responsive overlay width (live WindowMetrics on API 30+ foldables/tablets, capped at 460dp centered)
+            val screenWidthPx = resolveCurrentDisplayWidthPx()
+            val overlayWidth = minOf(screenWidthPx, dp(460))
+            val statusBarHeightPx = resolveStatusBarHeightPx()
+
             val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
+                overlayWidth,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -114,7 +122,7 @@ class ConfirmOverlayManager(private val context: Context) {
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = dp(38)
+                y = statusBarHeightPx + dp(6)
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
             }
 
@@ -210,8 +218,8 @@ class ConfirmOverlayManager(private val context: Context) {
 
             // 2. Silky Gliding Segmented Type Switcher (支出 / 收入 / 其他)
             fun colorForType(t: TransactionType): Int = when (t) {
-                TransactionType.INCOME -> Color.parseColor("#10B981")
-                TransactionType.TRANSFER -> Color.parseColor("#64748B")
+                TransactionType.INCOME -> Color.parseColor("#059669")
+                TransactionType.TRANSFER -> Color.parseColor("#475569")
                 TransactionType.EXPENSE -> Color.parseColor("#2563EB")
             }
 
@@ -222,10 +230,12 @@ class ConfirmOverlayManager(private val context: Context) {
             }
             val typeIndicator = View(context).apply {
                 background = indicatorDrawable
-                elevation = dp(2).toFloat()
+                // Must stay at elevation = 0f so it never draws above typeRow's white text labels!
+                elevation = 0f
             }
             val typeRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
+                elevation = dp(1).toFloat()
             }
             val typeSegmentFrame = FrameLayout(context).apply {
                 setPadding(dp(3), dp(3), dp(3), dp(3))
@@ -267,6 +277,7 @@ class ConfirmOverlayManager(private val context: Context) {
             val amountInput = EditText(context).apply {
                 setText(MoneyFormat.centsToYuanString(candidate.amountCents))
                 hint = "0.00"
+                setHintTextColor(Color.parseColor("#94A3B8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
                 setTypeface(null, Typeface.BOLD)
                 inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
@@ -285,6 +296,7 @@ class ConfirmOverlayManager(private val context: Context) {
             val merchantInput = EditText(context).apply {
                 setText(candidate.merchant.ifBlank { candidate.channel.label })
                 hint = "商户名称"
+                setHintTextColor(Color.parseColor("#94A3B8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#0F172A"))
@@ -308,8 +320,8 @@ class ConfirmOverlayManager(private val context: Context) {
             fun refreshAmountStyle() {
                 val color = when (selectedType) {
                     TransactionType.EXPENSE -> Color.parseColor("#0F172A")
-                    TransactionType.INCOME -> Color.parseColor("#10B981")
-                    TransactionType.TRANSFER -> Color.parseColor("#64748B")
+                    TransactionType.INCOME -> Color.parseColor("#059669")
+                    TransactionType.TRANSFER -> Color.parseColor("#475569")
                 }
                 signPrefix.text = when (selectedType) {
                     TransactionType.EXPENSE -> "-¥"
@@ -326,28 +338,35 @@ class ConfirmOverlayManager(private val context: Context) {
                 if (cats.none { it.id == selectedCategory.id }) {
                     selectedCategory = cats.first()
                 }
-                val chipBindings = mutableListOf<Triple<CategoryEntity, TextView, GradientDrawable>>()
+                val chipBindings = mutableListOf<Pair<CategoryEntity, TextView>>()
                 fun highlight() {
-                    val activeColor = when (selectedType) {
-                        TransactionType.INCOME -> Color.parseColor("#10B981")
-                        TransactionType.TRANSFER -> Color.parseColor("#64748B")
-                        TransactionType.EXPENSE -> Color.parseColor("#2563EB")
-                    }
-                    chipBindings.forEach { (cat, tv, bg) ->
+                    val activeColor = colorForType(selectedType)
+                    chipBindings.forEach { (cat, tv) ->
                         val isSelected = cat.id == selectedCategory.id
-                        tv.setTextColor(if (isSelected) Color.WHITE else Color.parseColor("#334155"))
-                        bg.setColor(if (isSelected) activeColor else Color.parseColor("#F1F5F9"))
+                        // Assign a fresh explicit drawable + high-contrast ink color so HWUI / HyperOS
+                        // never keeps a stale light background behind white selected text.
+                        tv.background = GradientDrawable().apply {
+                            cornerRadius = dp(16).toFloat()
+                            if (isSelected) {
+                                setColor(activeColor)
+                            } else {
+                                setColor(Color.parseColor("#F1F5F9"))
+                                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+                            }
+                        }
+                        tv.setTextColor(if (isSelected) Color.WHITE else Color.parseColor("#1E293B"))
+                        tv.setTypeface(null, if (isSelected) Typeface.BOLD else Typeface.NORMAL)
+                        tv.invalidate()
                     }
                 }
                 cats.forEach { cat ->
-                    val chipBg = GradientDrawable().apply {
-                        cornerRadius = dp(16).toFloat()
-                    }
                     val chip = TextView(context).apply {
                         text = cat.name
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                         setPadding(dp(12), dp(6), dp(12), dp(6))
-                        background = chipBg
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            isForceDarkAllowed = false
+                        }
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.WRAP_CONTENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT
@@ -359,7 +378,7 @@ class ConfirmOverlayManager(private val context: Context) {
                             highlight()
                         }
                     }
-                    chipBindings += Triple(cat, chip, chipBg)
+                    chipBindings += cat to chip
                     chipRow.addView(chip)
                 }
                 highlight()
@@ -671,6 +690,8 @@ class ConfirmOverlayManager(private val context: Context) {
                     FrameLayout.LayoutParams.WRAP_CONTENT
                 )
             )
+            // Prevent Xiaomi HyperOS / Android Force Dark from inverting overlay card/chip colors
+            disableForceDarkRecursively(wrapper)
 
             // Prepare off-screen initial transform for smooth slide-in entrance
             container.translationY = -dp(92).toFloat()
@@ -788,6 +809,41 @@ class ConfirmOverlayManager(private val context: Context) {
         currentContainer = null
         activeFingerprint = null
         isDismissing = false
+    }
+
+    private fun disableForceDarkRecursively(view: View) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            view.isForceDarkAllowed = false
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                disableForceDarkRecursively(view.getChildAt(i))
+            }
+        }
+    }
+
+    private fun resolveCurrentDisplayWidthPx(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val w = windowManager.currentWindowMetrics.bounds.width()
+                if (w > 0) return w
+            }
+        }
+        return context.resources.displayMetrics.widthPixels
+    }
+
+    private fun resolveStatusBarHeightPx(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val insets = windowManager.currentWindowMetrics.windowInsets
+                    .getInsetsIgnoringVisibility(
+                        WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()
+                    )
+                if (insets.top > 0) return insets.top
+            }
+        }
+        val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) context.resources.getDimensionPixelSize(resId) else dp(32)
     }
 
     private fun dp(value: Int): Int =
