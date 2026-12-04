@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -14,7 +16,7 @@ import kotlinx.coroutines.sync.withLock
         MerchantRuleEntity::class,
         CaptureLogEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AutoLedgerDatabase : RoomDatabase() {
@@ -24,6 +26,12 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
     abstract fun captureLogDao(): CaptureLogDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AutoLedgerDatabase? = null
         private val seedMutex = Mutex()
@@ -36,7 +44,10 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                     context.applicationContext,
                     AutoLedgerDatabase::class.java,
                     "auto_ledger.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
 

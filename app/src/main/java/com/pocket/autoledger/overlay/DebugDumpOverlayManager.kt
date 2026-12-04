@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -61,6 +62,9 @@ class DebugDumpOverlayManager(private val context: Context) {
                 setStroke(dp(1), Color.parseColor("#66FFFFFF"))
             }
             elevation = dp(8).toFloat()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                isForceDarkAllowed = false
+            }
         }
 
         fun makeDragHandler(onClick: () -> Unit): View.OnTouchListener {

@@ -227,11 +227,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     timestamp = timestamp,
                     captureSource = old?.captureSource ?: CaptureSource.MANUAL.name,
                     rawSummary = old?.rawSummary ?: "",
-                    fingerprint = old?.fingerprint ?: ""
+                    fingerprint = old?.fingerprint ?: "",
+                    isPinned = old?.isPinned ?: false
                 )
                 repository.updateTransaction(updated, learnMerchant = true)
                 postToast("已更新账单，并记住该商户分类")
             }
+        }
+    }
+
+    fun togglePinTransaction(tx: TransactionEntity) {
+        viewModelScope.launch {
+            val nextPinned = !tx.isPinned
+            repository.setTransactionPinned(tx.id, nextPinned)
+            postToast(if (nextPinned) "已置顶该账单" else "已取消置顶")
         }
     }
 

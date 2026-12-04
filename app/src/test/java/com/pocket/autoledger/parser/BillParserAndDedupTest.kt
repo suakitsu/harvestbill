@@ -454,4 +454,57 @@ class BillParserAndDedupTest {
             )
         )
     }
+
+    @Test
+    fun douyinPaySuccessWithTwoColumnDiscount_extractsActualPaidAmountNotDiscount() {
+        // Case 1: ImageView ¥ icon (so "2.97" has no ¥) + two-column discount ["立减优惠", "-¥0.03"]
+        val nodesNoCurrency = listOf(
+            "支付成功",
+            "2.97",
+            "立减优惠",
+            "-¥0.03",
+            "收款方",
+            "瑞幸咖啡",
+            "支付方式",
+            "农业银行储蓄卡 (0000)",
+            "返回商户"
+        )
+        val r1 = EcommerceScreenParser.parse("com.ss.android.ugc.aweme", nodesNoCurrency)
+        assertNotNull(r1)
+        assertEquals(297L, r1!!.amountCents)
+        assertEquals("瑞幸咖啡", r1.merchant)
+        assertEquals(PaymentChannel.DOUYIN, r1.channel)
+
+        // Case 2: Split big/small font nodes ["¥", "2", ".97"] + two-column discount ["立减优惠", "-¥0.03"]
+        val nodesSplitFont = listOf(
+            "支付成功",
+            "¥",
+            "2",
+            ".97",
+            "立减优惠",
+            "-¥0.03",
+            "收款方",
+            "瑞幸咖啡",
+            "支付方式",
+            "农业银行储蓄卡 (0000)"
+        )
+        val r2 = EcommerceScreenParser.parse("com.ss.android.ugc.aweme", nodesSplitFont)
+        assertNotNull(r2)
+        assertEquals(297L, r2!!.amountCents)
+        assertEquals("瑞幸咖啡", r2.merchant)
+
+        // Case 3: Split without currency ["2", ".97"] + two-column discount ["立减优惠", "-¥0.03"]
+        val nodesSplitNoYuan = listOf(
+            "支付成功",
+            "2",
+            ".97",
+            "立减优惠",
+            "-¥0.03",
+            "收款方",
+            "瑞幸咖啡"
+        )
+        val r3 = EcommerceScreenParser.parse("com.ss.android.ugc.aweme", nodesSplitNoYuan)
+        assertNotNull(r3)
+        assertEquals(297L, r3!!.amountCents)
+    }
 }

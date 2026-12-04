@@ -52,31 +52,90 @@ internal object ParserUtils {
     }
 
     /**
-     * Handles split nodes like ["¥", "28.50"] as well as single nodes like ["¥28.50"].
+     * Handles:
+     * - Single nodes: ["¥2.97"] or ["2.97"]
+     * - Split currency nodes: ["¥", "2.97"]
+     * - Split big/small font nodes: ["¥", "2", ".97"], ["¥", "2", ".", "97"], ["2", ".97"]
+     * Strictly skips both single-line discounts ("已优惠¥2.00") AND two-column discount rows
+     * (e.g. ["立减优惠", "-¥0.03"] in Douyin/Alipay/WeChat/Meituan payment success pages).
      */
     fun extractPrimaryAmountCents(lines: List<String>): Pair<Long, Int>? {
+        // Pass 1: Explicit currency-prefixed amounts (single or split across 2-4 nodes), skipping discount contexts
         for (i in lines.indices) {
             val line = lines[i].trim()
-            if ((line == "¥" || line == "￥") && i + 1 < lines.size) {
-                val next = lines[i + 1].trim()
-                val cents = parsePlainDecimal(next)
-                if (cents != null) return cents to (i + 1)
+            if (isDiscountContext(lines, i)) continue
+
+            if (line == "¥" || line == "￥") {
+                tryParseSplitNumberAfterCurrency(lines, i + 1)?.let { return it }
+                continue
             }
-            // Prefer lines with explicit currency symbol or exact 2-decimal display
+
             if (line.contains("¥") || line.contains("￥")) {
-                // Skip coupon/discount lines such as "已优惠¥2.00" or "立减¥1.50"
-                if (isDiscountLine(line)) continue
                 val cents = extractAmountCentsFromLine(line)
                 if (cents != null) return cents to i
             }
         }
+
+        // Pass 2: Split integer + decimal without explicit currency node (e.g. ImageView ¥ + ["2", ".97"] or ["2", ".", "97"])
+        for (i in lines.indices) {
+            if (isDiscountContext(lines, i)) continue
+            tryParseSplitIntegerDecimal(lines, i)?.let { return it }
+        }
+
+        // Pass 3: Plain decimal amounts (e.g. ImageView ¥ + ["2.97"]), skipping discount contexts
         for (i in lines.indices) {
             val line = lines[i].trim()
-            if (isDiscountLine(line)) continue
+            if (isDiscountContext(lines, i)) continue
             val cents = extractAmountCentsFromLine(line)
             if (cents != null) return cents to i
         }
         return null
+    }
+
+    private fun tryParseSplitNumberAfterCurrency(lines: List<String>, startIdx: Int): Pair<Long, Int>? {
+        if (startIdx >= lines.size) return null
+        val first = lines[startIdx].trim()
+        // Case A: ["¥", "2.97"]
+        parsePlainDecimal(first)?.let { cents ->
+            // Check if followed by ".97" when first is pure integer like ["¥", "2", ".97"]
+            val second = lines.getOrNull(startIdx + 1)?.trim().orEmpty()
+            if (!first.contains('.') && second.startsWith(".") && second.length in 2..3) {
+                parsePlainDecimal(first + second)?.let { return it to startIdx }
+            }
+            val third = lines.getOrNull(startIdx + 2)?.trim().orEmpty()
+            if (!first.contains('.') && second == "." && third.all { it.isDigit() } && third.length in 1..2) {
+                parsePlainDecimal("$first.$third")?.let { return it to startIdx }
+            }
+            return cents to startIdx
+        }
+        return null
+    }
+
+    private fun tryParseSplitIntegerDecimal(lines: List<String>, idx: Int): Pair<Long, Int>? {
+        val cur = lines[idx].trim()
+        if (cur.isEmpty() || !cur.all { it.isDigit() || it == ',' } || cur.length > 9) return null
+        val next = lines.getOrNull(idx + 1)?.trim().orEmpty()
+        if (next.startsWith(".") && next.length in 2..3 && next.drop(1).all { it.isDigit() }) {
+            parsePlainDecimal(cur + next)?.let { return it to idx }
+        }
+        val third = lines.getOrNull(idx + 2)?.trim().orEmpty()
+        if (next == "." && third.length in 1..2 && third.all { it.isDigit() }) {
+            parsePlainDecimal("$cur.$third")?.let { return it to idx }
+        }
+        return null
+    }
+
+    fun isDiscountContext(lines: List<String>, index: Int): Boolean {
+        val cur = lines.getOrNull(index)?.trim().orEmpty()
+        if (isDiscountLine(cur)) return true
+        val prev = lines.getOrNull(index - 1)?.trim().orEmpty()
+        if (prev.isNotEmpty() && isDiscountLine(prev)) return true
+        // Also handle ["立减优惠", "-", "¥", "0.03"] where discount label is 2 nodes before
+        val prev2 = lines.getOrNull(index - 2)?.trim().orEmpty()
+        if (prev2.isNotEmpty() && isDiscountLine(prev2) && (prev == "-" || prev == "¥" || prev == "￥" || prev == "-¥" || prev == "-￥")) {
+            return true
+        }
+        return false
     }
 
     fun isDiscountLine(text: String): Boolean {
@@ -84,6 +143,14 @@ internal object ParserUtils {
             text.contains("立减") ||
             text.contains("满减") ||
             text.contains("抵扣") ||
+            text.contains("减免") ||
+            text.contains("折扣") ||
+            text.contains("补贴") ||
+            text.contains("返现") ||
+            text.contains("立省") ||
+            text.contains("已省") ||
+            text.contains("共省") ||
+            text.contains("代金券") ||
             text.contains("红包抵") ||
             text.contains("积分") ||
             text.contains("原价") ||

@@ -58,7 +58,7 @@ object EcommerceScreenParser {
     )
 
     private val BANK_CARD_REGEX = Regex(
-        """[\u4e00-\u9fa5]{2,8}银行(?:储蓄卡|信用卡|借记卡|贷记卡)?(?:[（(][0-9]{4}[)）]|尾号[0-9]{4})?"""
+        """[\u4e00-\u9fa5]{2,8}银行(?:储蓄卡|信用卡|借记卡|贷记卡)?(?:\s*[（(][0-9]{4}[)）]|\s*尾号[0-9]{4})?"""
     )
 
     private val CREDIT_METHODS = listOf(

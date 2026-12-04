@@ -38,6 +38,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -227,7 +228,13 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
                                 FilterChip(
                                     selected = settings.overlayCountdownSeconds == sec,
                                     onClick = { viewModel.updateSettings { it.copy(overlayCountdownSeconds = sec) } },
-                                    label = { Text(label) }
+                                    label = { Text(label) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = Color.White,
+                                        labelColor = InkPrimary,
+                                        selectedContainerColor = GlassPrimary,
+                                        selectedLabelColor = Color.White
+                                    )
                                 )
                             }
                         }
@@ -272,7 +279,7 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = { viewModel.simulatePayment(PaymentChannel.WECHAT) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A)),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A), contentColor = Color.White),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -281,7 +288,7 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
                         }
                         Button(
                             onClick = { viewModel.simulatePayment(PaymentChannel.ALIPAY) },
-                            colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary),
+                            colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
