@@ -38,7 +38,8 @@ data class AppSettings(
     val aiModel: String = AiCategoryClient.DEFAULT_MODEL,
     val floatingAiOrbEnabled: Boolean = true,
     val floatingOrbRightSide: Boolean = true,
-    val floatingOrbYFraction: Float = 0.72f
+    val floatingOrbYFraction: Float = 0.72f,
+    val farmEnabled: Boolean = true
 )
 
 class SettingsStore(private val context: Context) {
@@ -65,48 +66,49 @@ class SettingsStore(private val context: Context) {
         val FLOATING_AI_ORB_ENABLED = booleanPreferencesKey("floating_ai_orb_enabled")
         val FLOATING_ORB_RIGHT_SIDE = booleanPreferencesKey("floating_orb_right_side")
         val FLOATING_ORB_Y_FRACTION = floatPreferencesKey("floating_orb_y_fraction")
+        val FARM_ENABLED = booleanPreferencesKey("farm_enabled")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
-        AppSettings(
-            autoLedgerEnabled = prefs[Keys.AUTO_LEDGER_ENABLED] ?: true,
-            listenWechat = prefs[Keys.LISTEN_WECHAT] ?: true,
-            listenAlipay = prefs[Keys.LISTEN_ALIPAY] ?: true,
-            listenEcommerce = prefs[Keys.LISTEN_ECOMMERCE] ?: true,
-            listenNotifications = prefs[Keys.LISTEN_NOTIFICATIONS] ?: true,
-            autoOcrFallbackEnabled = prefs[Keys.AUTO_OCR_FALLBACK] ?: false,
-            shakeToOcrEnabled = prefs[Keys.SHAKE_TO_OCR] ?: false,
-            recordTransfers = prefs[Keys.RECORD_TRANSFERS] ?: true,
-            recordBillDetailPage = prefs[Keys.RECORD_BILL_DETAIL] ?: false,
-            recordMode = RecordMode.fromName(prefs[Keys.RECORD_MODE] ?: RecordMode.FLOATING_CONFIRM.name),
-            overlayCountdownSeconds = prefs[Keys.OVERLAY_COUNTDOWN] ?: 5,
-            keepAliveNotification = prefs[Keys.KEEP_ALIVE_NOTIFICATION] ?: true,
-            debugDumpOverlayEnabled = prefs[Keys.DEBUG_DUMP_OVERLAY] ?: false,
-            aiEnabled = prefs[Keys.AI_ENABLED] ?: false,
-            aiUseCustomProvider = prefs[Keys.AI_USE_CUSTOM] ?: false,
-            aiBaseUrl = prefs[Keys.AI_BASE_URL] ?: AiCategoryClient.DEFAULT_BASE_URL,
-            aiApiKey = prefs[Keys.AI_API_KEY] ?: "",
-            aiModel = run {
-                val useCustom = prefs[Keys.AI_USE_CUSTOM] ?: false
-                val saved = prefs[Keys.AI_MODEL] ?: AiCategoryClient.DEFAULT_MODEL
-                if (!useCustom && (saved == "deepseek-flash" || saved == "deepseek-v4-pro")) {
-                    AiCategoryClient.DEFAULT_MODEL
-                } else {
-                    saved
-                }
-            },
-            floatingAiOrbEnabled = prefs[Keys.FLOATING_AI_ORB_ENABLED] ?: true,
-            floatingOrbRightSide = prefs[Keys.FLOATING_ORB_RIGHT_SIDE] ?: true,
-            floatingOrbYFraction = (prefs[Keys.FLOATING_ORB_Y_FRACTION] ?: 0.72f).coerceIn(0.14f, 0.84f)
-        )
-    }
+    private fun decode(prefs: Preferences): AppSettings = AppSettings(
+        autoLedgerEnabled = prefs[Keys.AUTO_LEDGER_ENABLED] ?: true,
+        listenWechat = prefs[Keys.LISTEN_WECHAT] ?: true,
+        listenAlipay = prefs[Keys.LISTEN_ALIPAY] ?: true,
+        listenEcommerce = prefs[Keys.LISTEN_ECOMMERCE] ?: true,
+        listenNotifications = prefs[Keys.LISTEN_NOTIFICATIONS] ?: true,
+        autoOcrFallbackEnabled = prefs[Keys.AUTO_OCR_FALLBACK] ?: false,
+        shakeToOcrEnabled = prefs[Keys.SHAKE_TO_OCR] ?: false,
+        recordTransfers = prefs[Keys.RECORD_TRANSFERS] ?: true,
+        recordBillDetailPage = prefs[Keys.RECORD_BILL_DETAIL] ?: false,
+        recordMode = RecordMode.fromName(prefs[Keys.RECORD_MODE] ?: RecordMode.FLOATING_CONFIRM.name),
+        overlayCountdownSeconds = prefs[Keys.OVERLAY_COUNTDOWN] ?: 5,
+        keepAliveNotification = prefs[Keys.KEEP_ALIVE_NOTIFICATION] ?: true,
+        debugDumpOverlayEnabled = prefs[Keys.DEBUG_DUMP_OVERLAY] ?: false,
+        aiEnabled = prefs[Keys.AI_ENABLED] ?: false,
+        aiUseCustomProvider = prefs[Keys.AI_USE_CUSTOM] ?: false,
+        aiBaseUrl = prefs[Keys.AI_BASE_URL] ?: AiCategoryClient.DEFAULT_BASE_URL,
+        aiApiKey = prefs[Keys.AI_API_KEY] ?: "",
+        aiModel = run {
+            val useCustom = prefs[Keys.AI_USE_CUSTOM] ?: false
+            val saved = prefs[Keys.AI_MODEL] ?: AiCategoryClient.DEFAULT_MODEL
+            if (!useCustom && (saved == "deepseek-flash" || saved == "deepseek-v4-pro")) {
+                AiCategoryClient.DEFAULT_MODEL
+            } else {
+                saved
+            }
+        },
+        floatingAiOrbEnabled = prefs[Keys.FLOATING_AI_ORB_ENABLED] ?: true,
+        floatingOrbRightSide = prefs[Keys.FLOATING_ORB_RIGHT_SIDE] ?: true,
+        floatingOrbYFraction = (prefs[Keys.FLOATING_ORB_Y_FRACTION] ?: 0.72f).coerceIn(0.14f, 0.84f),
+        farmEnabled = prefs[Keys.FARM_ENABLED] ?: true
+    )
+
+    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map(::decode)
 
     suspend fun current(): AppSettings = settingsFlow.first()
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
-        val current = current()
-        val updated = transform(current)
         context.dataStore.edit { prefs ->
+            val updated = transform(decode(prefs))
             prefs[Keys.AUTO_LEDGER_ENABLED] = updated.autoLedgerEnabled
             prefs[Keys.LISTEN_WECHAT] = updated.listenWechat
             prefs[Keys.LISTEN_ALIPAY] = updated.listenAlipay
@@ -128,6 +130,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.FLOATING_AI_ORB_ENABLED] = updated.floatingAiOrbEnabled
             prefs[Keys.FLOATING_ORB_RIGHT_SIDE] = updated.floatingOrbRightSide
             prefs[Keys.FLOATING_ORB_Y_FRACTION] = updated.floatingOrbYFraction.coerceIn(0.14f, 0.84f)
+            prefs[Keys.FARM_ENABLED] = updated.farmEnabled
         }
     }
 }

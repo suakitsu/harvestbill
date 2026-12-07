@@ -15,12 +15,19 @@ import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.RuleMatchMode
 import com.pocket.autoledger.data.model.RuleSource
 import com.pocket.autoledger.data.model.TransactionType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+interface LedgerChangeListener {
+    suspend fun onTransactionInserted(transaction: TransactionEntity)
+    suspend fun onTransactionUpdated(previous: TransactionEntity?, updated: TransactionEntity)
+    suspend fun onTransactionDeleted(transaction: TransactionEntity)
+}
 
 class LedgerRepository(private val db: AutoLedgerDatabase) {
 
@@ -29,6 +36,9 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     private val ruleDao = db.merchantRuleDao()
     private val logDao = db.captureLogDao()
     private val chatDao = db.aiChatDao()
+
+    @Volatile
+    var changeListener: LedgerChangeListener? = null
 
     suspend fun ensureInitialized() {
         AutoLedgerDatabase.ensureSeeded(db)
@@ -137,10 +147,20 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         }
     }
 
-    suspend fun insertTransaction(transaction: TransactionEntity): Long =
-        transactionDao.insert(transaction)
+    suspend fun insertTransaction(transaction: TransactionEntity): Long {
+        val insertedId = transactionDao.insert(transaction)
+        val persisted = transaction.copy(id = insertedId)
+        try {
+            changeListener?.onTransactionInserted(persisted)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
+        return insertedId
+    }
 
     suspend fun updateTransaction(transaction: TransactionEntity, learnMerchant: Boolean = true) {
+        val previous = transactionDao.getById(transaction.id) ?: return
         transactionDao.update(transaction)
         if (learnMerchant && transaction.merchant.isNotBlank()) {
             learnMerchantRule(
@@ -151,6 +171,12 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                 source = RuleSource.USER_LEARNED
             )
         }
+        try {
+            changeListener?.onTransactionUpdated(previous, transaction)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
     }
 
     suspend fun setTransactionPinned(id: Long, pinned: Boolean) {
@@ -158,7 +184,14 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     }
 
     suspend fun deleteTransaction(transaction: TransactionEntity) {
-        transactionDao.delete(transaction)
+        val persisted = transactionDao.getById(transaction.id) ?: return
+        transactionDao.delete(persisted)
+        try {
+            changeListener?.onTransactionDeleted(persisted)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
     }
 
     suspend fun getTransactionById(id: Long): TransactionEntity? = transactionDao.getById(id)

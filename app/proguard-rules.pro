@@ -1,5 +1,7 @@
-# Keep Room entities, DAOs, database & parser models
+# Keep Room entities, DAOs, database, farm models & parser models
 -keep class com.pocket.autoledger.data.** { *; }
+-keep class com.pocket.autoledger.farm.data.** { *; }
+-keep class com.pocket.autoledger.farm.model.** { *; }
 -keep class com.pocket.autoledger.parser.** { *; }
 -keep class com.pocket.autoledger.classifier.** { *; }
 -keep class com.pocket.autoledger.service.** { *; }

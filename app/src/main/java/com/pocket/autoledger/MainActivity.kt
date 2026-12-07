@@ -10,16 +10,24 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -82,6 +90,8 @@ import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.pocket.autoledger.data.db.AiAssistantMode
 import com.pocket.autoledger.data.db.TransactionEntity
+import com.pocket.autoledger.farm.ui.FarmScreen
+import com.pocket.autoledger.farm.ui.FarmViewModel
 import com.pocket.autoledger.ui.AssistantBillDraft
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.AiVoiceAssistantSheet
@@ -105,6 +115,7 @@ private val SilkyOutEasing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private val farmViewModel: FarmViewModel by viewModels()
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -128,7 +139,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AutoLedgerTheme {
-                AutoLedgerRoot(viewModel = viewModel)
+                AutoLedgerRoot(viewModel = viewModel, farmViewModel = farmViewModel)
             }
         }
         syncOwnWindowAccessibilityImportance()
@@ -138,6 +149,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         syncOwnWindowAccessibilityImportance()
         viewModel.refreshPermissions()
+        farmViewModel.refreshBudgets()
     }
 
     /**
@@ -166,7 +178,10 @@ class MainActivity : ComponentActivity() {
 private data class NavTab(val title: String, val icon: ImageVector, val tabIndex: Int)
 
 @Composable
-private fun AutoLedgerRoot(viewModel: MainViewModel) {
+private fun AutoLedgerRoot(
+    viewModel: MainViewModel,
+    farmViewModel: FarmViewModel
+) {
     val leftTabs = remember {
         listOf(
             NavTab("账单", Icons.AutoMirrored.Rounded.ReceiptLong, 0),
@@ -180,15 +195,17 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
         )
     }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val visitedTabs = remember { mutableStateListOf(0) }
-    var showQuickAdd by remember { mutableStateOf(false) }
-    var showVoiceAiSheet by remember { mutableStateOf(false) }
+    val visitedTabs = remember { mutableStateListOf(*listOf(0, selectedTab).distinct().toTypedArray()) }
+    var showQuickAdd by rememberSaveable { mutableStateOf(false) }
+    var showVoiceAiSheet by rememberSaveable { mutableStateOf(false) }
     var editingAssistantDraft by remember { mutableStateOf<Pair<String, AssistantBillDraft>?>(null) }
+    var showFarm by rememberSaveable { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val toastMsg by viewModel.toastMessage.collectAsState()
     val categories by viewModel.categories.collectAsState()
     val settings by viewModel.settings.collectAsState()
+    val farmState by farmViewModel.uiState.collectAsState()
     val density = LocalDensity.current
 
     fun openVoiceAi(initialMode: AiAssistantMode? = null) {
@@ -200,6 +217,15 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
         showVoiceAiSheet = true
     }
 
+    BackHandler(enabled = showFarm) {
+        showFarm = false
+    }
+
+    val ledgerScale by animateFloatAsState(
+        targetValue = if (showFarm) 0.93f else 1f,
+        animationSpec = tween(durationMillis = 380, easing = SilkyOutEasing),
+        label = "ledgerBgScale"
+    )
     fun switchTab(target: Int) {
         if (target == selectedTab) return
         if (target !in visitedTabs) visitedTabs.add(target)
@@ -231,6 +257,10 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = ledgerScale
+                    scaleY = ledgerScale
+                }
                 .statusBarsPadding(),
             contentAlignment = Alignment.TopCenter
         ) {
@@ -271,6 +301,12 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
                         when (tab) {
                             0 -> LedgerScreen(
                                 viewModel = viewModel,
+                                farmState = farmState,
+                                farmEnabled = settings.farmEnabled,
+                                onOpenFarm = {
+                                    farmViewModel.refreshBudgets()
+                                    showFarm = true
+                                },
                                 onNavigateToTab = { switchTab(it) },
                                 onOpenQuickAdd = { showQuickAdd = true },
                                 onOpenVoiceAi = { openVoiceAi() },
@@ -294,8 +330,8 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
                 .padding(bottom = 80.dp, start = 16.dp, end = 16.dp)
         )
 
-        // In-App Draggable Liquid-Glass AI Floating Orb (0% background power, auto-snaps & gently dims when idle)
-        if (settings.floatingAiOrbEnabled && !showVoiceAiSheet && !showQuickAdd && editingAssistantDraft == null) {
+        // In-App Draggable Liquid-Glass AI Floating Orb (0% background power; auto-hides inside fullscreen 2.5D Farm)
+        if (settings.floatingAiOrbEnabled && !showFarm && !showVoiceAiSheet && !showQuickAdd && editingAssistantDraft == null) {
             InAppFloatingAiOrb(
                 initialRightSide = settings.floatingOrbRightSide,
                 initialYFraction = settings.floatingOrbYFraction,
@@ -310,20 +346,53 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
             )
         }
 
-        // Slim Liquid-Glass Floating Capsule Dock (tap '+' for keypad, long-press '+' for instant AI bookkeeping)
-        SlimFrostedFloatingDock(
-            leftTabs = leftTabs,
-            rightTabs = rightTabs,
-            selectedIndex = selectedTab,
-            onSelect = { switchTab(it) },
-            onCenterAddClick = { showQuickAdd = true },
-            onCenterAddLongClick = { openVoiceAi(AiAssistantMode.BOOKKEEPING) },
+        // Slim Liquid-Glass Floating Capsule Dock (glides away when entering 2.5D Farm, capped at 460dp)
+        AnimatedVisibility(
+            visible = !showFarm,
+            enter = slideInVertically(
+                animationSpec = tween(300, easing = SilkyOutEasing),
+                initialOffsetY = { it }
+            ) + fadeIn(tween(240)),
+            exit = slideOutVertically(
+                animationSpec = tween(240, easing = SilkyOutEasing),
+                targetOffsetY = { it }
+            ) + fadeOut(tween(180)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .widthIn(max = 460.dp)
                 .padding(horizontal = 24.dp, vertical = 10.dp)
-        )
+        ) {
+            SlimFrostedFloatingDock(
+                leftTabs = leftTabs,
+                rightTabs = rightTabs,
+                selectedIndex = selectedTab,
+                onSelect = { switchTab(it) },
+                onCenterAddClick = { showQuickAdd = true },
+                onCenterAddLongClick = { openVoiceAi(AiAssistantMode.BOOKKEEPING) }
+            )
+        }
+
+        // Full-Screen 2.5D Harvest Estate with Silky Sky-Dive Zoom & Fade Transition
+        AnimatedVisibility(
+            visible = showFarm,
+            enter = fadeIn(animationSpec = tween(360, easing = SilkyOutEasing)) +
+                scaleIn(
+                    initialScale = 1.10f,
+                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 260f)
+                ),
+            exit = fadeOut(animationSpec = tween(260, easing = SilkyOutEasing)) +
+                scaleOut(
+                    targetScale = 1.06f,
+                    animationSpec = tween(260, easing = SilkyOutEasing)
+                ),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            FarmScreen(
+                farmViewModel = farmViewModel,
+                onBackToLedger = { showFarm = false }
+            )
+        }
     }
 
     if (showQuickAdd) {

@@ -6,6 +6,7 @@ import com.pocket.autoledger.classifier.BillClassifier
 import com.pocket.autoledger.data.db.AutoLedgerDatabase
 import com.pocket.autoledger.data.prefs.SettingsStore
 import com.pocket.autoledger.data.repository.LedgerRepository
+import com.pocket.autoledger.farm.engine.FarmEngine
 import com.pocket.autoledger.ocr.OfflineOcrEngine
 import com.pocket.autoledger.overlay.DebugDumpOverlayManager
 import com.pocket.autoledger.service.BillCaptureCoordinator
@@ -26,6 +27,8 @@ class AutoLedgerApp : Application() {
         private set
     lateinit var repository: LedgerRepository
         private set
+    lateinit var farmEngine: FarmEngine
+        private set
     lateinit var ocrEngine: OfflineOcrEngine
         private set
     lateinit var aiClient: AiCategoryClient
@@ -44,6 +47,8 @@ class AutoLedgerApp : Application() {
         database = AutoLedgerDatabase.getInstance(this)
         settingsStore = SettingsStore(this)
         repository = LedgerRepository(database)
+        farmEngine = FarmEngine(database)
+        repository.changeListener = farmEngine
         ocrEngine = OfflineOcrEngine()
         aiClient = AiCategoryClient()
         classifier = BillClassifier(repository, aiClient)
