@@ -174,8 +174,8 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         Icon(Icons.Rounded.SmartToy, contentDescription = null, tint = GlassPrimary)
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("AI 智能分类兜底（可选）", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
-                            Text("仅在本地记忆与词库未命中冷门商户时调用，默认 DeepSeek 官方，支持自定义三方渠道", fontSize = 11.sp, color = InkSecondary)
+                            Text("AI 智能分类与对话记账（可选）", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
+                            Text("开启后同时驱动冷门商户自动分类、AI 对话多笔记账与本月消费问答，默认 DeepSeek 官方，支持自定义三方渠道", fontSize = 11.sp, color = InkSecondary)
                         }
                         Switch(checked = settings.aiEnabled, onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(aiEnabled = enabled) } })
                     }
@@ -190,7 +190,9 @@ fun SettingsScreen(viewModel: MainViewModel) {
                                 onClick = {
                                     useCustomProvider = false
                                     baseUrl = AiCategoryClient.DEEPSEEK_BASE_URL
-                                    if (modelName.isBlank() || modelName == "deepseek-chat") modelName = AiCategoryClient.DEFAULT_MODEL
+                                    if (modelName.isBlank() || modelName == "deepseek-flash" || modelName == "deepseek-v4-pro") {
+                                        modelName = AiCategoryClient.DEFAULT_MODEL
+                                    }
                                 },
                                 label = { Text("DeepSeek 官方（默认）", fontSize = 12.sp) }
                             )
@@ -202,7 +204,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         }
 
                         if (!useCustomProvider) {
-                            Text("官方接口：https://api.deepseek.com（2026 V4 系列推荐 deepseek-flash）", fontSize = 11.sp, color = InkSecondary)
+                            Text("官方接口：https://api.deepseek.com（推荐 deepseek-chat，深度推理可选 deepseek-reasoner）", fontSize = 11.sp, color = InkSecondary)
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -236,7 +238,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                             value = modelName,
                             onValueChange = { modelName = it },
                             label = { Text("Model ID（可手填或下方自动拉取）") },
-                            placeholder = { Text(if (!useCustomProvider) "deepseek-flash" else "输入模型 ID") },
+                            placeholder = { Text(if (!useCustomProvider) "deepseek-chat" else "输入模型 ID") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )

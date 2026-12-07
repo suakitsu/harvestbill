@@ -6,6 +6,7 @@ import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -287,14 +288,14 @@ class BillParserAndDedupTest {
             {
               "object": "list",
               "data": [
-                {"id": "deepseek-flash", "object": "model", "owned_by": "deepseek"},
-                {"id": "deepseek-v4-pro", "object": "model", "owned_by": "deepseek"}
+                {"id": "deepseek-chat", "object": "model", "owned_by": "deepseek"},
+                {"id": "deepseek-reasoner", "object": "model", "owned_by": "deepseek"}
               ]
             }
         """.trimIndent()
         val ids = AiCategoryClient.parseModelIds(deepSeekJson)
-        assertEquals(listOf("deepseek-flash", "deepseek-v4-pro"), ids)
-        assertEquals("deepseek-flash", AiCategoryClient.DEFAULT_MODEL)
+        assertEquals(listOf("deepseek-chat", "deepseek-reasoner"), ids)
+        assertEquals("deepseek-chat", AiCategoryClient.DEFAULT_MODEL)
 
         assertEquals(
             "https://api.deepseek.com",
@@ -822,5 +823,282 @@ class BillParserAndDedupTest {
         assertNotNull(commaSms)
         assertEquals(129950L, commaSms!!.amountCents)
         assertEquals(TransactionType.EXPENSE, commaSms.type)
+    }
+
+    @Test
+    fun naturalLanguageMultiBillAndChineseNumerals_parsedAccurately() {
+        // 1. Spoken Chinese numerals & colloquial RMB
+        assertEquals(18.0, NaturalLanguageBillParser.parseChineseNumber("十八")!!, 0.001)
+        assertEquals(230.0, NaturalLanguageBillParser.parseChineseNumber("两百三")!!, 0.001)
+        assertEquals(203.0, NaturalLanguageBillParser.parseChineseNumber("两百零三")!!, 0.001)
+        assertEquals(8500.0, NaturalLanguageBillParser.parseChineseNumber("八千五百")!!, 0.001)
+
+        // 2. One sentence with 3 bills (expense + expense + income with WeChat channel)
+        val multi = NaturalLanguageBillParser.parseBills(
+            "中午瑞幸拿铁十八块五，下午打车去高铁站35，晚上微信收到同事还我饭钱60"
+        )
+        assertEquals(3, multi.size)
+        assertEquals(1850L, multi[0].amountCents)
+        assertEquals(TransactionType.EXPENSE, multi[0].type)
+        assertTrue(multi[0].merchant.contains("瑞幸"))
+
+        assertEquals(3500L, multi[1].amountCents)
+        assertEquals(TransactionType.EXPENSE, multi[1].type)
+        assertTrue(multi[1].merchant.contains("打车"))
+
+        assertEquals(6000L, multi[2].amountCents)
+        assertEquals(TransactionType.INCOME, multi[2].type)
+        assertEquals(PaymentChannel.WECHAT, multi[2].channel)
+
+        // 3. Relative date inheritance across clauses ("昨天...")
+        val fixedNow = 1765000000000L
+        val yesterdayBills = NaturalLanguageBillParser.parseBills("昨天中午吃拉面28，下午支付宝买奶茶16块5", fixedNow)
+        assertEquals(2, yesterdayBills.size)
+        assertEquals(2800L, yesterdayBills[0].amountCents)
+        assertEquals(1650L, yesterdayBills[1].amountCents)
+        assertEquals(PaymentChannel.ALIPAY, yesterdayBills[1].channel)
+        assertTrue(yesterdayBills[0].timestamp < fixedNow - 12 * 3600_000L)
+        assertTrue(yesterdayBills[1].timestamp < fixedNow - 12 * 3600_000L)
+    }
+
+    @Test
+    fun naturalLanguageLedgerQuestionIntent_distinguishedFromBookkeeping() {
+        assertTrue(NaturalLanguageBillParser.isLedgerQuestion("我这个月花了多少钱？"))
+        assertTrue(NaturalLanguageBillParser.isLedgerQuestion("帮我分析一下本月消费占比"))
+        assertFalse(NaturalLanguageBillParser.isLedgerQuestion("中午瑞幸拿铁18.5"))
+        assertFalse(NaturalLanguageBillParser.isLedgerQuestion("发工资8500"))
+    }
+
+    @Test
+    fun aiChatBookkeepingJsonParser_extractsMultipleBillsAndPlainReplies() {
+        val rawFenced = """
+            ```json
+            {
+              "reply": "好的，已经帮你拆成2笔账单，核对一下点确认入账就行：",
+              "bills": [
+                {"type":"EXPENSE","amount":186.0,"merchant":"海底捞火锅","category":"餐饮美食","channel":"WECHAT","note":"和朋友吃火锅","daysAgo":1},
+                {"type":"INCOME","amount":93.0,"merchant":"朋友AA转回","category":"人情红包","channel":"WECHAT","note":"火锅AA","daysAgo":0}
+              ]
+            }
+            ```
+        """.trimIndent()
+        val now = 1765000000000L
+        val parsed = com.pocket.autoledger.classifier.AiCategoryClient.parseChatBookkeepingContent(rawFenced, now)
+        assertEquals(2, parsed.bills.size)
+        assertEquals(18600L, parsed.bills[0].amountCents)
+        assertEquals(TransactionType.EXPENSE, parsed.bills[0].type)
+        assertEquals("餐饮美食", parsed.bills[0].categoryName)
+        assertTrue(parsed.bills[0].timestamp < now - 20 * 3600_000L)
+        assertEquals(9300L, parsed.bills[1].amountCents)
+        assertEquals(TransactionType.INCOME, parsed.bills[1].type)
+        assertEquals(PaymentChannel.WECHAT, parsed.bills[1].channel)
+
+        // Plain-text Q&A reply without JSON must degrade gracefully
+        val qa = com.pocket.autoledger.classifier.AiCategoryClient.parseChatBookkeepingContent(
+            "你本月目前共支出 1,280.00 元，其中餐饮占比最高（42%）。",
+            now
+        )
+        assertTrue(qa.bills.isEmpty())
+        assertTrue(qa.reply.contains("1,280.00"))
+    }
+
+    @Test
+    fun naturalLanguageEdgeCases_measureWordsAndLeadingNoiseAndJiaoFen() {
+        // 1. Leading date + polite prefix must be cleanly stripped
+        val clean = NaturalLanguageBillParser.parseBills("今天帮我记一笔吃面条25")
+        assertEquals(1, clean.size)
+        assertEquals(2500L, clean[0].amountCents)
+        assertEquals("吃面条", clean[0].merchant)
+
+        // 2. Quantity-only sentence without price must NOT treat "3瓶" as ¥3.00
+        assertTrue(NaturalLanguageBillParser.parseBills("买了3瓶可乐").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("2个人去吃饭").isEmpty())
+
+        // 3. Spoken yuan+jiao+fen ("两块五毛五") and grabbed red packet ("抢了个红包12块8")
+        val jiaoFen = NaturalLanguageBillParser.parseBills("买包子两块五毛五")
+        assertEquals(1, jiaoFen.size)
+        assertEquals(255L, jiaoFen[0].amountCents)
+
+        val rp = NaturalLanguageBillParser.parseBills("微信抢了个红包12块8")
+        assertEquals(1, rp.size)
+        assertEquals(1280L, rp[0].amountCents)
+        assertEquals(TransactionType.INCOME, rp[0].type)
+        assertEquals(PaymentChannel.WECHAT, rp[0].channel)
+    }
+
+    @Test
+    fun alipayTransferSuccessWithPromoRedPacketsAndAbcSms_recognizedCleanly() {
+        // Real Alipay "转账成功" layout with "已领取" + "支付有礼" + "出行红包 0.1元" + "花呗立减红包 1.08元"
+        val nodes = listOf(
+            "回首页",
+            "✓ 转账成功",
+            "¥100.00",
+            "收款方",
+            "示例甜品铺(示例)",
+            "付款方式",
+            "农业银行储蓄卡(0000)",
+            "去看看",
+            "去看看",
+            "已领取",
+            "支付有礼",
+            "出行红包",
+            "满0.01元可用",
+            "0.1元",
+            "免费领",
+            "2000g 芭芭农场肥料",
+            "花呗立减红包",
+            "1.08元",
+            "话费券",
+            "0.5元",
+            "完成"
+        )
+
+        val a11y = AlipayScreenParser.parse(nodes)
+        assertNotNull(a11y)
+        assertEquals(10000L, a11y!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, a11y.type)
+        assertEquals(PaymentChannel.ALIPAY, a11y.channel)
+        assertEquals("示例甜品铺(示例)", a11y.merchant)
+        assertEquals("农业银行储蓄卡(0000)", a11y.paymentMethod)
+
+        val ocr = com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+            rawOcrLines = nodes,
+            sourcePackage = AlipayScreenParser.PACKAGE_NAME,
+            strictPaymentContext = true
+        )
+        assertNotNull(ocr)
+        assertEquals(10000L, ocr!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, ocr.type)
+        assertEquals("示例甜品铺(示例)", ocr.merchant)
+
+        // Alipay transfer push notification
+        val alipayNotif = NotificationBillParser.parse(
+            packageName = AlipayScreenParser.PACKAGE_NAME,
+            title = "支付宝",
+            text = "你已成功向示例甜品铺转账100.00元"
+        )
+        assertNotNull(alipayNotif)
+        assertEquals(10000L, alipayNotif!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, alipayNotif.type)
+        assertEquals("示例甜品铺", alipayNotif.merchant)
+
+        // ABC Bank SMS with signed amount "人民币-100.00"
+        val abcSms = NotificationBillParser.parse(
+            packageName = "com.android.mms",
+            title = "95599",
+            text = "【中国农业银行】您尾号0000账户12月05日22:44完成支付宝交易人民币-100.00，余额5200.00。"
+        )
+        assertNotNull(abcSms)
+        assertEquals(10000L, abcSms!!.amountCents)
+        assertEquals(TransactionType.EXPENSE, abcSms.type)
+    }
+
+    @Test
+    fun aiStreamingProtocol_hidesPartialDelimiterAndParsesBillsCleanly() {
+        // 1. Trailing partial delimiter must be held back during SSE streaming so "<<<BILLS>>>" never flickers
+        assertEquals("好的，已整理好", AiCategoryClient.stripTrailingDelimiterPrefix("好的，已整理好<<<BIL"))
+        assertEquals("好的，已整理好", AiCategoryClient.stripTrailingDelimiterPrefix("好的，已整理好<"))
+        assertEquals("正常回复内容", AiCategoryClient.stripTrailingDelimiterPrefix("正常回复内容"))
+
+        // 2. Full streamed output with <<<BILLS>>> delimiter
+        val streamed = """
+            好的，已经帮你拆成 2 笔账单，核对一下点击确认入账即可。
+            <<<BILLS>>>
+            [{"type":"EXPENSE","amount":18.5,"merchant":"瑞幸拿铁","category":"饮品零食","channel":"WECHAT","note":"中午咖啡","daysAgo":0},{"type":"EXPENSE","amount":35,"merchant":"打车去高铁站","category":"交通出行","channel":"ALIPAY","note":"打车","daysAgo":0}]
+        """.trimIndent()
+        val parsed = AiCategoryClient.parseStreamedBookkeepingOutput(streamed, 1765000000000L)
+        assertTrue(parsed.reply.contains("拆成 2 笔账单"))
+        assertFalse(parsed.reply.contains("<<<BILLS>>>"))
+        assertEquals(2, parsed.bills.size)
+        assertEquals(1850L, parsed.bills[0].amountCents)
+        assertEquals("瑞幸拿铁", parsed.bills[0].merchant)
+        assertEquals(3500L, parsed.bills[1].amountCents)
+        assertEquals(PaymentChannel.ALIPAY, parsed.bills[1].channel)
+    }
+
+    @Test
+    fun doushengshengMonthlyPayAndVoucherOrderOcr_extracts1088Not20() {
+        // 1. 抖省省 (com.ss.android.ugc.lifeservices) 抖音月付 payment success with discount
+        val payNodes = listOf(
+            "支付成功",
+            "¥",
+            "10",
+            ".88",
+            "立减优惠",
+            "-¥0.02",
+            "收款方",
+            "瑞幸咖啡",
+            "支付方式",
+            "抖音月付"
+        )
+        val payResult = EcommerceScreenParser.parse("com.ss.android.ugc.lifeservices", payNodes)
+        assertNotNull(payResult)
+        assertEquals(1088L, payResult!!.amountCents)
+        assertEquals(PaymentChannel.DOUYIN, payResult.channel)
+        assertEquals("瑞幸咖啡", payResult.merchant)
+        assertEquals("抖音月付", payResult.paymentMethod)
+
+        // 2. 抖省省 "待使用" order detail screenshot OCR: must extract actual paid ¥10.88 (NOT original ¥20!)
+        val orderOcrLines = listOf(
+            "待使用",
+            "客服",
+            "请在2026.12.22(含)前到店消费",
+            "【抖音支付立减】巴拿拿铁",
+            "¥20",
+            "周一至周日可用 · 随时退",
+            "x1",
+            "¥10.88 >",
+            "方式1",
+            "在线点 到店取",
+            "立即点单，到店自取",
+            "在线点单",
+            "方式2",
+            "自助使用",
+            "查看详细步骤 >",
+            "适用门店(35931家)",
+            "全部门店 >",
+            "瑞幸咖啡(示例门店)",
+            "营业中 7:00-21:30",
+            "爆款",
+            "巴拿拿铁（大杯）",
+            "1份",
+            "¥20",
+            "使用须知",
+            "申请退款",
+            "再来一单"
+        )
+        val ocrResult = com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+            rawOcrLines = orderOcrLines,
+            sourcePackage = "gallery.ocr",
+            strictPaymentContext = false
+        )
+        assertNotNull(ocrResult)
+        assertEquals(1088L, ocrResult!!.amountCents)
+        assertEquals(PaymentChannel.DOUYIN, ocrResult.channel)
+        assertEquals("瑞幸咖啡(示例门店)", ocrResult.merchant)
+
+        // 3. Embedded Douyin Pay SDK inside Luckin app ("支付成功 ¥2.98 立减优惠 -¥0.02 抖音月付 免费领10元无门槛券 返回商户")
+        val embeddedDouyinPayNodes = listOf(
+            "支付成功",
+            "¥2.98",
+            "立减优惠",
+            "-¥0.02",
+            "收款方",
+            "瑞幸咖啡",
+            "支付方式",
+            "抖音月付",
+            "查额享优惠",
+            "免费领10元无门槛券",
+            "下一笔支付直接用",
+            "领优惠",
+            "返回商户",
+            "抖音支付"
+        )
+        val embeddedResult = EcommerceScreenParser.parse("com.lucky.luckyclient", embeddedDouyinPayNodes)
+        assertNotNull(embeddedResult)
+        assertEquals(298L, embeddedResult!!.amountCents)
+        assertEquals(PaymentChannel.DOUYIN, embeddedResult.channel)
+        assertEquals("瑞幸咖啡", embeddedResult.merchant)
+        assertEquals("抖音月付", embeddedResult.paymentMethod)
     }
 }

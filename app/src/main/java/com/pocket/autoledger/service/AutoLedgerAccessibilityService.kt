@@ -49,13 +49,13 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     private var cachedSettings: AppSettings = AppSettings()
 
     private var debounceJob: Job? = null
-    private var lastContentInspectMs = 0L
     private var lastAutoOcrMs = 0L
     private var lastAutoOcrWindowKey: String = ""
     private var lastWindowClassName: String = ""
     private var lastWindowPkg: String = ""
     private var lastInspectedSignature: Int = 0
     private var lastInspectedAtMs: Long = 0L
+    private var lastAppliedPackagesKey: String = ""
     private var shakeTrigger: ShakeTriggerManager? = null
 
     override fun onServiceConnected() {
@@ -74,8 +74,56 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 cachedSettings = settings
                 mainHandler.post {
                     shakeTrigger?.setEnabled(settings.autoLedgerEnabled && settings.shakeToOcrEnabled)
+                    syncServiceInfo(settings)
                 }
             }
+        }
+    }
+
+    private fun syncServiceInfo(settings: AppSettings) {
+        val packages = buildList {
+            if (settings.autoLedgerEnabled) {
+                if (settings.listenWechat) {
+                    add(WeChatScreenParser.PACKAGE_NAME)
+                    add("com.tencent.mobileqq")
+                    add("com.tencent.tim")
+                }
+                if (settings.listenAlipay) {
+                    add(AlipayScreenParser.PACKAGE_NAME)
+                }
+                if (settings.listenEcommerce) {
+                    addAll(
+                        listOf(
+                            "com.jingdong.app.mall",
+                            "com.jd.jrapp",
+                            "com.taobao.taobao",
+                            "com.tmall.wireless",
+                            "com.sankuai.meituan",
+                            "com.sankuai.meituan.takeoutnew",
+                            "com.ss.android.ugc.aweme",
+                            "com.ss.android.ugc.aweme.lite",
+                            "com.ss.android.ugc.lifeservices",
+                            "com.lucky.luckyclient",
+                            "com.xunmeng.pinduoduo",
+                            "com.unionpay",
+                            "cn.gov.pbc.dcep",
+                            "me.ele",
+                            "com.sdu.didi.psnger"
+                        )
+                    )
+                }
+            }
+        }
+        val effectivePackages = if (packages.isEmpty()) arrayOf("com.pocket.autoledger.idle") else packages.distinct().toTypedArray()
+        val key = effectivePackages.joinToString(",")
+        if (key == lastAppliedPackagesKey) return
+        lastAppliedPackagesKey = key
+
+        runCatching {
+            val info = serviceInfo ?: return
+            info.packageNames = effectivePackages
+            info.notificationTimeout = 500L
+            serviceInfo = info
         }
     }
 
@@ -98,11 +146,14 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         if (pkg.isEmpty() || pkg == packageName) return
 
         val cls = event.className?.toString().orEmpty()
-        if (cls.isNotBlank() &&
+        // Zero-IPC fast drop: ignore toasts, IME/keyboard windows, system popups & transient overlays
+        if (isIgnoredTransientWindow(cls)) return
+
+        val isRealActivityClass = cls.isNotBlank() &&
             !cls.startsWith("android.widget.") &&
             !cls.startsWith("android.view.") &&
             !cls.contains("PopupWindow", ignoreCase = true)
-        ) {
+        if (isRealActivityClass) {
             lastWindowClassName = cls
             lastWindowPkg = pkg
         }
@@ -117,49 +168,70 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         }
         if (!enabledForPkg) return
 
-        // Skip known heavy non-payment social/video feeds immediately
-        if (pkg == WeChatScreenParser.PACKAGE_NAME && isWeChatLowPriorityFeed(lastWindowClassName)) {
+        val effectiveClass = if (isRealActivityClass) cls else if (lastWindowPkg == pkg) lastWindowClassName else cls
+
+        // Zero-IPC thermal gate: NEVER walk AccessibilityNodeInfo trees on social feeds, video players,
+        // chat lists, photo viewers, or non-payment pages of heavy apps!
+        if (!shouldInspectWindowClass(pkg, effectiveClass, cls)) {
             return
         }
 
-        // Two-shot bounded inspection for the newly opened window (320ms + 1 optional retry at +850ms
-        // for async H5/WebView payment success screens), then go 100% idle (0% CPU).
+        // Bounded adaptive inspection:
+        // - Shot 1 (+380ms): catches instant native payment/transfer/red-packet pages.
+        // - If Shot 1 already sees a clear non-payment page (home/chat), STOP immediately (0 extra wakeups!).
+        // - Only if still in a payment/loading window (e.g. Alipay 4G bank-card "转账成功" spinner),
+        //   check again at +1200ms and +1500ms (~3.0s total) then go 100% idle (0% CPU).
         debounceJob?.cancel()
         debounceJob = serviceScope.launch {
-            delay(320L)
-            val matchedFirst = inspectCurrentWindow(pkg, allowAutoOcr = false)
-            if (matchedFirst) return@launch
+            delay(380L)
+            when (inspectCurrentWindow(pkg, allowAutoOcr = false)) {
+                InspectOutcome.MATCHED, InspectOutcome.DEFINITELY_NON_PAYMENT -> return@launch
+                InspectOutcome.CONTINUE_WAIT -> Unit
+            }
 
-            delay(850L)
+            delay(1150L)
+            when (inspectCurrentWindow(pkg, allowAutoOcr = false)) {
+                InspectOutcome.MATCHED, InspectOutcome.DEFINITELY_NON_PAYMENT -> return@launch
+                InspectOutcome.CONTINUE_WAIT -> Unit
+            }
+
+            delay(1500L)
             inspectCurrentWindow(pkg, allowAutoOcr = true)
         }
     }
 
-    private suspend fun inspectCurrentWindow(pkg: String, allowAutoOcr: Boolean): Boolean {
+    private enum class InspectOutcome {
+        MATCHED,
+        DEFINITELY_NON_PAYMENT,
+        CONTINUE_WAIT
+    }
+
+    private suspend fun inspectCurrentWindow(pkg: String, allowAutoOcr: Boolean): InspectOutcome {
         val settings = cachedSettings
-        if (!settings.autoLedgerEnabled) return false
+        if (!settings.autoLedgerEnabled) return InspectOutcome.DEFINITELY_NON_PAYMENT
 
-        val root = rootInActiveWindow ?: return false
+        val root = rootInActiveWindow ?: return InspectOutcome.CONTINUE_WAIT
         val rootPkg = root.packageName?.toString().orEmpty()
-        if (rootPkg.isNotEmpty() && rootPkg != pkg) return false
+        if (rootPkg.isNotEmpty() && rootPkg != pkg) return InspectOutcome.DEFINITELY_NON_PAYMENT
 
-        val texts = ArrayList<String>(32)
+        val texts = ArrayList<String>(40)
         collectVisibleTexts(root, texts, depth = 0, maxDepth = MAX_DEPTH, maxNodes = MAX_NODES)
 
         // Skip redundant re-parsing when the active window text tree hasn't changed
         val now = System.currentTimeMillis()
         val windowSig = (pkg.hashCode() * 31) + texts.hashCode()
         if (windowSig == lastInspectedSignature && now - lastInspectedAtMs < 20_000L) {
-            return false
+            return if (texts.size >= 8 && looksLikeNonPaymentScreen(texts)) {
+                InspectOutcome.DEFINITELY_NON_PAYMENT
+            } else {
+                InspectOutcome.CONTINUE_WAIT
+            }
         }
         lastInspectedSignature = windowSig
         lastInspectedAtMs = now
 
-        val app = applicationContext as? AutoLedgerApp ?: return false
+        val app = applicationContext as? AutoLedgerApp ?: return InspectOutcome.DEFINITELY_NON_PAYMENT
 
-        // Note: Do NOT blindly block WeChatScreenParser by lastWindowClassName, because WeChat
-        // frequently presents WalletPaidOrderUI / AppBrand / H5 payment sheets as dialogs over ChattingUI!
-        // WeChatScreenParser itself strictly guards against chat windows using real visible text markers.
         val candidate = when {
             pkg == WeChatScreenParser.PACKAGE_NAME -> {
                 if (!settings.listenWechat) null
@@ -185,12 +257,17 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         if (candidate != null) {
             app.coordinator.onCandidateCaptured(candidate, pkg)
-            return true
+            return InspectOutcome.MATCHED
+        }
+
+        // Stop early on clearly non-payment screens OR any non-payment/non-loading activity
+        // so Shot 2 & 3 wakeups ONLY run when actually waiting for a payment/transfer result!
+        if (looksLikeNonPaymentScreen(texts) || !shouldContinueWaitingForPayment(texts, lastWindowClassName)) {
+            return InspectOutcome.DEFINITELY_NON_PAYMENT
         }
 
         // Opt-in silent offline OCR fallback (Android 11+):
         // Strictly gated to explicit payment/WebView/mini-program screens + 20s cooldown
-        // so it NEVER runs on Douyin video feeds, Xiaohongshu feeds, or WeChat chats!
         if (allowAutoOcr &&
             settings.autoOcrFallbackEnabled &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -206,16 +283,94 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                     strictContext = true,
                     showFeedback = false
                 )
-                return true
+                return InspectOutcome.MATCHED
             }
         }
-        return false
+        return InspectOutcome.CONTINUE_WAIT
     }
 
-    private fun isWeChatLowPriorityFeed(className: String): Boolean {
-        return className.contains("SnsTimeLineUI", ignoreCase = true) ||
-            className.contains("FTSMainUI", ignoreCase = true) ||
-            className.contains("FinderHome", ignoreCase = true)
+    private fun shouldContinueWaitingForPayment(texts: List<String>, className: String): Boolean {
+        if (texts.size <= 5) return true
+        if (isLikelyPaymentOrWebViewActivity(className)) return true
+        return texts.any { t ->
+            t.contains("付款") || t.contains("支付") || t.contains("转账") || t.contains("收款") ||
+                t.contains("红包") || t.contains("处理中") || t.contains("加载") ||
+                t.contains("指纹") || t.contains("面容") || t.contains("密码")
+        }
+    }
+
+    private fun isIgnoredTransientWindow(cls: String): Boolean {
+        if (cls.isBlank()) return false
+        return cls.contains("Toast", ignoreCase = true) ||
+            cls.contains("PopupWindow", ignoreCase = true) ||
+            cls.contains("InputMethod", ignoreCase = true) ||
+            cls.contains("SoftInput", ignoreCase = true) ||
+            cls.contains("StatusBar", ignoreCase = true) ||
+            cls.contains("VolumeDialog", ignoreCase = true) ||
+            cls == "android.widget.FrameLayout" ||
+            cls == "android.widget.LinearLayout" ||
+            cls == "android.widget.RelativeLayout"
+    }
+
+    private fun shouldInspectWindowClass(pkg: String, effectiveClass: String, rawEventClass: String): Boolean {
+        val c = effectiveClass
+        val isDialogEvent = rawEventClass.contains("Dialog", ignoreCase = true)
+        return when {
+            pkg == WeChatScreenParser.PACKAGE_NAME -> {
+                // Skip heavy non-payment social/video/gallery pages completely
+                if (WECHAT_SKIP_CLASSES.any { c.contains(it, ignoreCase = true) } && !isDialogEvent) {
+                    false
+                } else {
+                    true
+                }
+            }
+
+            pkg == AlipayScreenParser.PACKAGE_NAME -> {
+                if (ALIPAY_SKIP_CLASSES.any { c.contains(it, ignoreCase = true) } && !isDialogEvent) {
+                    false
+                } else {
+                    true
+                }
+            }
+
+            QQScreenParser.isSupportedPackage(pkg) -> {
+                // On QQ/TIM, only inspect wallet/red-packet/browser/plugin/dialog windows, NEVER chat/QZone/splash!
+                if (QQ_SKIP_CLASSES.any { c.contains(it, ignoreCase = true) } && !isDialogEvent) {
+                    false
+                } else {
+                    isDialogEvent || QQ_ALLOW_CLASSES.any { c.contains(it, ignoreCase = true) }
+                }
+            }
+
+            EcommerceScreenParser.isSupportedPackage(pkg) -> {
+                // On heavy video/e-commerce apps (Douyin, Taobao, JD, Meituan, PDD), ONLY inspect
+                // payment/cashier/order/checkout/result/WebView windows (0% IPC while watching videos/feeds!)
+                if (ECOMMERCE_SKIP_CLASSES.any { c.contains(it, ignoreCase = true) } && !isDialogEvent) {
+                    false
+                } else {
+                    isDialogEvent || ECOMMERCE_ALLOW_CLASSES.any { c.contains(it, ignoreCase = true) }
+                }
+            }
+
+            else -> false
+        }
+    }
+
+    private fun looksLikeNonPaymentScreen(texts: List<String>): Boolean {
+        if (texts.isEmpty()) return false
+        val hasPaymentOrLoadingWord = texts.any { t ->
+            t.contains("支付") || t.contains("付款") || t.contains("转账") || t.contains("收款") ||
+                t.contains("红包") || t.contains("订单") || t.contains("扣款") || t.contains("处理中") ||
+                t.contains("验证") || t.contains("密码") || t.contains("指纹") || t.contains("面容") ||
+                t.contains("¥") || t.contains("￥")
+        }
+        if (hasPaymentOrLoadingWord) return false
+
+        // Chat composer bar ("发送" / "按住说话") or bottom navigation home tabs ("首页" + "我的")
+        val hasChatComposer = texts.any { it == "发送" || it == "按住 说话" || it == "按住说话" }
+        val hasHomeTabs = texts.any { it == "首页" || it == "消息" || it == "通讯录" } &&
+            texts.any { it == "我的" || it == "我" || it == "发现" }
+        return hasChatComposer || hasHomeTabs
     }
 
     private fun isLikelyPaymentOrWebViewActivity(className: String): Boolean {
@@ -397,6 +552,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         includeViewId: Boolean = false
     ) {
         if (node == null || depth > maxDepth || out.size >= maxNodes) return
+        // Skip hidden/off-screen subtrees to slash Binder IPC and prevent off-screen ads eating node budget
+        if (depth > 0 && !node.isVisibleToUser) return
 
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
@@ -429,10 +586,40 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val MAX_DEPTH = 14
-        private const val MAX_NODES = 80
-        private const val CONTENT_THROTTLE_MS = 700L
+        // Depth 22 reaches deep Alipay BirdNest/MspContainer result trees while isVisibleToUser skips hidden bloat
+        private const val MAX_DEPTH = 22
+        private const val MAX_NODES = 120
         private const val AUTO_OCR_COOLDOWN_MS = 20_000L
+
+        private val WECHAT_SKIP_CLASSES = listOf(
+            "SnsTimeLineUI", "FTSMainUI", "Finder", "ImageGalleryUI", "AlbumPreviewUI",
+            "ContactInfoUI", "AddressUI", "Voip", "VideoActivity", "SightPlay", "Emoji"
+        )
+
+        private val ALIPAY_SKIP_CLASSES = listOf(
+            "AlipayLogin", "AntForest", "AntFarm", "ShortVideo", "VideoPlayer", "LiveRoom", "SearchActivity"
+        )
+
+        private val QQ_SKIP_CLASSES = listOf(
+            "SplashActivity", "MainFragment", "ChatActivity", "QZone", "Photo", "Gallery",
+            "Troop", "Video", "Audio", "Contact", "Setting", "Search"
+        )
+
+        private val QQ_ALLOW_CLASSES = listOf(
+            "QWallet", "Tenpay", "Pay", "LuckyMoney", "Hongbao", "RedPacket",
+            "PluginProxy", "QQBrowser", "Translucent", "Bridge", "Wallet"
+        )
+
+        private val ECOMMERCE_SKIP_CLASSES = listOf(
+            "MainActivity", "HomeActivity", "SplashActivity", "Feed", "Video", "Live",
+            "DetailActivity", "Search", "Comment", "Profile", "Shop", "GoodsDetail"
+        )
+
+        private val ECOMMERCE_ALLOW_CLASSES = listOf(
+            "Pay", "Cashier", "CashDesk", "Checkout", "Order", "Trade", "Wallet", "Bill",
+            "Baitiao", "Credit", "Result", "Success", "Msp", "H5", "WebView", "Trans",
+            "Bullet", "CrossPlatform", "MiniApp", "MicroApp", "Bdp", "Tma", "Half"
+        )
 
         private val NON_PAYMENT_ACTIVITIES = listOf(
             "LauncherUI", "ChattingUI", "SnsTimeLineUI", "FTSMainUI", "ContactInfoUI",
@@ -440,7 +627,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         )
 
         private val PAYMENT_OR_WEBVIEW_HINTS = listOf(
-            "Pay", "Wallet", "Cashier", "Order", "Bill", "Remittance", "LuckyMoney", "AppBrand", "WebView"
+            "Pay", "Wallet", "Cashier", "CashDesk", "Order", "Bill", "Remittance", "LuckyMoney",
+            "AppBrand", "WebView", "Msp", "FlyBird", "Transfer", "MiniApp", "MicroApp", "Bullet", "CrossPlatform"
         )
 
         @Volatile

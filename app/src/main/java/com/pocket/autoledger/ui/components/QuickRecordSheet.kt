@@ -30,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,7 +87,8 @@ fun QuickRecordSheet(
         note: String,
         timestamp: Long
     ) -> Unit,
-    onDelete: (() -> Unit)?
+    onDelete: (() -> Unit)?,
+    onSwitchToVoiceAi: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -188,6 +190,33 @@ fun QuickRecordSheet(
                 if (onDelete != null) {
                     IconButton(onClick = onDelete) {
                         Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = ExpenseRed)
+                    }
+                } else if (onSwitchToVoiceAi != null) {
+                    Spacer(Modifier.width(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(GlassPrimarySoft)
+                            .border(0.9.dp, GlassPrimary.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
+                            .clickable(onClick = onSwitchToVoiceAi)
+                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "语音/AI记账",
+                            tint = GlassPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "语音/AI",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = GlassPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }

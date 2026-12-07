@@ -20,11 +20,15 @@ object AlipayScreenParser {
         "转出到银行卡", "信用卡还款", "花呗还款", "借呗还款", "充值到余额"
     )
 
+    private val PROMO_CUTOFF_HINTS = listOf(
+        "支付有礼", "芭芭农场", "出行红包", "花呗立减红包", "免费领", "话费券", "蚂蚁庄园", "领积分"
+    )
+
     private val NOISE_EXACT = setOf(
-        "完成", "返回", "关闭", "付款成功", "支付成功", "交易成功", "转账成功", "收款成功",
+        "完成", "返回", "关闭", "回首页", "返回首页", "付款成功", "支付成功", "交易成功", "转账成功", "收款成功",
         "付款方式", "支付方式", "收款方", "商家", "商品说明", "创建时间", "订单号", "商家订单号",
-        "账单详情", "查看账单", "领积分", "蚂蚁积分", "去看看", "立即使用", "评价",
-        "对订单有疑惑", "联系商家", "再来一单", "¥", "￥", "支付宝", "转账付款", "扫码付款"
+        "账单详情", "查看账单", "领积分", "蚂蚁积分", "去看看", "立即使用", "评价", "已领取",
+        "对订单有疑惑", "联系商家", "再来一单", "¥", "￥", "支付宝", "转账付款", "扫码付款", "支付有礼"
     )
 
     private val NOISE_CONTAINS = listOf(
@@ -55,19 +59,26 @@ object AlipayScreenParser {
         val joined = lines.joinToString(" ")
         val isInternalTransfer = INTERNAL_TRANSFER_HINTS.any { joined.contains(it) }
 
+        // Truncate bottom promo cards ("支付有礼" / "出行红包 0.1元" / "花呗立减红包 1.08元" / "话费券 0.5元")
+        // so ad prices never interfere with the primary payment/transfer amount.
+        val promoCutoff = lines.indexOfFirst { l -> PROMO_CUTOFF_HINTS.any { l.contains(it) } }
+        val coreLines = if (promoCutoff > 1) lines.subList(0, promoCutoff) else lines
+
         // 2. Payment Success page
-        val hasPaySuccess = lines.any { it == "付款成功" || it == "支付成功" }
+        val hasPaySuccess = coreLines.any {
+            (it.contains("付款成功") || it.contains("支付成功")) && !it.contains("失败") && !it.contains("未成功")
+        }
         if (hasPaySuccess) {
             val hasAnchor = lines.any {
-                it == "完成" || it == "付款方式" || it == "支付方式" || it == "查看账单" ||
+                it == "完成" || it == "回首页" || it == "付款方式" || it == "支付方式" || it == "查看账单" ||
                     it.startsWith("¥") || it.startsWith("￥") || it.endsWith("元")
             }
             if (!hasAnchor) return null
-            val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
-            val merchant = extractLabeledValue(lines, listOf("收款方", "付款给", "商户", "商家"))
-                ?: extractMerchantNear(lines, amountPair.second)
+            val amountPair = ParserUtils.extractPrimaryAmountCents(coreLines) ?: return null
+            val merchant = extractLabeledValue(coreLines, listOf("收款方", "付款给", "商户", "商家"))
+                ?: extractMerchantNear(coreLines, amountPair.second)
                 ?: "支付宝付款"
-            val method = cleanPaymentMethod(extractPaymentMethod(lines))
+            val method = cleanPaymentMethod(extractPaymentMethod(coreLines))
 
             return BillCandidate(
                 amountCents = amountPair.first,
@@ -77,19 +88,21 @@ object AlipayScreenParser {
                 paymentMethod = method,
                 timestamp = nowMs,
                 source = CaptureSource.ACCESSIBILITY,
-                rawSummary = lines.take(10).joinToString(" | "),
+                rawSummary = coreLines.take(10).joinToString(" | "),
                 confidence = if (merchant != "支付宝付款") 92 else 75
             )
         }
 
         // 3. Transfer Success (Personal QR code payment like street vendor / milk tea shop counts as EXPENSE!)
-        val hasTransfer = lines.any { it == "转账成功" || it.contains("已转入对方账户") }
+        val hasTransfer = coreLines.any {
+            (it.contains("转账成功") || it.contains("已转入对方账户")) && !it.contains("失败") && !it.contains("未成功")
+        }
         if (hasTransfer) {
-            val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
-            val target = extractLabeledValue(lines, listOf("收款方", "转账给", "付款给"))
-                ?: extractMerchantNear(lines, amountPair.second)
+            val amountPair = ParserUtils.extractPrimaryAmountCents(coreLines) ?: return null
+            val target = extractLabeledValue(coreLines, listOf("收款方", "转账给", "付款给"))
+                ?: extractMerchantNear(coreLines, amountPair.second)
                 ?: "支付宝转账"
-            val method = cleanPaymentMethod(extractPaymentMethod(lines))
+            val method = cleanPaymentMethod(extractPaymentMethod(coreLines))
             return BillCandidate(
                 amountCents = amountPair.first,
                 type = if (isInternalTransfer) TransactionType.TRANSFER else TransactionType.EXPENSE,
@@ -98,8 +111,8 @@ object AlipayScreenParser {
                 paymentMethod = method,
                 timestamp = nowMs,
                 source = CaptureSource.ACCESSIBILITY,
-                rawSummary = lines.take(8).joinToString(" | "),
-                confidence = 86
+                rawSummary = coreLines.take(8).joinToString(" | "),
+                confidence = 90
             )
         }
 
@@ -139,10 +152,12 @@ object AlipayScreenParser {
         }
 
         // 5. Alipay Red Packet Sent ("红包已发出" / "发红包成功" / sent red packet detail "已领取0/1个，共xx元")
+        // Strictly ignore promo "已领取" + "出行红包"/"花呗立减红包" buttons on payment/transfer screens!
         val missedRedPacketMarkers = listOf("手慢了", "派完了", "已抢完", "抢光了", "已过期", "超过24小时", "看看大家的手气")
-        val isSentRedPacket = lines.any {
+        val hasPromoBanner = lines.any { it.contains("支付有礼") || it.contains("免费领") || it.contains("芭芭农场") }
+        val isSentRedPacket = !hasPromoBanner && lines.any {
             it == "发红包成功" || it == "红包已发出" ||
-                (joined.contains("红包") && (it.contains("已领取") || it.contains("个红包共")))
+                (joined.contains("红包") && ((it.contains("已领取") && it.contains("/")) || it.contains("个红包共")))
         } && lines.none { it.contains("已存入余额") } &&
             lines.none { l -> missedRedPacketMarkers.any { l.contains(it) } }
         if (isSentRedPacket) {

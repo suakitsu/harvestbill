@@ -45,7 +45,8 @@ object NotificationBillParser {
     )
 
     private val EXPENSE_HINTS = listOf(
-        "支付", "付款", "消费", "支出", "扣款", "扣费", "代扣", "交易成功", "花呗", "白条", "月付", "转出", "快捷支付"
+        "支付", "付款", "消费", "支出", "扣款", "扣费", "代扣", "交易成功", "花呗", "白条", "月付",
+        "转出", "转账", "快捷支付", "快捷交易", "支取", "支付宝交易", "微信交易", "网上支付"
     )
     private val INCOME_HINTS = listOf(
         "收款", "到账", "收入", "入账", "退款", "原路退回", "转入", "存入零钱", "存入余额", "收到一笔", "工资", "代发"
@@ -123,7 +124,7 @@ object NotificationBillParser {
         // Strip balance mentions like "可用余额5200.00元" or "余额为1234.56元"
         val sanitized = body
             .replace(Regex("""(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""), "")
-            .replace(Regex("""(?:人民币|RMB|CNY)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"""), "¥$1")
+            .replace(Regex("""(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"""), "¥$1")
 
         val amountCents = ParserUtils.extractAmountCentsFromLine(sanitized) ?: return null
 

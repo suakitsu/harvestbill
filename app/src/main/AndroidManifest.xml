@@ -4,6 +4,8 @@
 
     <!-- Optional: only used when user explicitly enables custom OpenAI-compatible AI classifier -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Optional: only requested on demand when user taps voice bookkeeping mic -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Floating confirmation card & debug node capture button -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Android 13+ notification permission -->
@@ -14,6 +16,16 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- Android 11+ package visibility for system SpeechRecognizer engines -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+    </queries>
+
     <application
         android:name=".AutoLedgerApp"
         android:allowBackup="true"
@@ -22,6 +34,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.AutoLedger"
+        android:usesCleartextTraffic="true"
         tools:targetApi="35">
 
         <activity

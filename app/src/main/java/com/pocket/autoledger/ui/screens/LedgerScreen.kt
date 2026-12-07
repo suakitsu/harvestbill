@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Card
@@ -122,7 +123,8 @@ import kotlin.math.roundToInt
 fun LedgerScreen(
     viewModel: MainViewModel,
     onNavigateToTab: (Int) -> Unit = {},
-    onOpenQuickAdd: () -> Unit = {}
+    onOpenQuickAdd: () -> Unit = {},
+    onOpenVoiceAi: () -> Unit = {}
 ) {
     val selectedMonth by viewModel.selectedMonth.collectAsState()
     val summary by viewModel.monthlySummary.collectAsState()
@@ -292,7 +294,8 @@ fun LedgerScreen(
             )
         }
 
-        // Dual Action Strip: Offline Screenshot OCR + Quick Record
+        // Clean Dual Action Strip: Offline Screenshot OCR + Voice/AI Bookkeeping
+        // (Bottom center '+' orb handles manual keypad on tap & instant voice dictation on long-press)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -313,7 +316,14 @@ fun LedgerScreen(
                     ) {
                         Icon(Icons.Rounded.DocumentScanner, contentDescription = null, tint = GlassPrimary, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("识图记账", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = InkPrimary)
+                        Text(
+                            text = "识图记账",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = InkPrimary,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
 
@@ -323,16 +333,23 @@ fun LedgerScreen(
                     shadowElevation = 4.dp,
                     modifier = Modifier
                         .weight(1f)
-                        .clickable(onClick = onOpenQuickAdd)
+                        .clickable(onClick = onOpenVoiceAi)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Mic, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("快速记一笔", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.White)
+                        Text(
+                            text = "语音 / AI 记账",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }

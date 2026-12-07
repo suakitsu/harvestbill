@@ -19,7 +19,8 @@ object UniversalOcrBillParser {
 
     private val FEED_CUTOFF = listOf(
         "猜你喜欢", "为你推荐", "你可能还喜欢", "热卖推荐", "附近好店", "逛一逛", "精选推荐",
-        "查看权益", "成长值", "福利红包", "半年售", "月售", "回头客", "人气榜", "热卖榜", "点评收录"
+        "查看权益", "成长值", "福利红包", "半年售", "月售", "回头客", "人气榜", "热卖榜", "点评收录",
+        "支付有礼", "芭芭农场", "免费领", "出行红包", "花呗立减红包"
     )
 
     private val CHAT_WINDOW_MARKERS = listOf(
@@ -53,11 +54,21 @@ object UniversalOcrBillParser {
         "京东小金库", "数字人民币", "云闪付", "多多支付", "抖音支付", "美团支付"
     )
 
+    private val ORDER_BREAKDOWN_CUTOFF = listOf(
+        "适用门店", "爆款", "套餐内容", "使用须知", "可用日期", "可用时间", "预约规则", "方式1", "在线点"
+    )
+
+    private val QUANTITY_LINE_REGEX = Regex("""^[xX×]\s*\d{1,3}$""")
+    private val ARROW_AMOUNT_REGEX = Regex("""[¥￥]\s*[0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?\s*[>›»]$""")
+
     private val NOISE_EXACT = setOf(
         "完成", "已完成", "返回", "关闭", "支付成功", "付款成功", "交易成功", "下单成功", "拼单成功",
         "缴费成功", "充值成功", "扣款成功", "收款成功", "转账成功", "已支付", "已付款",
         "已收款", "已收钱", "已被接收", "转账", "微信转账", "支付宝转账",
-        "账单详情", "查看订单", "订单详情", "返回首页", "返回商家",
+        "待使用", "待核销", "待发货", "待收货", "待评价", "已使用", "已核销", "客服",
+        "账单详情", "查看订单", "订单详情", "返回首页", "回首页", "返回商家", "已领取", "支付有礼",
+        "在线点单", "自助使用", "方式1", "方式2", "在线点 到店取", "立即点单，到店自取", "查看详细步骤",
+        "全部门店", "爆款", "使用须知", "可用日期", "可用时间", "预约规则", "申请退款", "再来一单",
         "实付", "实付款", "实付金额", "支付金额", "付款金额", "交易金额", "订单金额", "消费金额", "合计",
         "支付方式", "付款方式", "收款方", "商户", "商家", "商品说明", "商品", "¥", "￥",
         "微信支付", "支付宝", "京东支付", "美团支付", "抖音支付", "按住 说话", "可按住 转文字"
@@ -66,7 +77,8 @@ object UniversalOcrBillParser {
     private val NOISE_CONTAINS = listOf(
         "优惠", "立减", "满减", "抵扣", "红包", "积分", "京豆", "抽奖", "广告",
         "单号", "订单号", "时间", "202", "客服", "发票", "评价", "分享", "立即", "查看",
-        "KB", "MB", ".pdf", ".doc", "转文字", "说话"
+        "KB", "MB", ".pdf", ".doc", "转文字", "说话", "周一至周日", "随时退", "有效期",
+        "适用门店", "全部门店", "营业中", "详细步骤", "在线点"
     )
 
     fun parse(
@@ -179,6 +191,7 @@ object UniversalOcrBillParser {
     }
 
     private fun extractAmount(lines: List<String>): Long? {
+        // 1. Explicit paid-amount label ("实付", "实付款", "支付金额", etc.)
         for (i in lines.indices) {
             val l = lines[i]
             if (PAID_AMOUNT_HINTS.any { l.contains(it) } && !ParserUtils.isDiscountLine(l)) {
@@ -187,7 +200,33 @@ object UniversalOcrBillParser {
                 ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
             }
         }
-        return ParserUtils.extractPrimaryAmountCents(lines)?.first
+
+        // 2. Order / voucher detail pages (Douyin / 抖省省 / Meituan "待使用"):
+        //    Top-right shows original unit/tag price (e.g. "¥20") ABOVE quantity "x1",
+        //    while the actual paid total (e.g. "¥10.88 >") sits BELOW "x1" and ABOVE breakdown sections ("爆款"/"适用门店").
+        val breakdownCutoff = lines.indexOfFirst { l -> ORDER_BREAKDOWN_CUTOFF.any { l.contains(it) } }
+        val orderHead = if (breakdownCutoff > 1) lines.subList(0, breakdownCutoff) else lines
+
+        val qtyIdx = orderHead.indexOfFirst { QUANTITY_LINE_REGEX.matches(it.trim()) }
+        if (qtyIdx >= 0 && qtyIdx + 1 < orderHead.size) {
+            val afterQty = orderHead.subList(qtyIdx + 1, minOf(orderHead.size, qtyIdx + 6))
+            ParserUtils.extractPrimaryAmountCents(afterQty)?.first?.let { return it }
+        }
+
+        // 3. Clickable breakdown-arrow price ("¥10.88 >") inside the order header beats plain original tag price ("¥20")
+        for (i in orderHead.indices) {
+            val l = orderHead[i].trim()
+            if (ParserUtils.isDiscountContext(orderHead, i)) continue
+            if (ARROW_AMOUNT_REGEX.containsMatchIn(l)) {
+                ParserUtils.extractAmountCentsFromLine(l)?.let { return it }
+            }
+            if ((l == ">" || l == "›") && i > 0 && !ParserUtils.isDiscountContext(orderHead, i - 1)) {
+                ParserUtils.extractPrimaryAmountCents(orderHead.subList(maxOf(0, i - 3), i))?.first?.let { return it }
+            }
+        }
+
+        return ParserUtils.extractPrimaryAmountCents(orderHead)?.first
+            ?: ParserUtils.extractPrimaryAmountCents(lines)?.first
     }
 
     private fun detectChannel(pkg: String, joined: String, isChatScreenshot: Boolean): PaymentChannel {
@@ -257,7 +296,24 @@ object UniversalOcrBillParser {
                 }
             }
         }
-        val candidate = lines.firstOrNull { isPlausibleMerchant(it, method) }
+        // Group-buy / voucher order pages (Douyin / 抖省省 / Meituan): store name appears right under "适用门店(...)"
+        val storeIdx = lines.indexOfFirst { it.startsWith("适用门店") }
+        if (storeIdx >= 0) {
+            for (j in (storeIdx + 1)..minOf(lines.lastIndex, storeIdx + 3)) {
+                val storeCandidate = lines[j].trim()
+                if (isPlausibleMerchant(storeCandidate, method)) {
+                    return storeCandidate
+                }
+            }
+        }
+        // Fallback: strip leading promo bracket like "【抖音支付立减】巴拿拿铁" -> "巴拿拿铁"
+        val cleanedPromoTitle = lines.firstNotNullOfOrNull { line ->
+            if (line.startsWith("【") && line.contains("】")) {
+                val stripped = line.substringAfter("】").trim()
+                if (isPlausibleMerchant(stripped, method)) stripped else null
+            } else null
+        }
+        val candidate = lines.firstOrNull { isPlausibleMerchant(it, method) } ?: cleanedPromoTitle
         return candidate ?: "${channel.shortLabel}识图账单"
     }
 

@@ -6,6 +6,6 @@
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/accessibility_service_description"
-    android:notificationTimeout="300"
-    android:packageNames="com.tencent.mm,com.eg.android.AlipayGphone,com.tencent.mobileqq,com.tencent.tim,com.jingdong.app.mall,com.jd.jrapp,com.taobao.taobao,com.tmall.wireless,com.sankuai.meituan,com.sankuai.meituan.takeoutnew,com.ss.android.ugc.aweme,com.ss.android.ugc.aweme.lite,com.xunmeng.pinduoduo,com.unionpay,cn.gov.pbc.dcep,com.xingin.xhs,com.wudaokou.hippo,cn.samsclub.app,me.ele,com.sdu.didi.psnger,com.autonavi.minimap,ctrip.android.view,com.MobileTicket"
+    android:notificationTimeout="500"
+    android:packageNames="com.tencent.mm,com.eg.android.AlipayGphone,com.tencent.mobileqq,com.tencent.tim,com.jingdong.app.mall,com.jd.jrapp,com.taobao.taobao,com.tmall.wireless,com.sankuai.meituan,com.sankuai.meituan.takeoutnew,com.ss.android.ugc.aweme,com.ss.android.ugc.aweme.lite,com.ss.android.ugc.lifeservices,com.lucky.luckyclient,com.xunmeng.pinduoduo,com.unionpay,cn.gov.pbc.dcep,me.ele,com.sdu.didi.psnger"
     android:settingsActivity="com.pocket.autoledger.MainActivity" />

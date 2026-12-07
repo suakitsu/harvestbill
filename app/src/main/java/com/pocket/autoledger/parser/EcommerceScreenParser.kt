@@ -24,6 +24,8 @@ object EcommerceScreenParser {
         "com.sankuai.meituan.takeoutnew" to PaymentChannel.MEITUAN,
         "com.ss.android.ugc.aweme" to PaymentChannel.DOUYIN,
         "com.ss.android.ugc.aweme.lite" to PaymentChannel.DOUYIN,
+        "com.ss.android.ugc.lifeservices" to PaymentChannel.DOUYIN, // 抖省省 (抖音生活服务团购)
+        "com.lucky.luckyclient" to PaymentChannel.OTHER,           // 瑞幸咖啡 (内嵌抖音支付/月付等)
         "com.xunmeng.pinduoduo" to PaymentChannel.PDD,
         "com.unionpay" to PaymentChannel.UNIONPAY,
         "cn.gov.pbc.dcep" to PaymentChannel.BANK,
@@ -43,7 +45,8 @@ object EcommerceScreenParser {
         "猜你喜欢", "为你推荐", "你可能还喜欢", "热卖推荐", "看了又看",
         "附近好店", "逛一逛", "精选推荐", "好物推荐", "大家都在买",
         "查看权益", "成长值", "福利红包", "外卖福利", "半年售", "月售",
-        "回头客", "人气榜", "热卖榜", "点评收录"
+        "回头客", "人气榜", "热卖榜", "点评收录",
+        "查额享优惠", "无门槛券", "免费领"
     )
 
     // Action buttons that terminate the order-summary header (paid amount always appears ABOVE these)
@@ -123,19 +126,36 @@ object EcommerceScreenParser {
 
         val amountCents = extractPaidAmount(headerLines) ?: return null
         val paymentMethod = extractPaymentMethod(headerLines, channel)
-        val merchant = extractMerchant(headerLines, channel, paymentMethod)
+        val effectiveChannel = resolveEffectiveChannel(channel, headerLines, paymentMethod)
+        val merchant = extractMerchant(headerLines, effectiveChannel, paymentMethod)
 
         return BillCandidate(
             amountCents = amountCents,
             type = TransactionType.EXPENSE,
             merchant = merchant,
-            channel = channel,
+            channel = effectiveChannel,
             paymentMethod = paymentMethod,
             timestamp = nowMs,
             source = CaptureSource.ACCESSIBILITY,
             rawSummary = headerLines.take(10).joinToString(" | "),
             confidence = if (paymentMethod.isNotBlank()) 90 else 80
         )
+    }
+
+    private fun resolveEffectiveChannel(
+        baseChannel: PaymentChannel,
+        lines: List<String>,
+        paymentMethod: String
+    ): PaymentChannel {
+        if (baseChannel != PaymentChannel.OTHER) return baseChannel
+        val joined = "$paymentMethod ${lines.joinToString(" ")}"
+        return when {
+            joined.contains("抖音月付") || joined.contains("抖音支付") -> PaymentChannel.DOUYIN
+            joined.contains("支付宝") || joined.contains("花呗") -> PaymentChannel.ALIPAY
+            joined.contains("微信支付") -> PaymentChannel.WECHAT
+            joined.contains("云闪付") -> PaymentChannel.UNIONPAY
+            else -> baseChannel
+        }
     }
 
     private fun extractPaidAmount(lines: List<String>): Long? {

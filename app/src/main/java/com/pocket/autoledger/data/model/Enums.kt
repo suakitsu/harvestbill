@@ -41,7 +41,9 @@ enum class CaptureSource(val label: String) {
     MANUAL("手动录入"),
     ACCESSIBILITY("无障碍识别"),
     NOTIFICATION("通知栏识别"),
-    OCR("离线OCR识图");
+    OCR("离线OCR识图"),
+    VOICE("语音记账"),
+    AI_CHAT("AI对话记账");
 
     companion object {
         fun fromName(name: String): CaptureSource =

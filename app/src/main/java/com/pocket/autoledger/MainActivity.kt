@@ -20,9 +20,11 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -69,14 +71,19 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
+import com.pocket.autoledger.data.db.TransactionEntity
+import com.pocket.autoledger.ui.AssistantBillDraft
 import com.pocket.autoledger.ui.MainViewModel
+import com.pocket.autoledger.ui.components.AiVoiceAssistantSheet
 import com.pocket.autoledger.ui.components.MinimalPlusIcon
 import com.pocket.autoledger.ui.components.QuickRecordSheet
 import com.pocket.autoledger.ui.screens.AutoCenterScreen
@@ -173,6 +180,14 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val visitedTabs = remember { mutableStateListOf(0) }
     var showQuickAdd by remember { mutableStateOf(false) }
+    var showVoiceAiSheet by remember { mutableStateOf(false) }
+    var editingAssistantDraft by remember { mutableStateOf<Pair<String, AssistantBillDraft>?>(null) }
+
+    fun openVoiceAi() {
+        editingAssistantDraft = null
+        showQuickAdd = false
+        showVoiceAiSheet = true
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val toastMsg by viewModel.toastMessage.collectAsState()
@@ -251,7 +266,8 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
                             0 -> LedgerScreen(
                                 viewModel = viewModel,
                                 onNavigateToTab = { switchTab(it) },
-                                onOpenQuickAdd = { showQuickAdd = true }
+                                onOpenQuickAdd = { showQuickAdd = true },
+                                onOpenVoiceAi = { openVoiceAi() }
                             )
                             1 -> StatsScreen(viewModel)
                             2 -> AutoCenterScreen(viewModel)
@@ -271,13 +287,14 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
                 .padding(bottom = 80.dp, start = 16.dp, end = 16.dp)
         )
 
-        // Slim Liquid-Glass Floating Capsule Dock (gracefully capped at 460dp on foldables & tablets)
+        // Slim Liquid-Glass Floating Capsule Dock (tap '+' for keypad, long-press '+' for instant voice/AI)
         SlimFrostedFloatingDock(
             leftTabs = leftTabs,
             rightTabs = rightTabs,
             selectedIndex = selectedTab,
             onSelect = { switchTab(it) },
             onCenterAddClick = { showQuickAdd = true },
+            onCenterAddLongClick = { openVoiceAi() },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
@@ -296,11 +313,75 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
                 viewModel.postToast("记账成功，已同步更新账单与统计")
                 showQuickAdd = false
             },
+            onDelete = null,
+            onSwitchToVoiceAi = {
+                showQuickAdd = false
+                openVoiceAi()
+            }
+        )
+    }
+
+    if (showVoiceAiSheet && editingAssistantDraft == null) {
+        AiVoiceAssistantSheet(
+            viewModel = viewModel,
+            onEditDraft = { messageId, draft ->
+                showVoiceAiSheet = false
+                editingAssistantDraft = messageId to draft
+            },
+            onDismiss = {
+                showVoiceAiSheet = false
+            },
+            onOpenAiSettings = {
+                switchTab(3)
+            }
+        )
+    }
+
+    // Sibling QuickRecordSheet for editing a parsed voice/AI draft (avoids nested ModalBottomSheet glitches!)
+    editingAssistantDraft?.let { (messageId, draft) ->
+        val draftAsTx = remember(draft) {
+            TransactionEntity(
+                id = 0L,
+                amountCents = draft.amountCents,
+                type = draft.type.name,
+                categoryId = draft.categoryId,
+                categoryName = draft.categoryName,
+                merchant = draft.merchant,
+                paymentChannel = draft.channel.name,
+                paymentMethod = "",
+                note = draft.note,
+                timestamp = draft.timestamp,
+                captureSource = draft.captureSource.name
+            )
+        }
+        QuickRecordSheet(
+            initialTx = draftAsTx,
+            categories = categories,
+            onDismiss = {
+                editingAssistantDraft = null
+                showVoiceAiSheet = true
+            },
+            onSave = { amountCents, type, cat, merchant, channel, _, note, ts ->
+                viewModel.saveEditedAssistantDraft(
+                    messageId = messageId,
+                    draftId = draft.id,
+                    amountCents = amountCents,
+                    type = type,
+                    category = cat,
+                    merchant = merchant,
+                    channel = channel,
+                    note = note,
+                    timestamp = ts
+                )
+                editingAssistantDraft = null
+                showVoiceAiSheet = true
+            },
             onDelete = null
         )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SlimFrostedFloatingDock(
     leftTabs: List<NavTab>,
@@ -308,8 +389,10 @@ private fun SlimFrostedFloatingDock(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     onCenterAddClick: () -> Unit,
+    onCenterAddLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
     val dockShape = RoundedCornerShape(27.dp)
     val centerSlotWidth = 50.dp
     val addInteraction = remember { MutableInteractionSource() }
@@ -420,10 +503,14 @@ private fun SlimFrostedFloatingDock(
                             )
                             .clip(CircleShape)
                             .background(Brush.linearGradient(listOf(GlassAccent, GlassPrimary)))
-                            .clickable(
+                            .combinedClickable(
                                 interactionSource = addInteraction,
                                 indication = null,
-                                onClick = onCenterAddClick
+                                onClick = onCenterAddClick,
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onCenterAddLongClick()
+                                }
                             ),
                         contentAlignment = Alignment.Center
                     ) {

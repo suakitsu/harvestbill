@@ -79,7 +79,15 @@ class SettingsStore(private val context: Context) {
             aiUseCustomProvider = prefs[Keys.AI_USE_CUSTOM] ?: false,
             aiBaseUrl = prefs[Keys.AI_BASE_URL] ?: AiCategoryClient.DEFAULT_BASE_URL,
             aiApiKey = prefs[Keys.AI_API_KEY] ?: "",
-            aiModel = prefs[Keys.AI_MODEL] ?: AiCategoryClient.DEFAULT_MODEL
+            aiModel = run {
+                val useCustom = prefs[Keys.AI_USE_CUSTOM] ?: false
+                val saved = prefs[Keys.AI_MODEL] ?: AiCategoryClient.DEFAULT_MODEL
+                if (!useCustom && (saved == "deepseek-flash" || saved == "deepseek-v4-pro")) {
+                    AiCategoryClient.DEFAULT_MODEL
+                } else {
+                    saved
+                }
+            }
         )
     }
 

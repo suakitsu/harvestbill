@@ -160,6 +160,54 @@ object HyperOsHelper {
         safeStart(context, batteryIntent) { openIgnoreBatteryOptimization(context) }
     }
 
+    /**
+     * Opens permission / app-details settings for the device's system speech engine
+     * (e.g. Xiaomi "系统语音引擎" com.xiaomi.mibrain.speech) when it rejects third-party callers
+     * with ERROR_INSUFFICIENT_PERMISSIONS even though HarvestBill itself already has RECORD_AUDIO.
+     */
+    fun openSpeechEngineSettings(context: Context, enginePackage: String?) {
+        val targetPkg = enginePackage?.trim().orEmpty().ifBlank {
+            if (isXiaomiDevice()) "com.xiaomi.mibrain.speech" else ""
+        }
+        if (targetPkg.isNotEmpty() && isXiaomiDevice()) {
+            val miuiPermIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                setClassName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.permissions.PermissionsEditorActivity"
+                )
+                putExtra("extra_pkgname", targetPkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            safeStart(context, miuiPermIntent) {
+                openPackageDetails(context, targetPkg)
+            }
+            return
+        }
+        if (targetPkg.isNotEmpty()) {
+            openPackageDetails(context, targetPkg)
+        } else {
+            val voiceSettings = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            safeStart(context, voiceSettings) { openAppDetails(context) }
+        }
+    }
+
+    private fun openPackageDetails(context: Context, targetPackage: String) {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", targetPackage, null)
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        safeStart(context, intent) {
+            val voiceSettings = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            safeStart(context, voiceSettings)
+        }
+    }
+
     private fun safeStart(context: Context, intent: Intent, fallback: (() -> Unit)? = null) {
         runCatching {
             context.startActivity(intent)
