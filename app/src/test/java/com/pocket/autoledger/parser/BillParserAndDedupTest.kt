@@ -1101,4 +1101,324 @@ class BillParserAndDedupTest {
         assertEquals("瑞幸咖啡", embeddedResult.merchant)
         assertEquals("抖音月付", embeddedResult.paymentMethod)
     }
+
+    @Test
+    fun stewardStreamingProtocol_hidesPartialDelimiterAndParsesAllActionKinds() {
+        // 1. Trailing partial <<<ACTIONS>>> delimiter must be held back during SSE streaming
+        assertEquals(
+            "已经为你整理好方案",
+            AiCategoryClient.stripTrailingDelimiterPrefix(
+                "已经为你整理好方案<<<ACT",
+                AiCategoryClient.ACTIONS_DELIMITER
+            )
+        )
+        assertEquals(
+            "纯文本分析",
+            AiCategoryClient.stripTrailingDelimiterPrefix(
+                "纯文本分析",
+                AiCategoryClient.ACTIONS_DELIMITER
+            )
+        )
+
+        // 2. Full Steward output with UPDATE_BILLS + DELETE_BILLS + EXPORT_BILLS + ADD_BILLS + PIN_BILLS
+        val raw = """
+            已帮你扫描完本月账单：找到 1 组重复扣款，并准备好了分类调整与 Excel 导出。
+            <<<ACTIONS>>>
+            [
+              {"action":"UPDATE_BILLS","summary":"将 2 笔瑞幸归到饮品零食","ids":[11,12],"category":"饮品零食","note":"咖啡统一归类"},
+              {"action":"DELETE_BILLS","summary":"删除 1 笔重复扣款","ids":[15]},
+              {"action":"EXPORT_BILLS","summary":"导出本月 Excel 报表","format":"EXCEL","scope":"CURRENT_MONTH","title":"2026年12月账单"},
+              {"action":"ADD_BILLS","summary":"补记 1 笔打车","bills":[{"type":"EXPENSE","amount":28.5,"merchant":"滴滴出行","category":"交通出行","channel":"WECHAT","note":"夜班打车","daysAgo":0}]},
+              {"action":"PIN_BILLS","summary":"置顶房租账单","ids":[3],"pinned":true}
+            ]
+        """.trimIndent()
+
+        val parsed = AiCategoryClient.parseStewardOutput(raw, 1765000000000L)
+        assertTrue(parsed.reply.contains("扫描完本月账单"))
+        assertFalse(parsed.reply.contains("<<<ACTIONS>>>"))
+        assertEquals(5, parsed.actions.size)
+
+        assertEquals(com.pocket.autoledger.classifier.StewardActionKind.UPDATE_BILLS, parsed.actions[0].kind)
+        assertEquals(listOf(11L, 12L), parsed.actions[0].targetIds)
+        assertEquals("饮品零食", parsed.actions[0].newCategoryName)
+
+        assertEquals(com.pocket.autoledger.classifier.StewardActionKind.DELETE_BILLS, parsed.actions[1].kind)
+        assertEquals(listOf(15L), parsed.actions[1].targetIds)
+
+        assertEquals(com.pocket.autoledger.classifier.StewardActionKind.EXPORT_BILLS, parsed.actions[2].kind)
+        assertEquals(com.pocket.autoledger.export.ExportFormat.EXCEL, parsed.actions[2].exportFormat)
+        assertEquals("CURRENT_MONTH", parsed.actions[2].exportScope)
+
+        assertEquals(com.pocket.autoledger.classifier.StewardActionKind.ADD_BILLS, parsed.actions[3].kind)
+        assertEquals(1, parsed.actions[3].billsToAdd.size)
+        assertEquals(2850L, parsed.actions[3].billsToAdd[0].amountCents)
+
+        assertEquals(com.pocket.autoledger.classifier.StewardActionKind.PIN_BILLS, parsed.actions[4].kind)
+        assertEquals(listOf(3L), parsed.actions[4].targetIds)
+        assertTrue(parsed.actions[4].pinned)
+
+        // 3. Single bare JSON object (without outer [...]) after <<<ACTIONS>>> must also parse cleanly
+        val singleObjRaw = """
+            导出计划：将本月账单导出为 PDF 报表。
+            <<<ACTIONS>>>
+            {"action":"EXPORT_BILLS","summary":"导出本月 PDF 报表","format":"PDF","scope":"CURRENT_MONTH","title":"2026年12月账单"}
+        """.trimIndent()
+        val parsedSingle = AiCategoryClient.parseStewardOutput(singleObjRaw, 1765000000000L)
+        assertEquals(1, parsedSingle.actions.size)
+        assertEquals(com.pocket.autoledger.classifier.StewardActionKind.EXPORT_BILLS, parsedSingle.actions[0].kind)
+        assertEquals(com.pocket.autoledger.export.ExportFormat.PDF, parsedSingle.actions[0].exportFormat)
+    }
+
+    @Test
+    fun assistantPayloadCodec_roundTripsBillsActionCardsAndExportedFiles() {
+        val draft = com.pocket.autoledger.ui.AssistantBillDraft(
+            id = "draft-1",
+            type = TransactionType.EXPENSE,
+            amountCents = 1850L,
+            categoryId = 2L,
+            categoryName = "饮品零食",
+            merchant = "瑞幸咖啡",
+            channel = PaymentChannel.WECHAT,
+            note = "拿铁",
+            timestamp = 1765000000000L,
+            captureSource = com.pocket.autoledger.data.model.CaptureSource.AI_CHAT,
+            saved = true,
+            dismissed = false
+        )
+        val actionCard = com.pocket.autoledger.ui.AssistantActionCard(
+            id = "act-1",
+            kind = com.pocket.autoledger.classifier.StewardActionKind.EXPORT_BILLS,
+            summary = "导出本月 PDF",
+            status = com.pocket.autoledger.ui.AssistantActionStatus.EXECUTED,
+            autoExecuted = true,
+            targets = listOf(
+                com.pocket.autoledger.ui.StewardTargetPreview(
+                    id = 42L,
+                    merchant = "瑞幸咖啡",
+                    categoryName = "饮品零食",
+                    amountCents = 1850L,
+                    type = TransactionType.EXPENSE,
+                    timestamp = 1765000000000L
+                )
+            ),
+            exportFormat = com.pocket.autoledger.export.ExportFormat.PDF,
+            exportScope = "CURRENT_MONTH",
+            exportTitle = "本月账单",
+            exportedFile = com.pocket.autoledger.export.GeneratedExportFile(
+                format = com.pocket.autoledger.export.ExportFormat.PDF,
+                title = "本月账单",
+                filePath = "/cache/exports/test.pdf",
+                fileName = "test.pdf",
+                recordCount = 12,
+                fileSizeBytes = 20480L
+            )
+        )
+
+        val encoded = com.pocket.autoledger.ui.AssistantPayloadCodec.encode(
+            bills = listOf(draft),
+            actions = listOf(actionCard)
+        )
+        assertTrue(encoded.isNotBlank())
+
+        val (decodedBills, decodedActions) = com.pocket.autoledger.ui.AssistantPayloadCodec.decode(encoded)
+        assertEquals(1, decodedBills.size)
+        assertEquals("瑞幸咖啡", decodedBills[0].merchant)
+        assertEquals(1850L, decodedBills[0].amountCents)
+        assertEquals(2L, decodedBills[0].categoryId)
+        assertTrue(decodedBills[0].saved)
+        assertFalse(decodedBills[0].dismissed)
+
+        assertEquals(1, decodedActions.size)
+        assertEquals("act-1", decodedActions[0].id)
+        assertEquals(com.pocket.autoledger.classifier.StewardActionKind.EXPORT_BILLS, decodedActions[0].kind)
+        assertEquals(com.pocket.autoledger.ui.AssistantActionStatus.EXECUTED, decodedActions[0].status)
+        assertEquals(1, decodedActions[0].targets.size)
+        assertEquals(com.pocket.autoledger.export.ExportFormat.PDF, decodedActions[0].exportFormat)
+        assertNotNull(decodedActions[0].exportedFile)
+        assertEquals("test.pdf", decodedActions[0].exportedFile!!.fileName)
+        assertEquals(12, decodedActions[0].exportedFile!!.recordCount)
+    }
+
+    @Test
+    fun ledgerExportEngine_buildsValidOoxmlXlsxAndUtf8BomCsv() {
+        val sampleTxs = listOf(
+            com.pocket.autoledger.data.db.TransactionEntity(
+                id = 1L,
+                amountCents = 1850L,
+                type = TransactionType.EXPENSE.name,
+                categoryId = 2L,
+                categoryName = "饮品零食",
+                merchant = "A&B <Coffee> \"旗舰店\"",
+                paymentChannel = PaymentChannel.WECHAT.name,
+                paymentMethod = "零钱",
+                note = "冰拿铁,少糖",
+                timestamp = 1765000000000L,
+                captureSource = "MANUAL"
+            ),
+            com.pocket.autoledger.data.db.TransactionEntity(
+                id = 2L,
+                amountCents = 850000L,
+                type = TransactionType.INCOME.name,
+                categoryId = 10L,
+                categoryName = "工资薪酬",
+                merchant = "月度薪资",
+                paymentChannel = PaymentChannel.BANK.name,
+                paymentMethod = "储蓄卡",
+                note = "12月工资",
+                timestamp = 1765003600000L,
+                captureSource = "NOTIFICATION"
+            )
+        )
+
+        // 1. Validate OOXML .xlsx zip entries and XML escaping
+        val xlsxBytes = com.pocket.autoledger.export.LedgerExportEngine.buildXlsxBytes("测试账单", sampleTxs)
+        assertTrue(xlsxBytes.size > 500)
+        val entries = mutableMapOf<String, String>()
+        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                entries[entry.name] = zis.readBytes().toString(Charsets.UTF_8)
+                entry = zis.nextEntry
+            }
+        }
+        assertTrue(entries.containsKey("[Content_Types].xml"))
+        assertTrue(entries.containsKey("xl/workbook.xml"))
+        assertTrue(entries.containsKey("xl/styles.xml"))
+        assertTrue(entries.containsKey("xl/worksheets/sheet1.xml"))
+        assertTrue(entries.containsKey("xl/worksheets/sheet2.xml"))
+
+        val sheet1 = entries.getValue("xl/worksheets/sheet1.xml")
+        assertTrue(sheet1.contains("A&amp;B &lt;Coffee&gt; &quot;旗舰店&quot;"))
+        assertTrue(sheet1.contains("18.50"))
+        assertTrue(sheet1.contains("8500.00"))
+
+        val sheet2 = entries.getValue("xl/worksheets/sheet2.xml")
+        assertTrue(sheet2.contains("饮品零食"))
+        assertTrue(sheet2.contains("工资薪酬"))
+
+        // 2. Validate UTF-8 BOM CSV and comma/quote escaping
+        val csvBytes = com.pocket.autoledger.export.LedgerExportEngine.buildCsvBytes(sampleTxs)
+        assertEquals(0xEF.toByte(), csvBytes[0])
+        assertEquals(0xBB.toByte(), csvBytes[1])
+        assertEquals(0xBF.toByte(), csvBytes[2])
+        val csvText = csvBytes.toString(Charsets.UTF_8)
+        assertTrue(csvText.contains("\"A&B <Coffee> \"\"旗舰店\"\"\""))
+        assertTrue(csvText.contains("\"冰拿铁,少糖\""))
+    }
+
+    @Test
+    fun stewardProtocol_handlesFencedFallbackInvalidIdsAndMalformedJson() {
+        // 1. Model forgot <<<ACTIONS>>> but appended a fenced json block with "action"
+        val fencedOnly = """
+            已找到 1 笔重复扣款，建议删除。
+            ```json
+            {"action":"DELETE_BILLS","summary":"删除重复扣款","targetIds":[-5,0,42,42]}
+            ```
+        """.trimIndent()
+        val parsed = AiCategoryClient.parseStewardOutput(fencedOnly, 1765000000000L)
+        assertTrue(parsed.reply.contains("已找到 1 笔重复扣款"))
+        assertFalse(parsed.reply.contains("```"))
+        assertEquals(1, parsed.actions.size)
+        assertEquals(com.pocket.autoledger.classifier.StewardActionKind.DELETE_BILLS, parsed.actions[0].kind)
+        assertEquals(listOf(42L), parsed.actions[0].targetIds)
+
+        // 2. Malformed JSON after <<<ACTIONS>>> must never throw
+        val malformed = "分析完毕。\n<<<ACTIONS>>>\n[{broken json"
+        val parsedBad = AiCategoryClient.parseStewardOutput(malformed, 1765000000000L)
+        assertEquals("分析完毕。", parsedBad.reply)
+        assertTrue(parsedBad.actions.isEmpty())
+    }
+
+    @Test
+    fun ledgerExportEngine_strictXmlValidationWithControlCharsAndEmptyAndLargeBatch() {
+        val dbFactory = javax.xml.parsers.DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+        }
+
+        fun assertAllXlsxXmlEntriesWellFormed(bytes: ByteArray) {
+            var xmlCount = 0
+            java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val data = zis.readBytes()
+                    if (entry.name.endsWith(".xml") || entry.name.endsWith(".rels")) {
+                        val doc = dbFactory.newDocumentBuilder().parse(java.io.ByteArrayInputStream(data))
+                        assertNotNull("XML root missing for ${entry.name}", doc.documentElement)
+                        xmlCount++
+                    }
+                    entry = zis.nextEntry
+                }
+            }
+            assertEquals(7, xmlCount)
+        }
+
+        // 1. Empty list export must still produce strict valid OOXML .xlsx and BOM .csv
+        val emptyXlsx = com.pocket.autoledger.export.LedgerExportEngine.buildXlsxBytes("空账单", emptyList())
+        assertAllXlsxXmlEntriesWellFormed(emptyXlsx)
+        val emptyCsv = com.pocket.autoledger.export.LedgerExportEngine.buildCsvBytes(emptyList())
+        assertTrue(emptyCsv.size > 10)
+
+        // 2. 120 bills + illegal XML 1.0 control chars (\u0000, \u000B, \u001F) + CR/LF
+        val batch = (1..120).map { i ->
+            com.pocket.autoledger.data.db.TransactionEntity(
+                id = i.toLong(),
+                amountCents = i * 105L,
+                type = if (i % 5 == 0) TransactionType.INCOME.name else TransactionType.EXPENSE.name,
+                categoryId = 1L,
+                categoryName = "测试分类",
+                merchant = "商户#$i\u0000\u000B\u001F<>&\"'",
+                paymentChannel = PaymentChannel.WECHAT.name,
+                paymentMethod = "零钱",
+                note = "第一行\r\n第二行,含逗号",
+                timestamp = 1765000000000L + i * 60_000L,
+                captureSource = "MANUAL"
+            )
+        }
+        val batchXlsx = com.pocket.autoledger.export.LedgerExportEngine.buildXlsxBytes("批量压测&<2026>", batch)
+        assertAllXlsxXmlEntriesWellFormed(batchXlsx)
+
+        val batchCsv = com.pocket.autoledger.export.LedgerExportEngine.buildCsvBytes(batch).toString(Charsets.UTF_8)
+        assertTrue(batchCsv.contains("\"第一行\r\n第二行,含逗号\""))
+    }
+
+    @Test
+    fun assistantPayloadCodec_resilientToCorruptedJsonAndAllStatuses() {
+        val (emptyB, emptyA) = com.pocket.autoledger.ui.AssistantPayloadCodec.decode("{corrupted_json")
+        assertTrue(emptyB.isEmpty())
+        assertTrue(emptyA.isEmpty())
+
+        val card = com.pocket.autoledger.ui.AssistantActionCard(
+            id = "c-all",
+            kind = com.pocket.autoledger.classifier.StewardActionKind.UPDATE_BILLS,
+            summary = "批量修改",
+            status = com.pocket.autoledger.ui.AssistantActionStatus.UNDONE,
+            newCategoryName = "饮品零食",
+            newMerchant = "新商户",
+            newNote = "新备注",
+            newType = TransactionType.EXPENSE,
+            newAmountCents = 2590L,
+            billsToAdd = listOf(
+                com.pocket.autoledger.ui.AssistantBillDraft(
+                    id = "d-add",
+                    amountCents = 990L,
+                    type = TransactionType.EXPENSE,
+                    categoryId = 3L,
+                    categoryName = "日用百货",
+                    merchant = "便利店",
+                    channel = PaymentChannel.ALIPAY,
+                    note = "矿泉水",
+                    timestamp = 1765000000000L,
+                    captureSource = com.pocket.autoledger.data.model.CaptureSource.AI_CHAT
+                )
+            )
+        )
+        val encoded = com.pocket.autoledger.ui.AssistantPayloadCodec.encode(emptyList(), listOf(card))
+        val (_, decodedActions) = com.pocket.autoledger.ui.AssistantPayloadCodec.decode(encoded)
+        assertEquals(1, decodedActions.size)
+        assertEquals(com.pocket.autoledger.ui.AssistantActionStatus.UNDONE, decodedActions[0].status)
+        assertEquals(2590L, decodedActions[0].newAmountCents)
+        assertEquals(TransactionType.EXPENSE, decodedActions[0].newType)
+        assertEquals(1, decodedActions[0].billsToAdd.size)
+        assertEquals("便利店", decodedActions[0].billsToAdd[0].merchant)
+    }
 }

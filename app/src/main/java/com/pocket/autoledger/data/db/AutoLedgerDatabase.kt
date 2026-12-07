@@ -14,9 +14,11 @@ import kotlinx.coroutines.sync.withLock
         CategoryEntity::class,
         TransactionEntity::class,
         MerchantRuleEntity::class,
-        CaptureLogEntity::class
+        CaptureLogEntity::class,
+        AiChatSessionEntity::class,
+        AiChatMessageEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AutoLedgerDatabase : RoomDatabase() {
@@ -24,11 +26,47 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
     abstract fun transactionDao(): TransactionDao
     abstract fun merchantRuleDao(): MerchantRuleDao
     abstract fun captureLogDao(): CaptureLogDao
+    abstract fun aiChatDao(): AiChatDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE transactions ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_chat_sessions` (
+                        `id` TEXT NOT NULL,
+                        `mode` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `messageCount` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_chat_sessions_updatedAt` ON `ai_chat_sessions` (`updatedAt`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_chat_messages` (
+                        `id` TEXT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `isUser` INTEGER NOT NULL,
+                        `text` TEXT NOT NULL,
+                        `engineBadge` TEXT NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `timestamp` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`sessionId`) REFERENCES `ai_chat_sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_chat_messages_sessionId_timestamp` ON `ai_chat_messages` (`sessionId`, `timestamp`)")
             }
         }
 
@@ -45,7 +83,7 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                     AutoLedgerDatabase::class.java,
                     "auto_ledger.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

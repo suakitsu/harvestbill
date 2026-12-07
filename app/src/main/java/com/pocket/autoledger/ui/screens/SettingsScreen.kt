@@ -174,10 +174,24 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         Icon(Icons.Rounded.SmartToy, contentDescription = null, tint = GlassPrimary)
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("AI 智能分类与对话记账（可选）", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
-                            Text("开启后同时驱动冷门商户自动分类、AI 对话多笔记账与本月消费问答，默认 DeepSeek 官方，支持自定义三方渠道", fontSize = 11.sp, color = InkSecondary)
+                            Text("AI 智能分类与对话管家（可选）", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
+                            Text("开启后同时驱动冷门商户自动分类、记账助手与账单小管家（流式对话），默认 DeepSeek 官方，支持自定义三方渠道", fontSize = 11.sp, color = InkSecondary)
                         }
                         Switch(checked = settings.aiEnabled, onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(aiEnabled = enabled) } })
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("显示 App 内 AI 悬浮球", fontWeight = FontWeight.Medium, fontSize = 13.sp, color = InkPrimary)
+                            Text("仅在应用内贴边显示（0 后台耗电），关闭后可从首页右上角入口打开", fontSize = 11.sp, color = InkSecondary)
+                        }
+                        Switch(
+                            checked = settings.floatingAiOrbEnabled,
+                            onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(floatingAiOrbEnabled = enabled) } }
+                        )
                     }
 
                     if (settings.aiEnabled) {

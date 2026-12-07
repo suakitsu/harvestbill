@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -34,7 +35,10 @@ data class AppSettings(
     val aiUseCustomProvider: Boolean = false,
     val aiBaseUrl: String = AiCategoryClient.DEFAULT_BASE_URL,
     val aiApiKey: String = "",
-    val aiModel: String = AiCategoryClient.DEFAULT_MODEL
+    val aiModel: String = AiCategoryClient.DEFAULT_MODEL,
+    val floatingAiOrbEnabled: Boolean = true,
+    val floatingOrbRightSide: Boolean = true,
+    val floatingOrbYFraction: Float = 0.72f
 )
 
 class SettingsStore(private val context: Context) {
@@ -58,6 +62,9 @@ class SettingsStore(private val context: Context) {
         val AI_BASE_URL = stringPreferencesKey("ai_base_url")
         val AI_API_KEY = stringPreferencesKey("ai_api_key")
         val AI_MODEL = stringPreferencesKey("ai_model")
+        val FLOATING_AI_ORB_ENABLED = booleanPreferencesKey("floating_ai_orb_enabled")
+        val FLOATING_ORB_RIGHT_SIDE = booleanPreferencesKey("floating_orb_right_side")
+        val FLOATING_ORB_Y_FRACTION = floatPreferencesKey("floating_orb_y_fraction")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -87,7 +94,10 @@ class SettingsStore(private val context: Context) {
                 } else {
                     saved
                 }
-            }
+            },
+            floatingAiOrbEnabled = prefs[Keys.FLOATING_AI_ORB_ENABLED] ?: true,
+            floatingOrbRightSide = prefs[Keys.FLOATING_ORB_RIGHT_SIDE] ?: true,
+            floatingOrbYFraction = (prefs[Keys.FLOATING_ORB_Y_FRACTION] ?: 0.72f).coerceIn(0.14f, 0.84f)
         )
     }
 
@@ -115,6 +125,9 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.AI_BASE_URL] = updated.aiBaseUrl.trim()
             prefs[Keys.AI_API_KEY] = updated.aiApiKey.trim()
             prefs[Keys.AI_MODEL] = updated.aiModel.trim()
+            prefs[Keys.FLOATING_AI_ORB_ENABLED] = updated.floatingAiOrbEnabled
+            prefs[Keys.FLOATING_ORB_RIGHT_SIDE] = updated.floatingOrbRightSide
+            prefs[Keys.FLOATING_ORB_Y_FRACTION] = updated.floatingOrbYFraction.coerceIn(0.14f, 0.84f)
         }
     }
 }

@@ -80,10 +80,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
+import com.pocket.autoledger.data.db.AiAssistantMode
 import com.pocket.autoledger.data.db.TransactionEntity
 import com.pocket.autoledger.ui.AssistantBillDraft
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.AiVoiceAssistantSheet
+import com.pocket.autoledger.ui.components.InAppFloatingAiOrb
 import com.pocket.autoledger.ui.components.MinimalPlusIcon
 import com.pocket.autoledger.ui.components.QuickRecordSheet
 import com.pocket.autoledger.ui.screens.AutoCenterScreen
@@ -183,16 +185,20 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
     var showVoiceAiSheet by remember { mutableStateOf(false) }
     var editingAssistantDraft by remember { mutableStateOf<Pair<String, AssistantBillDraft>?>(null) }
 
-    fun openVoiceAi() {
-        editingAssistantDraft = null
-        showQuickAdd = false
-        showVoiceAiSheet = true
-    }
-
     val snackbarHostState = remember { SnackbarHostState() }
     val toastMsg by viewModel.toastMessage.collectAsState()
     val categories by viewModel.categories.collectAsState()
+    val settings by viewModel.settings.collectAsState()
     val density = LocalDensity.current
+
+    fun openVoiceAi(initialMode: AiAssistantMode? = null) {
+        editingAssistantDraft = null
+        showQuickAdd = false
+        if (initialMode != null) {
+            viewModel.setAssistantMode(initialMode)
+        }
+        showVoiceAiSheet = true
+    }
 
     fun switchTab(target: Int) {
         if (target == selectedTab) return
@@ -267,7 +273,8 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
                                 viewModel = viewModel,
                                 onNavigateToTab = { switchTab(it) },
                                 onOpenQuickAdd = { showQuickAdd = true },
-                                onOpenVoiceAi = { openVoiceAi() }
+                                onOpenVoiceAi = { openVoiceAi() },
+                                showHeaderAiShortcut = !settings.floatingAiOrbEnabled
                             )
                             1 -> StatsScreen(viewModel)
                             2 -> AutoCenterScreen(viewModel)
@@ -287,14 +294,30 @@ private fun AutoLedgerRoot(viewModel: MainViewModel) {
                 .padding(bottom = 80.dp, start = 16.dp, end = 16.dp)
         )
 
-        // Slim Liquid-Glass Floating Capsule Dock (tap '+' for keypad, long-press '+' for instant voice/AI)
+        // In-App Draggable Liquid-Glass AI Floating Orb (0% background power, auto-snaps & gently dims when idle)
+        if (settings.floatingAiOrbEnabled && !showVoiceAiSheet && !showQuickAdd && editingAssistantDraft == null) {
+            InAppFloatingAiOrb(
+                initialRightSide = settings.floatingOrbRightSide,
+                initialYFraction = settings.floatingOrbYFraction,
+                onPositionSaved = { rightSide, yFrac ->
+                    viewModel.updateSettings {
+                        it.copy(floatingOrbRightSide = rightSide, floatingOrbYFraction = yFrac)
+                    }
+                },
+                onTap = { openVoiceAi() },
+                onLongPress = { openVoiceAi(AiAssistantMode.BOOKKEEPING) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Slim Liquid-Glass Floating Capsule Dock (tap '+' for keypad, long-press '+' for instant AI bookkeeping)
         SlimFrostedFloatingDock(
             leftTabs = leftTabs,
             rightTabs = rightTabs,
             selectedIndex = selectedTab,
             onSelect = { switchTab(it) },
             onCenterAddClick = { showQuickAdd = true },
-            onCenterAddLongClick = { openVoiceAi() },
+            onCenterAddLongClick = { openVoiceAi(AiAssistantMode.BOOKKEEPING) },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()

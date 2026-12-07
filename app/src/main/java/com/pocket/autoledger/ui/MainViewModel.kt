@@ -6,6 +6,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pocket.autoledger.AutoLedgerApp
 import com.pocket.autoledger.classifier.AiChatTurn
+import com.pocket.autoledger.classifier.AiStewardActionProposal
+import com.pocket.autoledger.classifier.StewardActionKind
+import com.pocket.autoledger.data.db.AiAssistantMode
+import com.pocket.autoledger.data.db.AiChatMessageEntity
+import com.pocket.autoledger.data.db.AiChatSessionEntity
 import com.pocket.autoledger.data.db.CaptureLogEntity
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.CategoryTotal
@@ -19,6 +24,8 @@ import com.pocket.autoledger.data.model.RuleMatchMode
 import com.pocket.autoledger.data.model.RuleSource
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.data.prefs.AppSettings
+import com.pocket.autoledger.export.ExportFormat
+import com.pocket.autoledger.export.LedgerExportEngine
 import com.pocket.autoledger.ocr.UniversalOcrBillParser
 import com.pocket.autoledger.parser.NaturalLanguageBillParser
 import com.pocket.autoledger.service.AutoLedgerAccessibilityService
@@ -29,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,8 +46,13 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
 import java.time.YearMonth
 import java.time.ZoneId
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 enum class BillTypeFilter(val label: String, val txType: TransactionType?) {
@@ -78,11 +91,18 @@ data class AssistantMessage(
     val isUser: Boolean,
     val text: String,
     val bills: List<AssistantBillDraft> = emptyList(),
+    val actions: List<AssistantActionCard> = emptyList(),
     val engineBadge: String? = null,
     val timestamp: Long = System.currentTimeMillis(),
     val isStreaming: Boolean = false,
     val statusHint: String? = null
 )
+
+private sealed class StewardUndoSnapshot {
+    data class RestoredDeleted(val previousRows: List<TransactionEntity>) : StewardUndoSnapshot()
+    data class RevertedUpdated(val previousRows: List<TransactionEntity>) : StewardUndoSnapshot()
+    data class InsertedIds(val insertedIds: List<Long>) : StewardUndoSnapshot()
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -124,7 +144,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _assistantBanner = MutableStateFlow<String?>(null)
     val assistantBanner: StateFlow<String?> = _assistantBanner.asStateFlow()
 
+    private val _assistantMode = MutableStateFlow(AiAssistantMode.BOOKKEEPING)
+    val assistantMode: StateFlow<AiAssistantMode> = _assistantMode.asStateFlow()
+
+    private val _activeSessionId = MutableStateFlow<String?>(null)
+    val activeSessionId: StateFlow<String?> = _activeSessionId.asStateFlow()
+
+    private val _autoApproveSession = MutableStateFlow(false)
+    val autoApproveSession: StateFlow<Boolean> = _autoApproveSession.asStateFlow()
+
+    val assistantSessions: StateFlow<List<AiChatSessionEntity>> = repository.observeChatSessions()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private var assistantStreamJob: Job? = null
+    private val undoSnapshots = mutableMapOf<String, StewardUndoSnapshot>()
 
     val settings: StateFlow<AppSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
@@ -424,24 +457,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearAssistantChat() {
+    fun setAssistantMode(mode: AiAssistantMode) {
+        if (_assistantMode.value == mode) return
+        if (_isAssistantThinking.value) {
+            stopAssistantStreaming()
+        }
+        _assistantMode.value = mode
+        val sid = _activeSessionId.value
+        if (sid != null) {
+            viewModelScope.launch { repository.updateChatSessionMode(sid, mode) }
+        }
+    }
+
+    fun setAutoApproveSession(enabled: Boolean) {
+        _autoApproveSession.value = enabled
+        _assistantBanner.value = if (enabled) {
+            "本次对话已开启自动执行（仍保留一键撤销，批量删>3笔仍需确认）"
+        } else {
+            "已恢复为所有增删改操作逐笔二次审核"
+        }
+    }
+
+    fun startNewAssistantSession(mode: AiAssistantMode = _assistantMode.value) {
         assistantStreamJob?.cancel()
         assistantStreamJob = null
         _isAssistantThinking.value = false
+        _assistantMode.value = mode
+        _activeSessionId.value = null
+        _autoApproveSession.value = false
         _assistantMessages.value = emptyList()
         _assistantBanner.value = null
+    }
+
+    fun loadAssistantSession(sessionId: String) {
+        assistantStreamJob?.cancel()
+        assistantStreamJob = null
+        _isAssistantThinking.value = false
+        _autoApproveSession.value = false
+        viewModelScope.launch {
+            val session = repository.getChatSession(sessionId) ?: return@launch
+            val rows = repository.getChatMessages(sessionId)
+            val decoded = rows.map { row ->
+                val (bills, actions) = AssistantPayloadCodec.decode(row.payloadJson)
+                AssistantMessage(
+                    id = row.id,
+                    isUser = row.isUser,
+                    text = row.text,
+                    bills = bills,
+                    actions = actions,
+                    engineBadge = row.engineBadge.ifBlank { null },
+                    timestamp = row.timestamp
+                )
+            }
+            _assistantMode.value = AiAssistantMode.fromName(session.mode)
+            _activeSessionId.value = session.id
+            _assistantMessages.value = decoded
+            _assistantBanner.value = null
+        }
+    }
+
+    fun deleteAssistantSession(sessionId: String) {
+        if (_activeSessionId.value == sessionId) {
+            startNewAssistantSession(_assistantMode.value)
+        }
+        viewModelScope.launch {
+            repository.deleteChatSession(sessionId)
+            _assistantBanner.value = "已删除该条历史对话"
+        }
+    }
+
+    fun clearAllAssistantSessions() {
+        startNewAssistantSession(_assistantMode.value)
+        viewModelScope.launch {
+            repository.deleteAllChatSessions()
+            _assistantBanner.value = "已清空全部历史对话记录"
+        }
+    }
+
+    fun clearAssistantChat() {
+        startNewAssistantSession(_assistantMode.value)
     }
 
     fun stopAssistantStreaming() {
         assistantStreamJob?.cancel()
         assistantStreamJob = null
         _isAssistantThinking.value = false
+        val sid = _activeSessionId.value
+        var stoppedMsg: AssistantMessage? = null
         _assistantMessages.update { list ->
             list.mapNotNull { m ->
                 if (!m.isStreaming) m
                 else if (m.text.isBlank()) null
-                else m.copy(isStreaming = false, statusHint = null)
+                else m.copy(isStreaming = false, statusHint = null).also { stoppedMsg = it }
             }
+        }
+        val toSave = stoppedMsg
+        if (sid != null && toSave != null) {
+            viewModelScope.launch { persistMessageToSession(sid, toSave) }
         }
     }
 
@@ -457,11 +569,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+        persistMessageById(messageId)
     }
 
     fun sendAssistantMessage(rawInput: String, fromVoice: Boolean = false) {
         val text = rawInput.trim()
         if (text.isEmpty() || _isAssistantThinking.value) return
+
+        val mode = _assistantMode.value
+        val sessionId = _activeSessionId.value ?: UUID.randomUUID().toString().also { _activeSessionId.value = it }
 
         val historyBefore = _assistantMessages.value
             .filter { !it.isStreaming && it.text.isNotBlank() }
@@ -472,16 +588,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
 
-        _assistantMessages.update { list ->
-            list + AssistantMessage(
-                isUser = true,
-                text = text,
-                engineBadge = if (fromVoice) "语音" else null
-            )
-        }
+        val userMsg = AssistantMessage(
+            isUser = true,
+            text = text,
+            engineBadge = if (fromVoice) "语音" else null
+        )
+        _assistantMessages.update { it + userMsg }
 
         assistantStreamJob?.cancel()
         assistantStreamJob = viewModelScope.launch {
+            ensureSessionAndPersist(sessionId, mode, userMsg)
             _isAssistantThinking.value = true
             var streamingMsgId: String? = null
             try {
@@ -489,6 +605,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val allCats = repository.getAllCategories()
                 val useAi = currentSettings.aiEnabled && currentSettings.aiApiKey.isNotBlank()
 
+                if (mode == AiAssistantMode.STEWARD) {
+                    handleStewardTurn(
+                        sessionId = sessionId,
+                        text = text,
+                        fromVoice = fromVoice,
+                        historyBefore = historyBefore,
+                        allCats = allCats,
+                        settings = currentSettings,
+                        useAi = useAi,
+                        onStreamingCreated = { streamingMsgId = it }
+                    )
+                    return@launch
+                }
+
+                // BOOKKEEPING mode
                 if (useAi) {
                     val expenseCats = allCats.filter { it.type == TransactionType.EXPENSE.name }.map { it.name }
                     val incomeCats = allCats.filter { it.type == TransactionType.INCOME.name }.map { it.name }
@@ -502,7 +633,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             id = msgId,
                             isUser = false,
                             text = "",
-                            engineBadge = "AI 对话",
+                            engineBadge = "AI 记账",
                             isStreaming = true,
                             statusHint = "正在连接 AI…"
                         )
@@ -559,14 +690,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 captureSource = if (fromVoice) CaptureSource.VOICE else CaptureSource.AI_CHAT
                             )
                         }
-                        updateStreamingMessage(msgId) { cur ->
-                            cur.copy(
-                                text = response.reply,
-                                bills = drafts,
-                                isStreaming = false,
-                                statusHint = null
-                            )
-                        }
+                        val finalMsg = AssistantMessage(
+                            id = msgId,
+                            isUser = false,
+                            text = response.reply,
+                            bills = drafts,
+                            engineBadge = "AI 记账",
+                            isStreaming = false,
+                            statusHint = null
+                        )
+                        updateStreamingMessage(msgId) { finalMsg }
+                        persistMessageToSession(sessionId, finalMsg)
                         return@launch
                     } else {
                         val errMsg = aiResult.exceptionOrNull()?.message.orEmpty()
@@ -576,16 +710,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             allCats = allCats,
                             settings = currentSettings,
                             fallbackNotice = "AI 暂未响应（${errMsg.take(36)}），已自动切回离线语义解析："
-                        )
-                        // Replace empty streaming placeholder cleanly with offline fallback
+                        ).copy(id = msgId)
                         _assistantMessages.update { list ->
                             list.map { if (it.id == msgId) fallbackMsg else it }
                         }
+                        persistMessageToSession(sessionId, fallbackMsg)
                         return@launch
                     }
                 }
 
-                // Pure offline mode (works immediately without API key!)
+                // Pure offline bookkeeping mode
                 val offlineMsg = buildOfflineAssistantReply(
                     text = text,
                     fromVoice = fromVoice,
@@ -594,20 +728,753 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     fallbackNotice = null
                 )
                 _assistantMessages.update { it + offlineMsg }
+                persistMessageToSession(sessionId, offlineMsg)
             } catch (ce: CancellationException) {
                 val id = streamingMsgId
-                if (id != null) {
+                if (id != null && _activeSessionId.value == sessionId) {
+                    var kept: AssistantMessage? = null
                     _assistantMessages.update { list ->
                         list.mapNotNull { m ->
                             if (m.id != id) m
                             else if (m.text.isBlank()) null
-                            else m.copy(isStreaming = false, statusHint = null)
+                            else m.copy(isStreaming = false, statusHint = null).also { kept = it }
+                        }
+                    }
+                    kept?.let { partial ->
+                        withContext(NonCancellable) {
+                            runCatching { persistMessageToSession(sessionId, partial) }
                         }
                     }
                 }
                 throw ce
             } finally {
                 _isAssistantThinking.value = false
+            }
+        }
+    }
+
+    private suspend fun handleStewardTurn(
+        sessionId: String,
+        text: String,
+        fromVoice: Boolean,
+        historyBefore: List<AiChatTurn>,
+        allCats: List<CategoryEntity>,
+        settings: AppSettings,
+        useAi: Boolean,
+        onStreamingCreated: (String) -> Unit
+    ) {
+        val allTxs = repository.getAllTransactions()
+        val msgId = UUID.randomUUID().toString()
+
+        if (useAi) {
+            onStreamingCreated(msgId)
+            val expenseCats = allCats.filter { it.type == TransactionType.EXPENSE.name }.map { it.name }
+            val incomeCats = allCats.filter { it.type == TransactionType.INCOME.name }.map { it.name }
+            val transferCats = allCats.filter { it.type == TransactionType.TRANSFER.name }.map { it.name }
+            val detailedContext = buildDetailedStewardContext(allTxs)
+
+            _assistantMessages.update { list ->
+                list + AssistantMessage(
+                    id = msgId,
+                    isUser = false,
+                    text = "",
+                    engineBadge = "AI 小管家",
+                    isStreaming = true,
+                    statusHint = "小管家正在连接 AI…"
+                )
+            }
+
+            val aiResult = app.aiClient.streamStewardChat(
+                baseUrl = settings.aiBaseUrl,
+                apiKey = settings.aiApiKey,
+                model = settings.aiModel,
+                userMessage = text,
+                history = historyBefore,
+                expenseCategories = expenseCats,
+                incomeCategories = incomeCats,
+                transferCategories = transferCats,
+                detailedLedgerContext = detailedContext,
+                onReasoningActive = {
+                    updateStreamingMessage(msgId) { cur ->
+                        if (cur.text.isBlank()) cur.copy(statusHint = "小管家正在深度分析账本…") else cur
+                    }
+                },
+                onReplyUpdate = { visible ->
+                    updateStreamingMessage(msgId) { cur -> cur.copy(text = visible, statusHint = null) }
+                },
+                onParsingActions = {
+                    updateStreamingMessage(msgId) { cur -> cur.copy(statusHint = "正在生成审核操作卡片…") }
+                }
+            )
+
+            val response = aiResult.getOrNull()
+            if (response != null) {
+                val resolvedCards = materializeStewardActionCards(
+                    proposals = response.actions,
+                    allTxs = allTxs,
+                    allCats = allCats,
+                    settings = settings,
+                    fromVoice = fromVoice
+                )
+                val finalMsg = AssistantMessage(
+                    id = msgId,
+                    isUser = false,
+                    text = response.reply,
+                    actions = resolvedCards,
+                    engineBadge = "AI 小管家",
+                    isStreaming = false,
+                    statusHint = null
+                )
+                updateStreamingMessage(msgId) { finalMsg }
+                persistMessageToSession(sessionId, finalMsg)
+                return
+            }
+
+            // Graceful fallback to offline steward if AI fails
+            val errMsg = aiResult.exceptionOrNull()?.message.orEmpty()
+            val offlineSteward = buildOfflineStewardReply(
+                msgId = msgId,
+                text = text,
+                allTxs = allTxs,
+                allCats = allCats,
+                settings = settings,
+                fallbackNotice = "AI 暂未响应（${errMsg.take(36)}），已切回本地小管家："
+            )
+            updateStreamingMessage(msgId) { offlineSteward }
+            persistMessageToSession(sessionId, offlineSteward)
+            return
+        }
+
+        val offlineSteward = buildOfflineStewardReply(
+            msgId = msgId,
+            text = text,
+            allTxs = allTxs,
+            allCats = allCats,
+            settings = settings,
+            fallbackNotice = null
+        )
+        _assistantMessages.update { it + offlineSteward }
+        persistMessageToSession(sessionId, offlineSteward)
+    }
+
+    private suspend fun materializeStewardActionCards(
+        proposals: List<AiStewardActionProposal>,
+        allTxs: List<TransactionEntity>,
+        allCats: List<CategoryEntity>,
+        settings: AppSettings,
+        fromVoice: Boolean
+    ): List<AssistantActionCard> {
+        val txById = allTxs.associateBy { it.id }
+        val result = mutableListOf<AssistantActionCard>()
+
+        for (p in proposals) {
+            when (p.kind) {
+                StewardActionKind.EXPORT_BILLS -> {
+                    val scopeTxs = filterTransactionsForExport(
+                        allTxs = allTxs,
+                        scope = p.exportScope,
+                        categoryFilter = p.exportCategoryFilter,
+                        typeFilter = p.exportTypeFilter
+                    )
+                    val title = p.exportTitle.ifBlank { defaultExportTitle(p.exportScope, p.exportCategoryFilter) }
+                    val generated = withContext(Dispatchers.IO) {
+                        LedgerExportEngine.exportToCache(app, p.exportFormat, title, scopeTxs)
+                    }
+                    result += AssistantActionCard(
+                        kind = StewardActionKind.EXPORT_BILLS,
+                        summary = p.summary.ifBlank { "已生成 $title（${p.exportFormat.label}）" },
+                        status = AssistantActionStatus.EXECUTED,
+                        exportFormat = p.exportFormat,
+                        exportScope = p.exportScope,
+                        exportTitle = title,
+                        exportCategoryFilter = p.exportCategoryFilter,
+                        exportTypeFilter = p.exportTypeFilter,
+                        exportedFile = generated
+                    )
+                }
+
+                StewardActionKind.ADD_BILLS -> {
+                    if (p.billsToAdd.isEmpty()) continue
+                    val drafts = p.billsToAdd.map { item ->
+                        val cat = resolveCategory(
+                            desiredName = item.categoryName,
+                            type = item.type,
+                            merchant = item.merchant,
+                            note = item.note,
+                            amountCents = item.amountCents,
+                            allCats = allCats,
+                            settings = settings
+                        )
+                        AssistantBillDraft(
+                            amountCents = item.amountCents,
+                            type = item.type,
+                            categoryId = cat.id,
+                            categoryName = cat.name,
+                            merchant = item.merchant,
+                            channel = item.channel,
+                            note = item.note,
+                            timestamp = item.timestamp,
+                            captureSource = if (fromVoice) CaptureSource.VOICE else CaptureSource.AI_CHAT
+                        )
+                    }
+                    val card = AssistantActionCard(
+                        kind = StewardActionKind.ADD_BILLS,
+                        summary = p.summary.ifBlank { "新增 ${drafts.size} 笔账单" },
+                        billsToAdd = drafts
+                    )
+                    result += maybeAutoExecuteAction(card, allCats)
+                }
+
+                StewardActionKind.UPDATE_BILLS,
+                StewardActionKind.DELETE_BILLS,
+                StewardActionKind.PIN_BILLS -> {
+                    val matched = p.targetIds.mapNotNull { txById[it] }
+                    if (matched.isEmpty()) continue
+                    val previews = matched.map { tx ->
+                        StewardTargetPreview(
+                            id = tx.id,
+                            merchant = tx.merchant,
+                            categoryName = tx.categoryName,
+                            amountCents = tx.amountCents,
+                            type = TransactionType.fromName(tx.type),
+                            timestamp = tx.timestamp
+                        )
+                    }
+                    val card = AssistantActionCard(
+                        kind = p.kind,
+                        summary = p.summary,
+                        targets = previews,
+                        newCategoryName = p.newCategoryName,
+                        newMerchant = p.newMerchant,
+                        newNote = p.newNote,
+                        newType = p.newType,
+                        newAmountCents = p.newAmountCents,
+                        pinned = p.pinned
+                    )
+                    result += maybeAutoExecuteAction(card, allCats)
+                }
+            }
+        }
+        return result
+    }
+
+    private suspend fun maybeAutoExecuteAction(
+        card: AssistantActionCard,
+        allCats: List<CategoryEntity>
+    ): AssistantActionCard {
+        val allowAuto = _autoApproveSession.value
+        val isLargeBatchDelete = card.kind == StewardActionKind.DELETE_BILLS && card.targets.size > 3
+        if (!allowAuto || isLargeBatchDelete) return card
+
+        val undo = executeActionInDb(card, allCats) ?: return card
+        undoSnapshots[card.id] = undo
+        _assistantBanner.value = "本次对话已自动执行：${card.summary}"
+        return card.copy(
+            status = AssistantActionStatus.EXECUTED,
+            autoExecuted = true,
+            canUndo = true
+        )
+    }
+
+    fun approveStewardAction(
+        messageId: String,
+        actionId: String,
+        enableAutoApproveForSession: Boolean = false
+    ) {
+        val msg = _assistantMessages.value.firstOrNull { it.id == messageId } ?: return
+        val card = msg.actions.firstOrNull { it.id == actionId } ?: return
+        if (card.status != AssistantActionStatus.PENDING) return
+
+        if (enableAutoApproveForSession) {
+            _autoApproveSession.value = true
+        }
+        // Synchronous atomic lock against double-tap
+        updateActionCard(messageId, actionId) { it.copy(status = AssistantActionStatus.EXECUTED) }
+
+        viewModelScope.launch {
+            var affectedUndo: StewardUndoSnapshot? = null
+            runCatching {
+                val allCats = repository.getAllCategories()
+                affectedUndo = executeActionInDb(card, allCats)
+                if (affectedUndo != null) {
+                    undoSnapshots[actionId] = affectedUndo!!
+                }
+            }.onSuccess {
+                val wasNoOpMutation = affectedUndo == null && card.kind != StewardActionKind.EXPORT_BILLS
+                if (wasNoOpMutation) {
+                    updateActionCard(messageId, actionId) {
+                        it.copy(status = AssistantActionStatus.REJECTED, canUndo = false)
+                    }
+                    persistMessageById(messageId)
+                    _assistantBanner.value = "目标账单已不存在或已被手动移除"
+                } else {
+                    updateActionCard(messageId, actionId) {
+                        it.copy(status = AssistantActionStatus.EXECUTED, canUndo = undoSnapshots.containsKey(actionId))
+                    }
+                    persistMessageById(messageId)
+                    _assistantBanner.value = if (enableAutoApproveForSession) {
+                        "已执行，并开启本次对话自动允许（可随时撤销）"
+                    } else {
+                        "已批准执行：${card.summary}"
+                    }
+                }
+            }.onFailure { err ->
+                updateActionCard(messageId, actionId) { it.copy(status = AssistantActionStatus.PENDING) }
+                _assistantBanner.value = "执行失败：${err.message ?: "请重试"}"
+            }
+        }
+    }
+
+    fun rejectStewardAction(messageId: String, actionId: String) {
+        val msg = _assistantMessages.value.firstOrNull { it.id == messageId } ?: return
+        val card = msg.actions.firstOrNull { it.id == actionId } ?: return
+        if (card.status != AssistantActionStatus.PENDING) return
+        updateActionCard(messageId, actionId) { it.copy(status = AssistantActionStatus.REJECTED) }
+        persistMessageById(messageId)
+        _assistantBanner.value = "已取消该项操作"
+    }
+
+    fun undoStewardAction(messageId: String, actionId: String) {
+        val snapshot = undoSnapshots.remove(actionId) ?: run {
+            _assistantBanner.value = "该操作已超过撤销范围"
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                when (snapshot) {
+                    is StewardUndoSnapshot.RestoredDeleted -> {
+                        snapshot.previousRows.forEach { oldRow ->
+                            repository.insertTransaction(oldRow)
+                        }
+                    }
+
+                    is StewardUndoSnapshot.RevertedUpdated -> {
+                        snapshot.previousRows.forEach { oldRow ->
+                            repository.updateTransaction(oldRow, learnMerchant = false)
+                        }
+                    }
+
+                    is StewardUndoSnapshot.InsertedIds -> {
+                        snapshot.insertedIds.forEach { id ->
+                            repository.getTransactionById(id)?.let { repository.deleteTransaction(it) }
+                        }
+                    }
+                }
+            }.onSuccess {
+                updateActionCard(messageId, actionId) {
+                    it.copy(status = AssistantActionStatus.UNDONE, canUndo = false)
+                }
+                persistMessageById(messageId)
+                _assistantBanner.value = "已撤销刚才的账单操作"
+            }.onFailure { err ->
+                _assistantBanner.value = "撤销失败：${err.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    fun triggerQuickStewardExport(format: ExportFormat, scope: String = "CURRENT_MONTH") {
+        val label = when (scope) {
+            "ALL" -> "导出全部账单为 ${format.label}"
+            "LAST_MONTH" -> "导出上月账单为 ${format.label}"
+            else -> "导出本月账单为 ${format.label}"
+        }
+        sendAssistantMessage(label, fromVoice = false)
+    }
+
+    fun shareExportedFile(messageId: String, actionId: String, filePath: String, format: ExportFormat) {
+        viewModelScope.launch {
+            val readyPath = ensureExportFileAvailable(messageId, actionId, filePath)
+            if (readyPath == null) {
+                _assistantBanner.value = "导出文件生成失败，请重试"
+                return@launch
+            }
+            val ok = LedgerExportEngine.shareExportFile(app, readyPath, format)
+            if (!ok) _assistantBanner.value = "未找到可分享该文件的应用"
+        }
+    }
+
+    fun prepareExportFileForSave(
+        messageId: String,
+        actionId: String,
+        filePath: String,
+        fileName: String,
+        format: ExportFormat,
+        onReadyForDocumentPicker: (readyPath: String, readyFileName: String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val readyPath = ensureExportFileAvailable(messageId, actionId, filePath)
+            if (readyPath == null) {
+                _assistantBanner.value = "导出文件生成失败，请重试"
+                return@launch
+            }
+            if (format == ExportFormat.IMAGE) {
+                val ok = withContext(Dispatchers.IO) {
+                    LedgerExportEngine.savePngToGallery(app, readyPath, fileName)
+                }
+                _assistantBanner.value = if (ok) "账单长图已保存到相册 Pictures/HarvestBill" else "保存相册失败，可点「分享」发送"
+            } else {
+                onReadyForDocumentPicker(readyPath, File(readyPath).name.ifBlank { fileName })
+            }
+        }
+    }
+
+    private suspend fun ensureExportFileAvailable(
+        messageId: String,
+        actionId: String,
+        currentPath: String
+    ): String? {
+        if (currentPath.isNotBlank() && File(currentPath).exists()) return currentPath
+        val msg = _assistantMessages.value.firstOrNull { it.id == messageId } ?: return null
+        val card = msg.actions.firstOrNull { it.id == actionId } ?: return null
+        val allTxs = repository.getAllTransactions()
+        val scopeTxs = filterTransactionsForExport(
+            allTxs = allTxs,
+            scope = card.exportScope,
+            categoryFilter = card.exportCategoryFilter,
+            typeFilter = card.exportTypeFilter
+        )
+        val title = card.exportTitle.ifBlank { defaultExportTitle(card.exportScope, card.exportCategoryFilter) }
+        val regenerated = runCatching {
+            withContext(Dispatchers.IO) {
+                LedgerExportEngine.exportToCache(app, card.exportFormat, title, scopeTxs)
+            }
+        }.getOrNull() ?: return null
+        updateActionCard(messageId, actionId) { it.copy(exportedFile = regenerated) }
+        persistMessageById(messageId)
+        return regenerated.filePath
+    }
+
+    fun saveExportedFileToUri(filePath: String, targetUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val src = File(filePath)
+                if (!src.exists()) error("临时导出文件不存在，请重新导出")
+                app.contentResolver.openOutputStream(targetUri)?.use { out ->
+                    src.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("无法写入目标文件")
+            }.onSuccess {
+                _assistantBanner.value = "文件保存成功"
+            }.onFailure { err ->
+                _assistantBanner.value = "保存失败：${err.message}"
+            }
+        }
+    }
+
+    fun saveExportedPngToGallery(filePath: String, fileName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = LedgerExportEngine.savePngToGallery(app, filePath, fileName)
+            _assistantBanner.value = if (ok) "账单长图已保存到相册 Pictures/HarvestBill" else "保存相册失败，可点「分享」发送"
+        }
+    }
+
+    private suspend fun executeActionInDb(
+        card: AssistantActionCard,
+        allCats: List<CategoryEntity>
+    ): StewardUndoSnapshot? {
+        return when (card.kind) {
+            StewardActionKind.ADD_BILLS -> {
+                val inserted = mutableListOf<Long>()
+                card.billsToAdd.forEach { d ->
+                    val newId = repository.insertTransaction(
+                        TransactionEntity(
+                            amountCents = d.amountCents,
+                            type = d.type.name,
+                            categoryId = d.categoryId,
+                            categoryName = d.categoryName,
+                            merchant = d.merchant.ifBlank { d.categoryName },
+                            paymentChannel = d.channel.name,
+                            paymentMethod = "",
+                            note = d.note,
+                            timestamp = d.timestamp,
+                            captureSource = d.captureSource.name
+                        )
+                    )
+                    if (newId > 0L) inserted += newId
+                }
+                StewardUndoSnapshot.InsertedIds(inserted)
+            }
+
+            StewardActionKind.DELETE_BILLS -> {
+                val backup = mutableListOf<TransactionEntity>()
+                card.targets.forEach { t ->
+                    val existing = repository.getTransactionById(t.id) ?: return@forEach
+                    backup += existing
+                    repository.deleteTransaction(existing)
+                }
+                if (backup.isEmpty()) null else StewardUndoSnapshot.RestoredDeleted(backup)
+            }
+
+            StewardActionKind.UPDATE_BILLS -> {
+                val backup = mutableListOf<TransactionEntity>()
+                card.targets.forEach { t ->
+                    val existing = repository.getTransactionById(t.id) ?: return@forEach
+                    backup += existing
+                    val targetType = card.newType ?: TransactionType.fromName(existing.type)
+                    val resolvedCat = if (card.newCategoryName.isNotBlank()) {
+                        allCats.firstOrNull { it.type == targetType.name && it.name == card.newCategoryName }
+                            ?: allCats.firstOrNull { it.type == targetType.name && it.name.contains(card.newCategoryName) }
+                            ?: allCats.firstOrNull { it.name == card.newCategoryName }
+                    } else null
+                    val updated = existing.copy(
+                        type = targetType.name,
+                        categoryId = resolvedCat?.id ?: existing.categoryId,
+                        categoryName = resolvedCat?.name ?: existing.categoryName,
+                        merchant = card.newMerchant.ifBlank { existing.merchant },
+                        note = if (card.newNote.isNotBlank()) card.newNote else existing.note,
+                        amountCents = card.newAmountCents ?: existing.amountCents
+                    )
+                    repository.updateTransaction(updated, learnMerchant = resolvedCat != null)
+                }
+                if (backup.isEmpty()) null else StewardUndoSnapshot.RevertedUpdated(backup)
+            }
+
+            StewardActionKind.PIN_BILLS -> {
+                val backup = mutableListOf<TransactionEntity>()
+                card.targets.forEach { t ->
+                    val existing = repository.getTransactionById(t.id) ?: return@forEach
+                    backup += existing
+                    repository.setTransactionPinned(existing.id, card.pinned)
+                }
+                if (backup.isEmpty()) null else StewardUndoSnapshot.RevertedUpdated(backup)
+            }
+
+            StewardActionKind.EXPORT_BILLS -> null
+        }
+    }
+
+    private suspend fun buildOfflineStewardReply(
+        msgId: String,
+        text: String,
+        allTxs: List<TransactionEntity>,
+        allCats: List<CategoryEntity>,
+        settings: AppSettings,
+        fallbackNotice: String?
+    ): AssistantMessage {
+        // 1. Offline export intent ("导出Excel / 导出PDF / 导出图片 / 生成长图 / 导出CSV")
+        val wantsExport = text.contains("导出") || text.contains("生成") || text.contains("长图") ||
+            text.contains("报表") || text.contains("pdf", ignoreCase = true) ||
+            text.contains("excel", ignoreCase = true) || text.contains("xlsx", ignoreCase = true) ||
+            text.contains("csv", ignoreCase = true)
+        if (wantsExport) {
+            val format = when {
+                text.contains("pdf", ignoreCase = true) -> ExportFormat.PDF
+                text.contains("图") || text.contains("png", ignoreCase = true) -> ExportFormat.IMAGE
+                text.contains("csv", ignoreCase = true) -> ExportFormat.CSV
+                else -> ExportFormat.EXCEL
+            }
+            val scope = when {
+                text.contains("全部") || text.contains("所有") -> "ALL"
+                text.contains("上月") || text.contains("上个月") -> "LAST_MONTH"
+                else -> "CURRENT_MONTH"
+            }
+            val mentionedCat = allCats.firstOrNull { cat ->
+                text.contains(cat.name) || (cat.name.length >= 2 && text.contains(cat.name.take(2)))
+            }?.name.orEmpty()
+            val scopeTxs = filterTransactionsForExport(allTxs, scope, mentionedCat, "")
+            val title = defaultExportTitle(scope, mentionedCat)
+            val generated = withContext(Dispatchers.IO) {
+                LedgerExportEngine.exportToCache(app, format, title, scopeTxs)
+            }
+            val exportCard = AssistantActionCard(
+                kind = StewardActionKind.EXPORT_BILLS,
+                summary = "已离线生成「$title」（${format.label}，共 ${scopeTxs.size} 笔）",
+                status = AssistantActionStatus.EXECUTED,
+                exportFormat = format,
+                exportScope = scope,
+                exportTitle = title,
+                exportCategoryFilter = mentionedCat,
+                exportedFile = generated
+            )
+            val reply = buildString {
+                if (!fallbackNotice.isNullOrBlank()) append(fallbackNotice).append('\n')
+                append("已经为你离线生成「$title」的 ${format.label}（共 ${scopeTxs.size} 笔账单），可直接点击下方卡片保存或分享。")
+            }
+            return AssistantMessage(
+                id = msgId,
+                isUser = false,
+                text = reply,
+                actions = listOf(exportCard),
+                engineBadge = "本地小管家"
+            )
+        }
+
+        // 2. Offline duplicate detection ("查重" / "重复")
+        if (text.contains("重复") || text.contains("查重") || text.contains("整理")) {
+            val monthTxs = monthlyTransactions.value
+            val dupPairs = repository.findPotentialDuplicateTransactions(monthTxs)
+            if (dupPairs.isEmpty()) {
+                val reply = buildString {
+                    if (!fallbackNotice.isNullOrBlank()) append(fallbackNotice).append('\n')
+                    append("已巡检本月共 ${monthTxs.size} 笔账单，暂未发现 10 分钟内同金额同商户的疑似重复记录，账本很干净。")
+                }
+                return AssistantMessage(id = msgId, isUser = false, text = reply, engineBadge = "本地小管家")
+            }
+            val toDeletePreviews = dupPairs.map { (_, dup) ->
+                StewardTargetPreview(
+                    id = dup.id,
+                    merchant = dup.merchant,
+                    categoryName = dup.categoryName,
+                    amountCents = dup.amountCents,
+                    type = TransactionType.fromName(dup.type),
+                    timestamp = dup.timestamp
+                )
+            }
+            val delCard = AssistantActionCard(
+                kind = StewardActionKind.DELETE_BILLS,
+                summary = "清理 ${toDeletePreviews.size} 笔疑似重复账单（保留较早记录）",
+                targets = toDeletePreviews
+            )
+            val reply = buildString {
+                if (!fallbackNotice.isNullOrBlank()) append(fallbackNotice).append('\n')
+                append("巡检发现 ${dupPairs.size} 组疑似重复账单，已为你列出待清理的重复项，请仔细核对后再决定是否批准删除：")
+            }
+            return AssistantMessage(
+                id = msgId,
+                isUser = false,
+                text = reply,
+                actions = listOf(delCard),
+                engineBadge = "本地小管家"
+            )
+        }
+
+        // 3. Fallback to rich offline stats/Q&A
+        return buildOfflineAssistantReply(
+            text = text,
+            fromVoice = false,
+            allCats = allCats,
+            settings = settings,
+            fallbackNotice = fallbackNotice
+        ).copy(id = msgId, engineBadge = "本地小管家")
+    }
+
+    private fun filterTransactionsForExport(
+        allTxs: List<TransactionEntity>,
+        scope: String,
+        categoryFilter: String,
+        typeFilter: String
+    ): List<TransactionEntity> {
+        val base = when (scope) {
+            "ALL" -> allTxs
+            "LAST_MONTH" -> {
+                val (s, e) = monthRangeMillis(_selectedMonth.value.minusMonths(1))
+                allTxs.filter { it.timestamp in s until e }
+            }
+            else -> {
+                val (s, e) = monthRangeMillis(_selectedMonth.value)
+                allTxs.filter { it.timestamp in s until e }
+            }
+        }
+        return base.filter { tx ->
+            val catOk = categoryFilter.isBlank() || tx.categoryName.contains(categoryFilter)
+            val typeOk = typeFilter.isBlank() || tx.type.equals(typeFilter, ignoreCase = true)
+            catOk && typeOk
+        }
+    }
+
+    private fun defaultExportTitle(scope: String, categoryFilter: String): String {
+        val ym = when (scope) {
+            "LAST_MONTH" -> _selectedMonth.value.minusMonths(1)
+            else -> _selectedMonth.value
+        }
+        val base = when (scope) {
+            "ALL" -> "全部账单"
+            else -> "${ym.year}年${ym.monthValue}月账单"
+        }
+        return if (categoryFilter.isNotBlank()) "${base}_${categoryFilter}" else base
+    }
+
+    private fun buildDetailedStewardContext(allTxs: List<TransactionEntity>): String {
+        val ym = _selectedMonth.value
+        val (s, e) = monthRangeMillis(ym)
+        val monthTxs = allTxs.filter { it.timestamp in s until e }
+        val expense = monthTxs.filter { it.type == TransactionType.EXPENSE.name }.sumOf { it.amountCents }
+        val income = monthTxs.filter { it.type == TransactionType.INCOME.name }.sumOf { it.amountCents }
+        val other = monthTxs.filter { it.type == TransactionType.TRANSFER.name }.sumOf { it.amountCents }
+        val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
+
+        val topCats = monthTxs
+            .filter { it.type == TransactionType.EXPENSE.name }
+            .groupBy { it.categoryName }
+            .mapValues { (_, list) -> list.sumOf { it.amountCents } }
+            .entries
+            .sortedByDescending { it.value }
+            .take(6)
+            .joinToString("，") { "${it.key} ¥${MoneyFormat.centsToYuanString(it.value)}" }
+
+        val targetList = if (monthTxs.isNotEmpty()) monthTxs.take(50) else allTxs.take(40)
+        return buildString {
+            append("当前查看月份：${ym.year}年${ym.monthValue}月（共 ${monthTxs.size} 笔，全库共 ${allTxs.size} 笔）\n")
+            append("本月支出 ¥${MoneyFormat.centsToYuanString(expense)}，收入 ¥${MoneyFormat.centsToYuanString(income)}，其他 ¥${MoneyFormat.centsToYuanString(other)}，结余 ¥${MoneyFormat.centsToYuanString(income - expense)}\n")
+            if (topCats.isNotBlank()) append("主要支出分类：$topCats\n")
+            append("账单流水（格式：[#id] 时间 类型 商户(分类) 金额 渠道 备注）：\n")
+            targetList.forEach { tx ->
+                val t = TransactionType.fromName(tx.type).label
+                val c = PaymentChannel.fromName(tx.paymentChannel).shortLabel
+                val pinTag = if (tx.isPinned) "[置顶]" else ""
+                val noteTag = if (tx.note.isNotBlank() && tx.note != tx.merchant) " 备注:${tx.note.take(16)}" else ""
+                append("[#${tx.id}] ${fmt.format(Date(tx.timestamp))} $t ${tx.merchant}(${tx.categoryName}) ¥${MoneyFormat.centsToYuanString(tx.amountCents)} $c$pinTag$noteTag\n")
+            }
+        }
+    }
+
+    private suspend fun ensureSessionAndPersist(
+        sessionId: String,
+        mode: AiAssistantMode,
+        msg: AssistantMessage
+    ) {
+        val existing = repository.getChatSession(sessionId)
+        val now = System.currentTimeMillis()
+        if (existing == null) {
+            val autoTitle = msg.text.replace("\n", " ").trim().take(18).ifBlank { mode.label }
+            repository.upsertChatSession(
+                AiChatSessionEntity(
+                    id = sessionId,
+                    mode = mode.name,
+                    title = autoTitle,
+                    createdAt = now,
+                    updatedAt = now,
+                    messageCount = 1
+                )
+            )
+        }
+        persistMessageToSession(sessionId, msg)
+    }
+
+    private suspend fun persistMessageToSession(sessionId: String, msg: AssistantMessage) {
+        val existing = repository.getChatSession(sessionId) ?: return
+        val payload = AssistantPayloadCodec.encode(msg.bills, msg.actions)
+        repository.upsertChatMessage(
+            AiChatMessageEntity(
+                id = msg.id,
+                sessionId = sessionId,
+                isUser = msg.isUser,
+                text = msg.text,
+                engineBadge = msg.engineBadge.orEmpty(),
+                payloadJson = payload,
+                timestamp = msg.timestamp
+            )
+        )
+        val title = existing.title.ifBlank { msg.text.take(18) }
+        val count = _assistantMessages.value.size.coerceAtLeast(existing.messageCount)
+        repository.updateChatSessionMeta(sessionId, title, count)
+    }
+
+    private fun persistMessageById(messageId: String) {
+        val sid = _activeSessionId.value ?: return
+        val msg = _assistantMessages.value.firstOrNull { it.id == messageId } ?: return
+        viewModelScope.launch { persistMessageToSession(sid, msg) }
+    }
+
+    private fun updateActionCard(
+        messageId: String,
+        actionId: String,
+        transform: (AssistantActionCard) -> AssistantActionCard
+    ) {
+        _assistantMessages.update { list ->
+            list.map { m ->
+                if (m.id != messageId) m else m.copy(
+                    actions = m.actions.map { a -> if (a.id == actionId) transform(a) else a }
+                )
             }
         }
     }
@@ -643,6 +1510,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }.onSuccess {
+                persistMessageById(messageId)
                 _assistantBanner.value = "已入账：${draft.merchant} ¥${MoneyFormat.centsToYuanString(draft.amountCents)}"
             }.onFailure { err ->
                 markDraftsSaved(messageId, setOf(draftId), saved = false)
@@ -679,6 +1547,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }.onSuccess {
+                persistMessageById(messageId)
                 _assistantBanner.value = "已批量入账 ${unsaved.size} 笔账单"
             }.onFailure { err ->
                 markDraftsSaved(messageId, targetIds, saved = false)
@@ -750,6 +1619,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }.onSuccess {
+                persistMessageById(messageId)
                 _assistantBanner.value = "已核对并入账：$cleanMerchant ¥${MoneyFormat.centsToYuanString(amountCents)}"
             }.onFailure { err ->
                 markDraftsSaved(messageId, setOf(draftId), saved = false)

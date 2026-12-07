@@ -45,7 +45,6 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
-import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Card
@@ -124,7 +123,8 @@ fun LedgerScreen(
     viewModel: MainViewModel,
     onNavigateToTab: (Int) -> Unit = {},
     onOpenQuickAdd: () -> Unit = {},
-    onOpenVoiceAi: () -> Unit = {}
+    onOpenVoiceAi: () -> Unit = {},
+    showHeaderAiShortcut: Boolean = false
 ) {
     val selectedMonth by viewModel.selectedMonth.collectAsState()
     val summary by viewModel.monthlySummary.collectAsState()
@@ -244,6 +244,26 @@ fun LedgerScreen(
                         }
                     }
 
+                    if (showHeaderAiShortcut) {
+                        Surface(
+                            shape = CircleShape,
+                            color = GlassPrimarySoft,
+                            border = BorderStroke(1.dp, GlassPrimary.copy(alpha = 0.25f)),
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clickable(onClick = onOpenVoiceAi)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Rounded.AutoAwesome,
+                                    contentDescription = "AI 助手",
+                                    modifier = Modifier.size(17.dp),
+                                    tint = GlassPrimary
+                                )
+                            }
+                        }
+                    }
+
                     Surface(
                         shape = CircleShape,
                         color = GlassCardBg,
@@ -294,8 +314,8 @@ fun LedgerScreen(
             )
         }
 
-        // Clean Dual Action Strip: Offline Screenshot OCR + Voice/AI Bookkeeping
-        // (Bottom center '+' orb handles manual keypad on tap & instant voice dictation on long-press)
+        // Clean Dual Action Strip: Offline Screenshot OCR + Manual Quick Record
+        // (In-app draggable AI Floating Orb handles Bookkeeping & Steward modes from any tab!)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -333,17 +353,17 @@ fun LedgerScreen(
                     shadowElevation = 4.dp,
                     modifier = Modifier
                         .weight(1f)
-                        .clickable(onClick = onOpenVoiceAi)
+                        .clickable(onClick = onOpenQuickAdd)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
-                        Icon(Icons.Rounded.Mic, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(5.dp))
                         Text(
-                            text = "语音 / AI 记账",
+                            text = "快速记一笔",
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
                             color = Color.White,

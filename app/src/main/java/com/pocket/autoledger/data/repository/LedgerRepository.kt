@@ -1,5 +1,8 @@
 package com.pocket.autoledger.data.repository
 
+import com.pocket.autoledger.data.db.AiAssistantMode
+import com.pocket.autoledger.data.db.AiChatMessageEntity
+import com.pocket.autoledger.data.db.AiChatSessionEntity
 import com.pocket.autoledger.data.db.AutoLedgerDatabase
 import com.pocket.autoledger.data.db.CaptureLogEntity
 import com.pocket.autoledger.data.db.CategoryEntity
@@ -25,6 +28,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     private val transactionDao = db.transactionDao()
     private val ruleDao = db.merchantRuleDao()
     private val logDao = db.captureLogDao()
+    private val chatDao = db.aiChatDao()
 
     suspend fun ensureInitialized() {
         AutoLedgerDatabase.ensureSeeded(db)
@@ -47,6 +51,60 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     fun observeRules(): Flow<List<MerchantRuleEntity>> = ruleDao.observeAll()
 
     fun observeCaptureLogs(): Flow<List<CaptureLogEntity>> = logDao.observeRecent()
+
+    fun observeChatSessions(): Flow<List<AiChatSessionEntity>> = chatDao.observeSessions()
+
+    suspend fun getChatSession(sessionId: String): AiChatSessionEntity? = chatDao.getSession(sessionId)
+
+    suspend fun getChatMessages(sessionId: String): List<AiChatMessageEntity> =
+        chatDao.getMessagesForSession(sessionId)
+
+    suspend fun upsertChatSession(session: AiChatSessionEntity) = chatDao.upsertSession(session)
+
+    suspend fun upsertChatMessage(message: AiChatMessageEntity) = chatDao.upsertMessage(message)
+
+    suspend fun updateChatSessionMode(sessionId: String, mode: AiAssistantMode) =
+        chatDao.updateSessionMode(sessionId, mode.name, System.currentTimeMillis())
+
+    suspend fun updateChatSessionMeta(sessionId: String, title: String, messageCount: Int) =
+        chatDao.updateSessionMeta(sessionId, title, System.currentTimeMillis(), messageCount)
+
+    suspend fun deleteChatSession(sessionId: String) = chatDao.deleteSession(sessionId)
+
+    suspend fun deleteAllChatSessions() = chatDao.deleteAllSessions()
+
+    suspend fun getAllTransactions(): List<TransactionEntity> = transactionDao.getAll()
+
+    suspend fun findPotentialDuplicateTransactions(
+        transactions: List<TransactionEntity>,
+        windowMs: Long = 10 * 60_000L
+    ): List<Pair<TransactionEntity, TransactionEntity>> {
+        val sorted = transactions.sortedByDescending { it.timestamp }
+        val pairs = mutableListOf<Pair<TransactionEntity, TransactionEntity>>()
+        val seenIds = mutableSetOf<Long>()
+        for (i in sorted.indices) {
+            val a = sorted[i]
+            if (a.id in seenIds) continue
+            for (j in (i + 1) until sorted.size) {
+                val b = sorted[j]
+                if (a.timestamp - b.timestamp > windowMs) break
+                if (b.id in seenIds) continue
+                val sameAmountAndType = a.amountCents == b.amountCents && a.type == b.type
+                val normA = normalizeMerchant(a.merchant)
+                val normB = normalizeMerchant(b.merchant)
+                val similarMerchant = normA == normB ||
+                    (normA.length >= 2 && normB.contains(normA)) ||
+                    (normB.length >= 2 && normA.contains(normB))
+                if (sameAmountAndType && similarMerchant) {
+                    pairs += a to b
+                    seenIds += a.id
+                    seenIds += b.id
+                    break
+                }
+            }
+        }
+        return pairs
+    }
 
     suspend fun getAllCategories(): List<CategoryEntity> {
         ensureInitialized()

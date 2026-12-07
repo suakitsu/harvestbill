@@ -45,14 +45,16 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -102,9 +104,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.pocket.autoledger.data.db.AiAssistantMode
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.export.ExportFormat
 import com.pocket.autoledger.ui.AssistantBillDraft
 import com.pocket.autoledger.ui.AssistantMessage
 import com.pocket.autoledger.ui.MainViewModel
@@ -148,7 +152,11 @@ fun AiVoiceAssistantSheet(
     val inputFocusRequester = remember { FocusRequester() }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+    val mode by viewModel.assistantMode.collectAsState()
     val messages by viewModel.assistantMessages.collectAsState()
+    val sessions by viewModel.assistantSessions.collectAsState()
+    val activeSessionId by viewModel.activeSessionId.collectAsState()
+    val autoApproveSession by viewModel.autoApproveSession.collectAsState()
     val isThinking by viewModel.isAssistantThinking.collectAsState()
     val assistantBanner by viewModel.assistantBanner.collectAsState()
     val settings by viewModel.settings.collectAsState()
@@ -157,6 +165,20 @@ fun AiVoiceAssistantSheet(
     val aiConfigured = settings.aiEnabled && settings.aiApiKey.isNotBlank()
     val categoryMap = remember(categories) { categories.associateBy { it.id } }
     val dateFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.CHINA) }
+
+    var showHistory by remember { mutableStateOf(false) }
+    var pendingSaveFilePath by remember { mutableStateOf<String?>(null) }
+
+    // SAF document saver for Excel / PDF / CSV exports
+    val exportDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val path = pendingSaveFilePath
+        pendingSaveFilePath = null
+        if (uri != null && !path.isNullOrBlank()) {
+            viewModel.saveExportedFileToUri(path, uri)
+        }
+    }
 
     // TextFieldValue lets streaming voice text flow directly inside the input box with cursor at end
     var inputValue by remember { mutableStateOf(TextFieldValue("")) }
@@ -193,7 +215,6 @@ fun AiVoiceAssistantSheet(
             onStateChanged = { st -> voiceState = st },
             onRmsChanged = { rmsLevel = it },
             onLiveTextChanged = { liveSpoken ->
-                // Stream recognized words directly into the input box in real time (WeChat/QQ style)!
                 val merged = mergeWithPrefix(textBeforeHold, liveSpoken)
                 inputValue = TextFieldValue(text = merged, selection = TextRange(merged.length))
                 if (liveSpoken.isNotBlank()) {
@@ -232,24 +253,22 @@ fun AiVoiceAssistantSheet(
         if (granted) {
             voiceStatusTip = "麦克风已授权，现在可以按住左下角麦克风说话、松开停止"
         } else {
-            focusInputForImeVoice("未授予麦克风权限，你仍可直接用输入法语音或打字记账")
+            focusInputForImeVoice("未授予麦克风权限，你仍可直接用输入法语音或打字")
         }
     }
 
-    // Auto-clear inline confirmation banner inside the sheet after 2.4s
     LaunchedEffect(assistantBanner) {
         if (!assistantBanner.isNullOrBlank()) {
-            delay(2400L)
+            delay(2600L)
             viewModel.consumeAssistantBanner()
         }
     }
 
-    // Smooth auto-scroll on new messages AND live streaming token updates
     val lastMsg = messages.lastOrNull()
     val lastMsgLen = lastMsg?.text?.length ?: 0
-    val lastMsgBills = lastMsg?.bills?.size ?: 0
-    LaunchedEffect(messages.size, lastMsgLen, lastMsgBills) {
-        if (messages.isNotEmpty()) {
+    val lastMsgCards = (lastMsg?.bills?.size ?: 0) + (lastMsg?.actions?.size ?: 0)
+    LaunchedEffect(messages.size, lastMsgLen, lastMsgCards, showHistory) {
+        if (!showHistory && messages.isNotEmpty()) {
             val lastIdx = (messages.size - 1).coerceAtLeast(0)
             runCatching { listState.scrollToItem(index = lastIdx, scrollOffset = 10_000) }
         }
@@ -264,6 +283,7 @@ fun AiVoiceAssistantSheet(
         textBeforeHold = ""
         usedVoiceForInput = false
         voiceStatusTip = null
+        showHistory = false
         viewModel.sendAssistantMessage(text, fromVoice = fromVoice)
     }
 
@@ -272,7 +292,7 @@ fun AiVoiceAssistantSheet(
     val latestInputText by rememberUpdatedState(inputValue.text)
 
     val cancelDragThresholdPx = with(density) { 64.dp.toPx() }
-    val maxSheetHeightDp = (config.screenHeightDp * 0.86f).coerceIn(420f, 780f).dp
+    val maxSheetHeightDp = (config.screenHeightDp * 0.88f).coerceIn(440f, 800f).dp
 
     ModalBottomSheet(
         onDismissRequest = {
@@ -294,15 +314,15 @@ fun AiVoiceAssistantSheet(
         ) {
             Column(
                 modifier = Modifier
-                    .widthIn(max = 600.dp)
+                    .widthIn(max = 620.dp)
                     .fillMaxWidth()
-                    .heightIn(min = 380.dp, max = maxSheetHeightDp)
+                    .heightIn(min = 400.dp, max = maxSheetHeightDp)
             ) {
                 // Sheet Handle
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 10.dp, bottom = 6.dp),
+                        .padding(top = 10.dp, bottom = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
@@ -314,16 +334,17 @@ fun AiVoiceAssistantSheet(
                     )
                 }
 
-                // Header
+                // Top Header: Brand Icon + Dual-Mode Segmented Control + History / New Chat / Close
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(34.dp)
                             .clip(CircleShape)
                             .background(Brush.linearGradient(listOf(GlassAccent, GlassPrimary))),
                         contentAlignment = Alignment.Center
@@ -332,81 +353,59 @@ fun AiVoiceAssistantSheet(
                             imageVector = Icons.Rounded.AutoAwesome,
                             contentDescription = null,
                             tint = Color.White,
-                            modifier = Modifier.size(19.dp)
+                            modifier = Modifier.size(18.dp)
                         )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "语音与 AI 记账助手",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = InkPrimary,
-                            maxLines = 1
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (aiConfigured) GlassPrimarySoft else Color(0xFFF1F5F9),
-                            border = BorderStroke(
-                                0.8.dp,
-                                if (aiConfigured) GlassPrimary.copy(alpha = 0.25f) else GlassStrokeSoft
-                            ),
-                            modifier = Modifier
-                                .padding(top = 2.dp)
-                                .clickable {
-                                    voiceHelper.cancel()
-                                    onDismiss()
-                                    onOpenAiSettings()
-                                }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (aiConfigured) IncomeGreen else InkSecondary)
-                                )
-                                Text(
-                                    text = if (aiConfigured) "AI 流式对话 · ${settings.aiModel}" else "离线语音解析 · 去配AI",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (aiConfigured) GlassPrimary else InkSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Icon(
-                                    imageVector = Icons.Rounded.Settings,
-                                    contentDescription = null,
-                                    tint = if (aiConfigured) GlassPrimary else InkSecondary,
-                                    modifier = Modifier.size(11.dp)
-                                )
-                            }
-                        }
                     }
 
-                    if (messages.isNotEmpty()) {
-                        IconButton(
-                            onClick = { viewModel.clearAssistantChat() },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteSweep,
-                                contentDescription = "清空对话",
-                                tint = InkSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
+                    GlassSegmentedControl(
+                        items = AiAssistantMode.entries,
+                        selectedItem = mode,
+                        labelProvider = { it.label },
+                        activeColorProvider = { m ->
+                            if (m == AiAssistantMode.STEWARD) IncomeGreen else GlassPrimary
+                        },
+                        onSelect = { targetMode ->
+                            showHistory = false
+                            viewModel.setAssistantMode(targetMode)
+                        },
+                        height = 34.dp,
+                        containerColor = GlassCardSolid,
+                        borderColor = GlassStrokeSoft,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    IconButton(
+                        onClick = { showHistory = !showHistory },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = "历史对话",
+                            tint = if (showHistory) GlassPrimary else InkSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            showHistory = false
+                            viewModel.startNewAssistantSession(mode)
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "新建对话",
+                            tint = InkSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                     IconButton(
                         onClick = {
                             voiceHelper.cancel()
                             onDismiss()
                         },
-                        modifier = Modifier.size(34.dp)
+                        modifier = Modifier.size(32.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -417,9 +416,106 @@ fun AiVoiceAssistantSheet(
                     }
                 }
 
+                // Sub-header status strip: AI Engine Pill + Session Auto-Approve Toggle (in Steward Mode)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (aiConfigured) GlassPrimarySoft else Color(0xFFF1F5F9),
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (aiConfigured) GlassPrimary.copy(alpha = 0.25f) else GlassStrokeSoft
+                        ),
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .clickable {
+                                voiceHelper.cancel()
+                                onDismiss()
+                                onOpenAiSettings()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (aiConfigured) IncomeGreen else InkSecondary)
+                            )
+                            Text(
+                                text = if (aiConfigured) "AI 流式 · ${settings.aiModel}" else "离线模式 · 去配AI",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (aiConfigured) GlassPrimary else InkSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = null,
+                                tint = if (aiConfigured) GlassPrimary else InkSecondary,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.weight(0.001f))
+
+                    if (mode == AiAssistantMode.STEWARD) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (autoApproveSession) Color(0xFFECFDF5) else Color(0xFFF8FAFC),
+                            border = BorderStroke(
+                                0.8.dp,
+                                if (autoApproveSession) IncomeGreen.copy(alpha = 0.45f) else GlassStrokeSoft
+                            ),
+                            modifier = Modifier.clickable {
+                                viewModel.setAutoApproveSession(!autoApproveSession)
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Shield,
+                                    contentDescription = null,
+                                    tint = if (autoApproveSession) IncomeGreen else InkSecondary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = if (autoApproveSession) "本次对话全部允许：开" else "操作需二次审核",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (autoApproveSession) Color(0xFF047857) else InkSecondary,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    } else if (sessions.isNotEmpty()) {
+                        Text(
+                            text = "已保存 ${sessions.size} 段历史对话",
+                            fontSize = 10.sp,
+                            color = InkSecondary,
+                            modifier = Modifier.clickable { showHistory = true }
+                        )
+                    }
+                }
+
                 HorizontalDivider(color = GlassStrokeSoft)
 
-                // Inline confirmation feedback pill (visible directly inside sheet)
+                // Inline confirmation banner
                 AnimatedVisibility(
                     visible = !assistantBanner.isNullOrBlank(),
                     enter = expandVertically(tween(180, easing = AssistantSmoothEasing)) + fadeIn(tween(160)),
@@ -447,338 +543,387 @@ fun AiVoiceAssistantSheet(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = Color(0xFF047857),
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                // Chat stream
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    if (messages.isEmpty()) {
-                        item(key = "welcome_card") {
-                            AssistantWelcomeCard(
-                                aiConfigured = aiConfigured,
-                                onSampleClick = { sample ->
-                                    viewModel.sendAssistantMessage(sample, fromVoice = false)
-                                },
-                                onOpenAiSettings = {
-                                    voiceHelper.cancel()
-                                    onDismiss()
-                                    onOpenAiSettings()
-                                }
-                            )
-                        }
-                    }
-
-                    items(messages, key = { it.id }) { msg ->
-                        AssistantMessageBubble(
-                            message = msg,
-                            categoryMap = categoryMap,
-                            dateFmt = dateFmt,
-                            onConfirmOne = { draftId ->
-                                viewModel.confirmAssistantBillDraft(msg.id, draftId)
-                            },
-                            onConfirmAll = {
-                                viewModel.confirmAllAssistantBillDrafts(msg.id)
-                            },
-                            onDismissOne = { draftId ->
-                                viewModel.dismissAssistantBillDraft(msg.id, draftId)
-                            },
-                            onEditOne = { draft ->
-                                voiceHelper.cancel()
-                                onEditDraft(msg.id, draft)
-                            }
-                        )
-                    }
-                }
-
-                // Compact live hold-to-speak waveform pill (text streams directly INSIDE the input box!)
-                val showHoldBar = isFingerHolding ||
-                    voiceState == VoiceListenState.LISTENING ||
-                    voiceState == VoiceListenState.FINALIZING
-                AnimatedVisibility(
-                    visible = showHoldBar,
-                    enter = expandVertically(tween(160, easing = AssistantSmoothEasing)) + fadeIn(tween(140)),
-                    exit = shrinkVertically(tween(150, easing = AssistantSmoothEasing)) + fadeOut(tween(120))
-                ) {
-                    HoldVoiceIndicatorPill(
-                        voiceState = voiceState,
-                        isSlideUpCancel = isSlideUpCancel,
-                        rmsLevelProvider = { rmsLevel }
+                if (showHistory) {
+                    AiHistoryPanel(
+                        sessions = sessions,
+                        activeSessionId = activeSessionId,
+                        onSelectSession = { sid ->
+                            viewModel.loadAssistantSession(sid)
+                            showHistory = false
+                        },
+                        onDeleteSession = { sid -> viewModel.deleteAssistantSession(sid) },
+                        onClearAll = { viewModel.clearAllAssistantSessions() },
+                        onNewChat = {
+                            viewModel.startNewAssistantSession(mode)
+                            showHistory = false
+                        },
+                        onBack = { showHistory = false },
+                        modifier = Modifier.weight(1f)
                     )
-                }
-
-                // Inline status tip (with 1-tap system speech engine authorization shortcut when needed)
-                AnimatedVisibility(visible = !voiceStatusTip.isNullOrBlank()) {
-                    Row(
+                } else {
+                    // Chat Stream
+                    LazyColumn(
+                        state = listState,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 4.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(GlassPrimarySoft.copy(alpha = 0.78f))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(
-                            text = voiceStatusTip.orEmpty(),
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp,
-                            color = InkPrimary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (!rejectedEnginePackage.isNullOrBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = GlassPrimary,
-                                modifier = Modifier.clickable {
-                                    systemSpeechUnavailable = false
-                                    HyperOsHelper.openSpeechEngineSettings(context, rejectedEnginePackage)
+                        if (messages.isEmpty()) {
+                            item(key = "welcome_${mode.name}") {
+                                if (mode == AiAssistantMode.STEWARD) {
+                                    StewardWelcomeCard(
+                                        aiConfigured = aiConfigured,
+                                        onSampleClick = { sample ->
+                                            viewModel.sendAssistantMessage(sample, fromVoice = false)
+                                        },
+                                        onQuickExport = { fmt ->
+                                            viewModel.triggerQuickStewardExport(fmt)
+                                        },
+                                        onOpenAiSettings = {
+                                            voiceHelper.cancel()
+                                            onDismiss()
+                                            onOpenAiSettings()
+                                        }
+                                    )
+                                } else {
+                                    BookkeepingWelcomeCard(
+                                        aiConfigured = aiConfigured,
+                                        onSampleClick = { sample ->
+                                            viewModel.sendAssistantMessage(sample, fromVoice = false)
+                                        },
+                                        onOpenAiSettings = {
+                                            voiceHelper.cancel()
+                                            onDismiss()
+                                            onOpenAiSettings()
+                                        }
+                                    )
                                 }
-                            ) {
-                                Text(
-                                    text = "去授权引擎",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                                )
                             }
                         }
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭提示",
-                            tint = InkSecondary,
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable { voiceStatusTip = null }
+
+                        items(messages, key = { it.id }) { msg ->
+                            AssistantMessageBubble(
+                                message = msg,
+                                categoryMap = categoryMap,
+                                dateFmt = dateFmt,
+                                onConfirmOne = { draftId -> viewModel.confirmAssistantBillDraft(msg.id, draftId) },
+                                onConfirmAll = { viewModel.confirmAllAssistantBillDrafts(msg.id) },
+                                onDismissOne = { draftId -> viewModel.dismissAssistantBillDraft(msg.id, draftId) },
+                                onEditOne = { draft ->
+                                    voiceHelper.cancel()
+                                    onEditDraft(msg.id, draft)
+                                },
+                                onApproveAction = { actionId ->
+                                    viewModel.approveStewardAction(msg.id, actionId, enableAutoApproveForSession = false)
+                                },
+                                onApproveActionAndAllowAll = { actionId ->
+                                    viewModel.approveStewardAction(msg.id, actionId, enableAutoApproveForSession = true)
+                                },
+                                onRejectAction = { actionId -> viewModel.rejectStewardAction(msg.id, actionId) },
+                                onUndoAction = { actionId -> viewModel.undoStewardAction(msg.id, actionId) },
+                                onSaveExport = { actionId, filePath, fileName, format ->
+                                    viewModel.prepareExportFileForSave(
+                                        messageId = msg.id,
+                                        actionId = actionId,
+                                        filePath = filePath,
+                                        fileName = fileName,
+                                        format = format,
+                                        onReadyForDocumentPicker = { readyPath, readyName ->
+                                            pendingSaveFilePath = readyPath
+                                            exportDocumentLauncher.launch(readyName)
+                                        }
+                                    )
+                                },
+                                onShareExport = { actionId, filePath, format ->
+                                    viewModel.shareExportedFile(msg.id, actionId, filePath, format)
+                                }
+                            )
+                        }
+                    }
+
+                    // Compact live hold-to-speak waveform pill (text streams directly INSIDE the input box!)
+                    val showHoldBar = isFingerHolding ||
+                        voiceState == VoiceListenState.LISTENING ||
+                        voiceState == VoiceListenState.FINALIZING
+                    AnimatedVisibility(
+                        visible = showHoldBar,
+                        enter = expandVertically(tween(160, easing = AssistantSmoothEasing)) + fadeIn(tween(140)),
+                        exit = shrinkVertically(tween(150, easing = AssistantSmoothEasing)) + fadeOut(tween(120))
+                    ) {
+                        HoldVoiceIndicatorPill(
+                            voiceState = voiceState,
+                            isSlideUpCancel = isSlideUpCancel,
+                            rmsLevelProvider = { rmsLevel }
                         )
                     }
-                }
 
-                // Bottom Hold-to-Speak Mic + Streaming Multi-line Input Box + Send/Stop Button
-                val isVoiceStreamingIntoBox = isFingerHolding ||
-                    voiceState == VoiceListenState.LISTENING ||
-                    voiceState == VoiceListenState.FINALIZING
-
-                val micScale by animateFloatAsState(
-                    targetValue = if (isFingerHolding) 1.12f else 1f,
-                    animationSpec = tween(150, easing = AssistantSmoothEasing),
-                    label = "holdMicScale"
-                )
-
-                Surface(
-                    color = GlassCardSolid,
-                    border = BorderStroke(0.8.dp, GlassCardBorder),
-                    shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        // Hold-to-Speak Mic Button (press & hold -> unlimited live stream into input box, release -> stop, slide up -> cancel)
-                        Box(
+                    // Inline status tip (with 1-tap system speech engine authorization shortcut)
+                    AnimatedVisibility(visible = !voiceStatusTip.isNullOrBlank()) {
+                        Row(
                             modifier = Modifier
-                                .padding(bottom = 4.dp)
-                                .size(44.dp)
-                                .graphicsLayer {
-                                    scaleX = micScale
-                                    scaleY = micScale
-                                }
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isThinking -> Brush.linearGradient(listOf(GlassStrokeSoft, GlassStrokeSoft))
-                                        isSlideUpCancel -> Brush.linearGradient(listOf(ExpenseRed, Color(0xFFDC2626)))
-                                        isFingerHolding || voiceState == VoiceListenState.LISTENING ->
-                                            Brush.linearGradient(listOf(Color(0xFF1D4ED8), GlassPrimary))
-                                        else -> Brush.linearGradient(listOf(GlassAccent, GlassPrimary))
-                                    }
-                                )
-                                .pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                        if (latestIsThinking) return@awaitEachGesture
-
-                                        if (latestSystemUnavailable) {
-                                            // Wait for up and focus keyboard cleanly
-                                            while (true) {
-                                                val ev = awaitPointerEvent()
-                                                if (ev.changes.all { !it.pressed }) break
-                                            }
-                                            focusInputForImeVoice("已为你唤起输入法，可直接点输入法麦克风说话，说完点发送即可拆账")
-                                            return@awaitEachGesture
-                                        }
-
-                                        val hasPerm = ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.RECORD_AUDIO
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (!hasPerm) {
-                                            while (true) {
-                                                val ev = awaitPointerEvent()
-                                                if (ev.changes.all { !it.pressed }) break
-                                            }
-                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                            return@awaitEachGesture
-                                        }
-
-                                        val downTime = System.currentTimeMillis()
-                                        val startY = down.position.y
-                                        textBeforeHold = latestInputText
-                                        isFingerHolding = true
-                                        isSlideUpCancel = false
-                                        voiceStatusTip = null
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        voiceHelper.startHold()
-
-                                        var cancelledBySwipe = false
-                                        var completedNormally = false
-                                        try {
-                                            while (true) {
-                                                val event = awaitPointerEvent()
-                                                val change = event.changes.firstOrNull { it.id == down.id }
-                                                    ?: event.changes.firstOrNull()
-                                                    ?: break
-                                                if (!change.pressed) break
-                                                val dy = change.position.y - startY
-                                                val nowCancel = dy < -cancelDragThresholdPx
-                                                if (nowCancel != cancelledBySwipe) {
-                                                    cancelledBySwipe = nowCancel
-                                                    isSlideUpCancel = nowCancel
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                }
-                                                change.consume()
-                                            }
-                                            completedNormally = true
-                                        } finally {
-                                            isFingerHolding = false
-                                            isSlideUpCancel = false
-                                            if (!completedNormally) {
-                                                // Gesture interrupted (e.g. phone call / screen off / sheet close): guarantee mic release!
-                                                voiceHelper.cancel()
-                                            }
-                                        }
-
-                                        val heldDuration = System.currentTimeMillis() - downTime
-                                        if (cancelledBySwipe) {
-                                            voiceHelper.cancel()
-                                            inputValue = TextFieldValue(
-                                                text = textBeforeHold,
-                                                selection = TextRange(textBeforeHold.length)
-                                            )
-                                            voiceStatusTip = "已取消本次语音输入"
-                                        } else if (heldDuration < 240L && latestInputText == textBeforeHold) {
-                                            voiceHelper.cancel()
-                                            voiceStatusTip = "请按住麦克风说话，松开停止（上滑取消）"
-                                        } else {
-                                            voiceHelper.releaseHold()
-                                        }
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 4.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(GlassPrimarySoft.copy(alpha = 0.78f))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (voiceState == VoiceListenState.STARTING && isFingerHolding) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = Color.White
-                                )
-                            } else {
+                            Text(
+                                text = voiceStatusTip.orEmpty(),
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = InkPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (!rejectedEnginePackage.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = GlassPrimary,
+                                    modifier = Modifier.clickable {
+                                        systemSpeechUnavailable = false
+                                        HyperOsHelper.openSpeechEngineSettings(context, rejectedEnginePackage)
+                                    }
+                                ) {
+                                    Text(
+                                        text = "去授权引擎",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "关闭提示",
+                                tint = InkSecondary,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable { voiceStatusTip = null }
+                            )
+                        }
+                    }
+
+                    // Bottom Hold-to-Speak Mic + Streaming Multi-line Input Box + Send/Stop Button
+                    val isVoiceStreamingIntoBox = isFingerHolding ||
+                        voiceState == VoiceListenState.LISTENING ||
+                        voiceState == VoiceListenState.FINALIZING
+
+                    val micScale by animateFloatAsState(
+                        targetValue = if (isFingerHolding) 1.12f else 1f,
+                        animationSpec = tween(150, easing = AssistantSmoothEasing),
+                        label = "holdMicScale"
+                    )
+
+                    Surface(
+                        color = GlassCardSolid,
+                        border = BorderStroke(0.8.dp, GlassCardBorder),
+                        shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 4.dp)
+                                    .size(44.dp)
+                                    .graphicsLayer {
+                                        scaleX = micScale
+                                        scaleY = micScale
+                                    }
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            isThinking -> Brush.linearGradient(listOf(GlassStrokeSoft, GlassStrokeSoft))
+                                            isSlideUpCancel -> Brush.linearGradient(listOf(ExpenseRed, Color(0xFFDC2626)))
+                                            isFingerHolding || voiceState == VoiceListenState.LISTENING ->
+                                                Brush.linearGradient(listOf(Color(0xFF1D4ED8), GlassPrimary))
+                                            else -> Brush.linearGradient(listOf(GlassAccent, GlassPrimary))
+                                        }
+                                    )
+                                    .pointerInput(Unit) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            if (latestIsThinking) return@awaitEachGesture
+
+                                            if (latestSystemUnavailable) {
+                                                while (true) {
+                                                    val ev = awaitPointerEvent()
+                                                    if (ev.changes.all { !it.pressed }) break
+                                                }
+                                                focusInputForImeVoice("已为你唤起输入法，可直接点输入法麦克风说话，说完点发送即可")
+                                                return@awaitEachGesture
+                                            }
+
+                                            val hasPerm = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.RECORD_AUDIO
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (!hasPerm) {
+                                                while (true) {
+                                                    val ev = awaitPointerEvent()
+                                                    if (ev.changes.all { !it.pressed }) break
+                                                }
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                                return@awaitEachGesture
+                                            }
+
+                                            val downTime = System.currentTimeMillis()
+                                            val startY = down.position.y
+                                            textBeforeHold = latestInputText
+                                            isFingerHolding = true
+                                            isSlideUpCancel = false
+                                            voiceStatusTip = null
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            voiceHelper.startHold()
+
+                                            var cancelledBySwipe = false
+                                            var completedNormally = false
+                                            try {
+                                                while (true) {
+                                                    val event = awaitPointerEvent()
+                                                    val change = event.changes.firstOrNull { it.id == down.id }
+                                                        ?: event.changes.firstOrNull()
+                                                        ?: break
+                                                    if (!change.pressed) break
+                                                    val dy = change.position.y - startY
+                                                    val nowCancel = dy < -cancelDragThresholdPx
+                                                    if (nowCancel != cancelledBySwipe) {
+                                                        cancelledBySwipe = nowCancel
+                                                        isSlideUpCancel = nowCancel
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                    change.consume()
+                                                }
+                                                completedNormally = true
+                                            } finally {
+                                                isFingerHolding = false
+                                                isSlideUpCancel = false
+                                                if (!completedNormally) {
+                                                    voiceHelper.cancel()
+                                                }
+                                            }
+
+                                            val heldDuration = System.currentTimeMillis() - downTime
+                                            if (cancelledBySwipe) {
+                                                voiceHelper.cancel()
+                                                inputValue = TextFieldValue(
+                                                    text = textBeforeHold,
+                                                    selection = TextRange(textBeforeHold.length)
+                                                )
+                                                voiceStatusTip = "已取消本次语音输入"
+                                            } else if (heldDuration < 240L && latestInputText == textBeforeHold) {
+                                                voiceHelper.cancel()
+                                                voiceStatusTip = "请按住麦克风说话，松开停止（上滑取消）"
+                                            } else {
+                                                voiceHelper.releaseHold()
+                                            }
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (voiceState == VoiceListenState.STARTING && isFingerHolding) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Mic,
+                                        contentDescription = "按住说话，松开停止",
+                                        tint = if (isThinking) InkSecondary else Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = inputValue,
+                                onValueChange = {
+                                    inputValue = it
+                                    if (it.text.isBlank()) usedVoiceForInput = false
+                                },
+                                placeholder = {
+                                    Text(
+                                        text = when {
+                                            isVoiceStreamingIntoBox -> "正在聆听，语音文字将实时出现在这里…"
+                                            mode == AiAssistantMode.STEWARD -> "问统计、整理改类、删除重复或导出 PDF/Excel/图片"
+                                            else -> "按住左侧麦克风说话，或直接输入消费"
+                                        },
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                minLines = 1,
+                                maxLines = 4,
+                                shape = RoundedCornerShape(22.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = if (mode == AiAssistantMode.STEWARD) IncomeGreen else GlassPrimary,
+                                    unfocusedBorderColor = if (isVoiceStreamingIntoBox) {
+                                        if (isSlideUpCancel) ExpenseRed else GlassPrimary
+                                    } else {
+                                        GlassStrokeSoft
+                                    },
+                                    focusedContainerColor = GlassCanvasBg,
+                                    unfocusedContainerColor = if (isVoiceStreamingIntoBox) {
+                                        GlassPrimarySoft.copy(alpha = 0.35f)
+                                    } else {
+                                        GlassCanvasBg
+                                    }
+                                ),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { sendCurrentText() }),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(inputFocusRequester)
+                            )
+
+                            val canSend = inputValue.text.isNotBlank() && !isThinking && !isFingerHolding
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 4.dp)
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            isThinking -> ExpenseRed
+                                            canSend -> if (mode == AiAssistantMode.STEWARD) IncomeGreen else GlassPrimary
+                                            else -> GlassStrokeSoft
+                                        }
+                                    )
+                                    .clickable(enabled = isThinking || canSend) {
+                                        if (isThinking) {
+                                            viewModel.stopAssistantStreaming()
+                                        } else {
+                                            sendCurrentText()
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Mic,
-                                    contentDescription = "按住说话，松开停止",
-                                    tint = if (isThinking) InkSecondary else Color.White,
-                                    modifier = Modifier.size(22.dp)
+                                    imageVector = if (isThinking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = if (isThinking) "停止生成" else "发送",
+                                    tint = if (isThinking || canSend) Color.White else InkSecondary,
+                                    modifier = Modifier.size(19.dp)
                                 )
                             }
-                        }
-
-                        // Multi-line Input Box where live streaming voice text appears in real time
-                        OutlinedTextField(
-                            value = inputValue,
-                            onValueChange = {
-                                inputValue = it
-                                if (it.text.isBlank()) usedVoiceForInput = false
-                            },
-                            placeholder = {
-                                Text(
-                                    text = if (isVoiceStreamingIntoBox) {
-                                        "正在聆听，语音文字将实时出现在这里…"
-                                    } else {
-                                        "按住左侧麦克风说话，或直接输入消费"
-                                    },
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            minLines = 1,
-                            maxLines = 4,
-                            shape = RoundedCornerShape(22.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = GlassPrimary,
-                                unfocusedBorderColor = if (isVoiceStreamingIntoBox) {
-                                    if (isSlideUpCancel) ExpenseRed else GlassPrimary
-                                } else {
-                                    GlassStrokeSoft
-                                },
-                                focusedContainerColor = GlassCanvasBg,
-                                unfocusedContainerColor = if (isVoiceStreamingIntoBox) {
-                                    GlassPrimarySoft.copy(alpha = 0.35f)
-                                } else {
-                                    GlassCanvasBg
-                                }
-                            ),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { sendCurrentText() }),
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(inputFocusRequester)
-                        )
-
-                        // Send / Stop-Streaming Button
-                        val canSend = inputValue.text.isNotBlank() && !isThinking && !isFingerHolding
-                        Box(
-                            modifier = Modifier
-                                .padding(bottom = 4.dp)
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isThinking -> ExpenseRed
-                                        canSend -> GlassPrimary
-                                        else -> GlassStrokeSoft
-                                    }
-                                )
-                                .clickable(enabled = isThinking || canSend) {
-                                    if (isThinking) {
-                                        viewModel.stopAssistantStreaming()
-                                    } else {
-                                        sendCurrentText()
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (isThinking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = if (isThinking) "停止生成" else "发送",
-                                tint = if (isThinking || canSend) Color.White else InkSecondary,
-                                modifier = Modifier.size(19.dp)
-                            )
                         }
                     }
                 }
@@ -789,7 +934,7 @@ fun AiVoiceAssistantSheet(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AssistantWelcomeCard(
+private fun BookkeepingWelcomeCard(
     aiConfigured: Boolean,
     onSampleClick: (String) -> Unit,
     onOpenAiSettings: () -> Unit
@@ -799,7 +944,7 @@ private fun AssistantWelcomeCard(
             "中午瑞幸拿铁18块5，打车去高铁站35",
             "昨天晚上请朋友吃火锅微信付了186",
             "今天收到同事还我的饭钱60",
-            "我这个月花了多少钱？"
+            "发工资8500"
         )
     }
 
@@ -814,27 +959,20 @@ private fun AssistantWelcomeCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "按住说话实时转文字，一句话拆多笔账",
+                text = "记账助手：按住说话实时入框，一句话拆多笔",
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 color = InkPrimary
             )
             Text(
                 text = if (aiConfigured) {
-                    "已连接你的 AI 流式对话模型：按住左下角麦克风实时流式转写到输入框（松开即停、上滑取消），发送后 AI 逐字流式回复并自动拆出账单卡片。"
+                    "按住左下角麦克风不限时流式转写，松开即停（上滑取消）；发送后 AI 逐字流式拆出结构化账单卡。如需查账/改删/导出，切顶部「账单小管家」。"
                 } else {
-                    "按住左下角麦克风即可不限时说话、文字实时流式进入输入框（松开即停、上滑取消）；支持纯离线多笔拆账与本月问答，配置 AI 后支持流式深度对话。"
+                    "离线口语多笔拆账已就绪；配置 AI 接口后支持复杂 AA 拆分与流式对话，所有历史对话均自动本地保存。"
                 },
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
                 color = InkSecondary
-            )
-
-            Text(
-                text = "点一下试试，或按住左下角麦克风说话：",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = GlassPrimary
             )
 
             FlowRow(
@@ -870,17 +1008,121 @@ private fun AssistantWelcomeCard(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "配置 DeepSeek 或自定义 OpenAI 兼容模型（支持流式对话）",
+                        text = "配置 DeepSeek 或自定义 OpenAI 兼容模型",
                         fontSize = 11.sp,
                         color = InkSecondary,
                         modifier = Modifier.weight(1f)
                     )
+                    Text("去设置", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = GlassPrimary)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StewardWelcomeCard(
+    aiConfigured: Boolean,
+    onSampleClick: (String) -> Unit,
+    onQuickExport: (ExportFormat) -> Unit,
+    onOpenAiSettings: () -> Unit
+) {
+    val samples = remember {
+        listOf(
+            "分析一下我本月的收支结构和省钱建议",
+            "帮我查一下本月有没有重复账单",
+            "把本月所有瑞幸账单统一整理到饮品零食",
+            "帮我找出本月最大额的 3 笔支出并置顶"
+        )
+    }
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = GlassCardSolid,
+        border = BorderStroke(1.dp, GlassCardBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "账单小管家：分析 · 整理 · 增删改 · 多格式导出",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = InkPrimary
+            )
+            Text(
+                text = "所有增/删/改操作默认经你二次审核后才生效，也可点上方切为「本次对话全部允许」（执行后仍支持一键撤销，批量删超过 3 笔始终需确认）。",
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                color = InkSecondary
+            )
+
+            Text("一键导出本月账单：", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = IncomeGreen)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ExportFormat.entries.forEach { fmt ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFFECFDF5),
+                        border = BorderStroke(0.8.dp, IncomeGreen.copy(alpha = 0.35f)),
+                        modifier = Modifier.clickable { onQuickExport(fmt) }
+                    ) {
+                        Text(
+                            text = "导出 ${fmt.label}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF047857),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
+            Text("或直接吩咐小管家：", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = GlassPrimary)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                samples.forEach { sample ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = GlassPrimarySoft.copy(alpha = 0.7f),
+                        border = BorderStroke(0.8.dp, GlassPrimary.copy(alpha = 0.18f)),
+                        modifier = Modifier.clickable { onSampleClick(sample) }
+                    ) {
+                        Text(
+                            text = sample,
+                            fontSize = 12.sp,
+                            color = InkPrimary,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+
+            if (!aiConfigured) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(GlassCanvasBg)
+                        .clickable { onOpenAiSettings() }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Text(
-                        text = "去设置",
+                        text = "当前支持离线查重/统计/导出；配 AI 后支持自然语言智能改删分析",
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = GlassPrimary
+                        color = InkSecondary,
+                        modifier = Modifier.weight(1f)
                     )
+                    Text("去设置", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = GlassPrimary)
                 }
             }
         }
@@ -895,7 +1137,13 @@ private fun AssistantMessageBubble(
     onConfirmOne: (String) -> Unit,
     onConfirmAll: () -> Unit,
     onDismissOne: (String) -> Unit,
-    onEditOne: (AssistantBillDraft) -> Unit
+    onEditOne: (AssistantBillDraft) -> Unit,
+    onApproveAction: (String) -> Unit,
+    onApproveActionAndAllowAll: (String) -> Unit,
+    onRejectAction: (String) -> Unit,
+    onUndoAction: (String) -> Unit,
+    onSaveExport: (actionId: String, filePath: String, fileName: String, format: ExportFormat) -> Unit,
+    onShareExport: (actionId: String, filePath: String, format: ExportFormat) -> Unit
 ) {
     if (message.isUser) {
         Row(
@@ -954,7 +1202,7 @@ private fun AssistantMessageBubble(
             ),
             color = GlassCardSolid,
             border = BorderStroke(1.dp, GlassCardBorder),
-            modifier = Modifier.widthIn(max = 340.dp)
+            modifier = Modifier.widthIn(max = 360.dp)
         ) {
             Column(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
@@ -969,7 +1217,7 @@ private fun AssistantMessageBubble(
                             text = message.engineBadge,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = GlassPrimary
+                            color = if (message.engineBadge.contains("管家")) IncomeGreen else GlassPrimary
                         )
                         if (message.isStreaming) {
                             Text(
@@ -1015,6 +1263,7 @@ private fun AssistantMessageBubble(
             }
         }
 
+        // Bookkeeping Bill Draft Cards
         if (visibleDrafts.isNotEmpty()) {
             visibleDrafts.forEach { draft ->
                 DraftBillCard(
@@ -1038,18 +1287,26 @@ private fun AssistantMessageBubble(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DoneAll,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Icon(Icons.Rounded.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "全部确认入账（$unsavedCount 笔）",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Text("全部确认入账（$unsavedCount 笔）", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
+            }
+        }
+
+        // Steward Audited Action & Export Cards
+        if (message.actions.isNotEmpty()) {
+            message.actions.forEach { card ->
+                AiActionApprovalCard(
+                    card = card,
+                    dateFmt = dateFmt,
+                    onApprove = { onApproveAction(card.id) },
+                    onApproveAndAllowAll = { onApproveActionAndAllowAll(card.id) },
+                    onReject = { onRejectAction(card.id) },
+                    onUndo = { onUndoAction(card.id) },
+                    onSaveExport = { path, name, fmt -> onSaveExport(card.id, path, name, fmt) },
+                    onShareExport = { path, fmt -> onShareExport(card.id, path, fmt) }
+                )
             }
         }
     }
@@ -1150,18 +1407,8 @@ private fun DraftBillCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = IncomeGreen,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = "已入账",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = IncomeGreen
-                        )
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = IncomeGreen, modifier = Modifier.size(16.dp))
+                        Text("已入账", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = IncomeGreen)
                     }
                 } else {
                     TextButton(
@@ -1178,21 +1425,14 @@ private fun DraftBillCard(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Edit,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp)
-                        )
+                        Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("修改", fontSize = 12.sp)
                     }
                     Spacer(Modifier.width(8.dp))
                     Button(
                         onClick = onConfirm,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GlassPrimary,
-                            contentColor = Color.White
-                        ),
+                        colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                         modifier = Modifier.height(34.dp)
