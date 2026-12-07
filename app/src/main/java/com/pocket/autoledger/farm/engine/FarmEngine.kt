@@ -236,59 +236,61 @@ class FarmEngine(
             val dateKey = txDate.toString()
             val refKey = "tx:${tx.id}"
 
-            if (rewardDao.findByRefKey(refKey) == null) {
-                val todayTxCount = rewardDao.countByDateAndKind(dateKey, "TX_RECORD")
-                var dewGain = 0
-                var coinGain = 0
-                val summaryParts = mutableListOf<String>()
+            db.withTransaction {
+                if (rewardDao.findByRefKey(refKey) == null) {
+                    val todayTxCount = rewardDao.countByDateAndKind(dateKey, "TX_RECORD")
+                    var dewGain = 0
+                    var coinGain = 0
+                    val summaryParts = mutableListOf<String>()
 
-                if (todayTxCount < FarmGrowthRules.DAILY_DEW_TX_CAP) {
-                    dewGain += 1
-                    summaryParts += "记账 +1 晨露"
-                }
-                if (todayTxCount == 0) {
-                    coinGain += 12
-                    summaryParts += "每日首记 +12 丰收币"
-                }
-                if (tx.type == TransactionType.INCOME.name && tx.amountCents >= 100L) {
-                    val incomeCount = rewardDao.countByDateAndKind(dateKey, "TX_INCOME")
-                    if (incomeCount == 0) {
-                        coinGain += 15
-                        summaryParts += "收入入账触发彩虹 +15 币"
+                    if (todayTxCount < FarmGrowthRules.DAILY_DEW_TX_CAP) {
+                        dewGain += 1
+                        summaryParts += "记账 +1 晨露"
+                    }
+                    if (todayTxCount == 0) {
+                        coinGain += 12
+                        summaryParts += "每日首记 +12 丰收币"
+                    }
+                    if (tx.type == TransactionType.INCOME.name && tx.amountCents >= 100L) {
+                        val incomeCount = rewardDao.countByDateAndKind(dateKey, "TX_INCOME")
+                        if (incomeCount == 0) {
+                            coinGain += 15
+                            summaryParts += "收入入账触发彩虹 +15 币"
+                            rewardDao.insertIgnore(
+                                FarmRewardLedgerEntity(
+                                    refKey = "inc:${tx.id}",
+                                    dateKey = dateKey,
+                                    kind = "TX_INCOME",
+                                    coinsDelta = 15,
+                                    summary = "收入入账触发丰收彩虹",
+                                    createdAtMs = nowMs
+                                )
+                            )
+                            profile = profile.copy(
+                                weather = FarmWeather.RAINBOW.name,
+                                weatherUntilMs = nowMs + 12 * 3_600_000L
+                            )
+                        }
+                    }
+
+                    if (dewGain > 0 || coinGain > 0) {
                         rewardDao.insertIgnore(
                             FarmRewardLedgerEntity(
-                                refKey = "inc:${tx.id}",
+                                refKey = refKey,
                                 dateKey = dateKey,
-                                kind = "TX_INCOME",
-                                coinsDelta = 15,
-                                summary = "收入入账触发丰收彩虹",
+                                kind = "TX_RECORD",
+                                coinsDelta = coinGain,
+                                dewDelta = dewGain,
+                                summary = summaryParts.joinToString(" · "),
                                 createdAtMs = nowMs
                             )
                         )
                         profile = profile.copy(
-                            weather = FarmWeather.RAINBOW.name,
-                            weatherUntilMs = nowMs + 12 * 3_600_000L
+                            coins = profile.coins + coinGain,
+                            dew = profile.dew + dewGain
                         )
+                        profileDao.update(profile)
                     }
-                }
-
-                if (dewGain > 0 || coinGain > 0) {
-                    rewardDao.insertIgnore(
-                        FarmRewardLedgerEntity(
-                            refKey = refKey,
-                            dateKey = dateKey,
-                            kind = "TX_RECORD",
-                            coinsDelta = coinGain,
-                            dewDelta = dewGain,
-                            summary = summaryParts.joinToString(" · "),
-                            createdAtMs = nowMs
-                        )
-                    )
-                    profile = profile.copy(
-                        coins = profile.coins + coinGain,
-                        dew = profile.dew + dewGain
-                    )
-                    profileDao.update(profile)
                 }
             }
 

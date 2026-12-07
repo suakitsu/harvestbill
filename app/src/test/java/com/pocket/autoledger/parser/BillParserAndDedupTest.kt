@@ -1366,7 +1366,7 @@ class BillParserAndDedupTest {
                 type = if (i % 5 == 0) TransactionType.INCOME.name else TransactionType.EXPENSE.name,
                 categoryId = 1L,
                 categoryName = "测试分类",
-                merchant = "商户#$i\u0000\u000B\u001F<>&\"'",
+                merchant = "商户#$i\u0000\u000B\u001F\uFFFE\uFFFF<>&\"'",
                 paymentChannel = PaymentChannel.WECHAT.name,
                 paymentMethod = "零钱",
                 note = "第一行\r\n第二行,含逗号",
@@ -1386,6 +1386,11 @@ class BillParserAndDedupTest {
         val (emptyB, emptyA) = com.pocket.autoledger.ui.AssistantPayloadCodec.decode("{corrupted_json")
         assertTrue(emptyB.isEmpty())
         assertTrue(emptyA.isEmpty())
+        // Unknown status must never default to actionable PENDING
+        assertEquals(
+            com.pocket.autoledger.ui.AssistantActionStatus.REJECTED,
+            com.pocket.autoledger.ui.AssistantActionStatus.fromName("UNKNOWN_FUTURE_STATUS")
+        )
 
         val card = com.pocket.autoledger.ui.AssistantActionCard(
             id = "c-all",

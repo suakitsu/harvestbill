@@ -19,8 +19,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class FarmUiState(
@@ -56,7 +57,15 @@ class FarmViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AutoLedgerApp
     private val engine = app.farmEngine
 
-    private val _tickerMs = MutableStateFlow(System.currentTimeMillis())
+    private val _manualTickMs = MutableStateFlow(System.currentTimeMillis())
+    private val periodicTickFlow = flow {
+        emit(System.currentTimeMillis())
+        while (true) {
+            delay(15_000L)
+            emit(System.currentTimeMillis())
+        }
+    }
+    private val tickerFlow = merge(_manualTickMs, periodicTickFlow)
     private val _todayBudget = MutableStateFlow(DailyBudgetSnapshot("", 8_000L, 0L, 0))
     private val _yesterdayBudget = MutableStateFlow(DailyBudgetSnapshot("", 8_000L, 0L, 0))
     private val _feedback = MutableStateFlow<String?>(null)
@@ -67,7 +76,7 @@ class FarmViewModel(application: Application) : AndroidViewModel(application) {
         engine.observePlots(),
         engine.observeInventory(),
         engine.observeSavingRecords(),
-        _tickerMs
+        tickerFlow
     ) { profile, plots, inventory, records, now ->
         val safeProfile = profile ?: FarmProfileEntity()
         val weather = FarmGrowthRules.resolveWeather(safeProfile, now)
@@ -106,18 +115,12 @@ class FarmViewModel(application: Application) : AndroidViewModel(application) {
             engine.ensureReady()
             refreshBudgets()
         }
-        viewModelScope.launch {
-            while (isActive) {
-                delay(15_000L)
-                _tickerMs.value = System.currentTimeMillis()
-            }
-        }
     }
 
     fun refreshBudgets() {
         viewModelScope.launch {
             val now = System.currentTimeMillis()
-            _tickerMs.value = now
+            _manualTickMs.value = now
             _todayBudget.value = engine.getTodayBudgetSnapshot(now)
             _yesterdayBudget.value = engine.getYesterdayBudgetSnapshot(now)
         }

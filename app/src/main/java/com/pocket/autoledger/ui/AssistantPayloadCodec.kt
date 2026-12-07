@@ -18,7 +18,7 @@ enum class AssistantActionStatus {
 
     companion object {
         fun fromName(name: String): AssistantActionStatus =
-            entries.firstOrNull { it.name == name } ?: PENDING
+            entries.firstOrNull { it.name == name } ?: REJECTED
     }
 }
 

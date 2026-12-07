@@ -1,5 +1,6 @@
 package com.pocket.autoledger.data.repository
 
+import androidx.room.withTransaction
 import com.pocket.autoledger.data.db.AiAssistantMode
 import com.pocket.autoledger.data.db.AiChatMessageEntity
 import com.pocket.autoledger.data.db.AiChatSessionEntity
@@ -43,6 +44,8 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     suspend fun ensureInitialized() {
         AutoLedgerDatabase.ensureSeeded(db)
     }
+
+    suspend fun <T> runInTransaction(block: suspend () -> T): T = db.withTransaction(block)
 
     fun observeCategories(): Flow<List<CategoryEntity>> = categoryDao.observeAll()
 

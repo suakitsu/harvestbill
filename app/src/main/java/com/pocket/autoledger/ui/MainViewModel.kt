@@ -157,7 +157,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private var assistantStreamJob: Job? = null
+    private var sessionLoadJob: Job? = null
     private val undoSnapshots = mutableMapOf<String, StewardUndoSnapshot>()
+    private val undoInFlight = mutableSetOf<String>()
 
     val settings: StateFlow<AppSettings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
@@ -479,6 +481,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startNewAssistantSession(mode: AiAssistantMode = _assistantMode.value) {
+        sessionLoadJob?.cancel()
+        sessionLoadJob = null
         assistantStreamJob?.cancel()
         assistantStreamJob = null
         _isAssistantThinking.value = false
@@ -490,15 +494,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadAssistantSession(sessionId: String) {
+        sessionLoadJob?.cancel()
         assistantStreamJob?.cancel()
         assistantStreamJob = null
         _isAssistantThinking.value = false
         _autoApproveSession.value = false
-        viewModelScope.launch {
+        sessionLoadJob = viewModelScope.launch {
             val session = repository.getChatSession(sessionId) ?: return@launch
             val rows = repository.getChatMessages(sessionId)
             val decoded = rows.map { row ->
-                val (bills, actions) = AssistantPayloadCodec.decode(row.payloadJson)
+                val (bills, rawActions) = AssistantPayloadCodec.decode(row.payloadJson)
+                val actions = rawActions.map { a ->
+                    a.copy(
+                        canUndo = a.status == AssistantActionStatus.EXECUTED &&
+                            undoSnapshots.containsKey(a.id)
+                    )
+                }
                 AssistantMessage(
                     id = row.id,
                     isUser = row.isUser,
@@ -595,12 +606,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         _assistantMessages.update { it + userMsg }
 
+        // Claim busy state synchronously BEFORE launching coroutine so rapid taps cannot overlap turns
+        _isAssistantThinking.value = true
         assistantStreamJob?.cancel()
-        assistantStreamJob = viewModelScope.launch {
-            ensureSessionAndPersist(sessionId, mode, userMsg)
-            _isAssistantThinking.value = true
+        var currentJob: Job? = null
+        currentJob = viewModelScope.launch {
             var streamingMsgId: String? = null
             try {
+                ensureSessionAndPersist(sessionId, mode, userMsg)
                 val currentSettings = settingsStore.current()
                 val allCats = repository.getAllCategories()
                 val useAi = currentSettings.aiEnabled && currentSettings.aiApiKey.isNotBlank()
@@ -747,10 +760,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 throw ce
+            } catch (err: Throwable) {
+                val id = streamingMsgId
+                val errText = "处理请求时出现异常：${err.message?.take(60) ?: "请稍后重试"}"
+                if (id != null) {
+                    updateStreamingMessage(id) { cur ->
+                        cur.copy(text = cur.text.ifBlank { errText }, isStreaming = false, statusHint = null)
+                    }
+                } else {
+                    _assistantBanner.value = errText
+                }
             } finally {
-                _isAssistantThinking.value = false
+                if (assistantStreamJob === currentJob) {
+                    _isAssistantThinking.value = false
+                }
             }
         }
+        assistantStreamJob = currentJob
     }
 
     private suspend fun handleStewardTurn(
@@ -867,6 +893,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val txById = allTxs.associateBy { it.id }
         val result = mutableListOf<AssistantActionCard>()
 
+        // Enforce >3 batch delete guard across the ENTIRE turn (prevents splitting 6 deletes into two 3-row cards)
+        val totalTurnDeleteCount = proposals
+            .filter { it.kind == StewardActionKind.DELETE_BILLS }
+            .flatMap { it.targetIds }
+            .distinct()
+            .count { txById.containsKey(it) }
+        val allowAutoDeleteThisTurn = totalTurnDeleteCount <= 3
+
         for (p in proposals) {
             when (p.kind) {
                 StewardActionKind.EXPORT_BILLS -> {
@@ -922,13 +956,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         summary = p.summary.ifBlank { "新增 ${drafts.size} 笔账单" },
                         billsToAdd = drafts
                     )
-                    result += maybeAutoExecuteAction(card, allCats)
+                    result += maybeAutoExecuteAction(card, allCats, allowAutoDeleteThisTurn)
                 }
 
                 StewardActionKind.UPDATE_BILLS,
                 StewardActionKind.DELETE_BILLS,
                 StewardActionKind.PIN_BILLS -> {
-                    val matched = p.targetIds.mapNotNull { txById[it] }
+                    val matched = p.targetIds.distinct().mapNotNull { txById[it] }
                     if (matched.isEmpty()) continue
                     val previews = matched.map { tx ->
                         StewardTargetPreview(
@@ -951,7 +985,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         newAmountCents = p.newAmountCents,
                         pinned = p.pinned
                     )
-                    result += maybeAutoExecuteAction(card, allCats)
+                    result += maybeAutoExecuteAction(card, allCats, allowAutoDeleteThisTurn)
                 }
             }
         }
@@ -960,10 +994,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun maybeAutoExecuteAction(
         card: AssistantActionCard,
-        allCats: List<CategoryEntity>
+        allCats: List<CategoryEntity>,
+        allowAutoDeleteThisTurn: Boolean
     ): AssistantActionCard {
         val allowAuto = _autoApproveSession.value
-        val isLargeBatchDelete = card.kind == StewardActionKind.DELETE_BILLS && card.targets.size > 3
+        val isLargeBatchDelete = card.kind == StewardActionKind.DELETE_BILLS &&
+            (!allowAutoDeleteThisTurn || card.targets.size > 3)
         if (!allowAuto || isLargeBatchDelete) return card
 
         val undo = executeActionInDb(card, allCats) ?: return card
@@ -1035,39 +1071,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun undoStewardAction(messageId: String, actionId: String) {
-        val snapshot = undoSnapshots.remove(actionId) ?: run {
+        if (actionId in undoInFlight) return
+        val snapshot = undoSnapshots[actionId] ?: run {
             _assistantBanner.value = "该操作已超过撤销范围"
             return
         }
+        undoInFlight += actionId
         viewModelScope.launch {
             runCatching {
-                when (snapshot) {
-                    is StewardUndoSnapshot.RestoredDeleted -> {
-                        snapshot.previousRows.forEach { oldRow ->
-                            repository.insertTransaction(oldRow)
+                repository.runInTransaction {
+                    when (snapshot) {
+                        is StewardUndoSnapshot.RestoredDeleted -> {
+                            snapshot.previousRows.forEach { oldRow ->
+                                repository.insertTransaction(oldRow)
+                            }
                         }
-                    }
 
-                    is StewardUndoSnapshot.RevertedUpdated -> {
-                        snapshot.previousRows.forEach { oldRow ->
-                            repository.updateTransaction(oldRow, learnMerchant = false)
+                        is StewardUndoSnapshot.RevertedUpdated -> {
+                            snapshot.previousRows.forEach { oldRow ->
+                                repository.updateTransaction(oldRow, learnMerchant = false)
+                            }
                         }
-                    }
 
-                    is StewardUndoSnapshot.InsertedIds -> {
-                        snapshot.insertedIds.forEach { id ->
-                            repository.getTransactionById(id)?.let { repository.deleteTransaction(it) }
+                        is StewardUndoSnapshot.InsertedIds -> {
+                            snapshot.insertedIds.forEach { id ->
+                                repository.getTransactionById(id)?.let { repository.deleteTransaction(it) }
+                            }
                         }
                     }
                 }
             }.onSuccess {
+                undoSnapshots.remove(actionId)
+                undoInFlight.remove(actionId)
                 updateActionCard(messageId, actionId) {
                     it.copy(status = AssistantActionStatus.UNDONE, canUndo = false)
                 }
                 persistMessageById(messageId)
                 _assistantBanner.value = "已撤销刚才的账单操作"
             }.onFailure { err ->
-                _assistantBanner.value = "撤销失败：${err.message ?: "未知错误"}"
+                undoInFlight.remove(actionId)
+                _assistantBanner.value = "撤销失败：${err.message ?: "请重试"}"
             }
         }
     }
@@ -1170,8 +1213,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun executeActionInDb(
         card: AssistantActionCard,
         allCats: List<CategoryEntity>
-    ): StewardUndoSnapshot? {
-        return when (card.kind) {
+    ): StewardUndoSnapshot? = repository.runInTransaction {
+        when (card.kind) {
             StewardActionKind.ADD_BILLS -> {
                 val inserted = mutableListOf<Long>()
                 card.billsToAdd.forEach { d ->
@@ -1196,7 +1239,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             StewardActionKind.DELETE_BILLS -> {
                 val backup = mutableListOf<TransactionEntity>()
-                card.targets.forEach { t ->
+                card.targets.distinctBy { it.id }.forEach { t ->
                     val existing = repository.getTransactionById(t.id) ?: return@forEach
                     backup += existing
                     repository.deleteTransaction(existing)
@@ -1206,15 +1249,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             StewardActionKind.UPDATE_BILLS -> {
                 val backup = mutableListOf<TransactionEntity>()
-                card.targets.forEach { t ->
+                card.targets.distinctBy { it.id }.forEach { t ->
                     val existing = repository.getTransactionById(t.id) ?: return@forEach
                     backup += existing
                     val targetType = card.newType ?: TransactionType.fromName(existing.type)
-                    val resolvedCat = if (card.newCategoryName.isNotBlank()) {
-                        allCats.firstOrNull { it.type == targetType.name && it.name == card.newCategoryName }
-                            ?: allCats.firstOrNull { it.type == targetType.name && it.name.contains(card.newCategoryName) }
-                            ?: allCats.firstOrNull { it.name == card.newCategoryName }
-                    } else null
+                    val typeChanged = targetType.name != existing.type
+                    val sameTypeCats = allCats.filter { it.type == targetType.name }
+                    val resolvedCat = when {
+                        card.newCategoryName.isNotBlank() -> {
+                            sameTypeCats.firstOrNull { it.name == card.newCategoryName }
+                                ?: sameTypeCats.firstOrNull { it.name.contains(card.newCategoryName) }
+                        }
+                        typeChanged -> sameTypeCats.firstOrNull()
+                        else -> null
+                    }
                     val updated = existing.copy(
                         type = targetType.name,
                         categoryId = resolvedCat?.id ?: existing.categoryId,
@@ -1223,14 +1271,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         note = if (card.newNote.isNotBlank()) card.newNote else existing.note,
                         amountCents = card.newAmountCents ?: existing.amountCents
                     )
-                    repository.updateTransaction(updated, learnMerchant = resolvedCat != null)
+                    repository.updateTransaction(updated, learnMerchant = false)
                 }
                 if (backup.isEmpty()) null else StewardUndoSnapshot.RevertedUpdated(backup)
             }
 
             StewardActionKind.PIN_BILLS -> {
                 val backup = mutableListOf<TransactionEntity>()
-                card.targets.forEach { t ->
+                card.targets.distinctBy { it.id }.forEach { t ->
                     val existing = repository.getTransactionById(t.id) ?: return@forEach
                     backup += existing
                     repository.setTransactionPinned(existing.id, card.pinned)

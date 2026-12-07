@@ -27,6 +27,7 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -86,7 +87,8 @@ object LedgerExportEngine {
             ?.forEach { runCatching { it.delete() } }
 
         val safeTitle = title.replace(Regex("""[\\/:*?"<>|\s]+"""), "_").take(24).ifBlank { "账单" }
-        val fileName = "HarvestBill_${safeTitle}_${stampFmt.format(Date())}.${format.extension}"
+        val uniq = UUID.randomUUID().toString().take(4)
+        val fileName = "HarvestBill_${safeTitle}_${stampFmt.format(Date())}_${uniq}.${format.extension}"
         val outFile = File(exportDir, fileName)
 
         when (format) {
@@ -677,9 +679,16 @@ object LedgerExportEngine {
         canvas.drawText("由 HarvestBill 本地离线生成", width / 2f, listRect.bottom + 54f, footPaint)
 
         try {
-            FileOutputStream(outFile).use { fos ->
+            val ok = FileOutputStream(outFile).use { fos ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 95, fos)
             }
+            if (!ok) {
+                runCatching { outFile.delete() }
+                error("PNG 图片压缩失败")
+            }
+        } catch (t: Throwable) {
+            runCatching { outFile.delete() }
+            throw t
         } finally {
             bmp.recycle()
         }
@@ -710,8 +719,10 @@ object LedgerExportEngine {
         val sb = StringBuilder(raw.length)
         for (ch in raw) {
             val code = ch.code
-            // Strip XML 1.0 illegal control characters so Excel / WPS never reject the workbook
-            if (code == 0x09 || code == 0x0A || code == 0x0D || code >= 0x20) {
+            // Strip XML 1.0 illegal control characters & non-characters (U+FFFE/U+FFFF)
+            if ((code == 0x09 || code == 0x0A || code == 0x0D || code >= 0x20) &&
+                code != 0xFFFE && code != 0xFFFF
+            ) {
                 when (ch) {
                     '&' -> sb.append("&amp;")
                     '<' -> sb.append("&lt;")
