@@ -1,11 +1,13 @@
 package com.pocket.autoledger.parser
 
 import com.pocket.autoledger.data.db.TransactionEntity
+import com.pocket.autoledger.data.model.CaptureSource
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.data.repository.LedgerRepository
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.math.abs
 
 sealed interface DedupDecision {
     data object AcceptNew : DedupDecision
@@ -24,6 +26,9 @@ sealed interface DedupDecision {
  * 3. Both AccessibilityService and NotificationListenerService firing for the same payment
  * 4. Cross-channel bank-card fast pay: e.g. JD/Meituan/Douyin/Taobao/WeChat screen + Bank SMS/App alert within 20s
  * 5. Re-triggering a bill the user explicitly dismissed/ignored
+ *
+ * Crucially, two distinct real purchases with the same amount & channel within 20s (e.g. 青禾书店 ¥12
+ * followed 10s later by 星河超市 ¥12, or two separate explicit order numbers) are BOTH preserved.
  */
 class BillDeduplicator(
     private val windowMs: Long = 20_000L,
@@ -40,32 +45,38 @@ class BillDeduplicator(
         val timestamp: Long,
         val merchant: String,
         val paymentMethod: String,
-        val source: com.pocket.autoledger.data.model.CaptureSource,
+        val rawSummary: String,
+        val source: CaptureSource,
         var savedTransactionId: Long? = null
     )
 
     private val mutex = Mutex()
-    private val recentByFingerprint = LinkedHashMap<String, SeenEntry>()
+    private val recentEntries = ArrayList<SeenEntry>()
     private val recentScreenSignatures = LinkedHashMap<String, Long>()
     private val ignoredKeys = LinkedHashMap<String, Long>()
 
     private fun buildScreenSignature(candidate: BillCandidate): String {
+        val orderToken = extractOrderToken(candidate.rawSummary).orEmpty()
         val summaryHead = candidate.rawSummary.trim().take(160)
-        return "${candidate.fingerprint}|${candidate.merchant.trim()}|$summaryHead"
+        return "${candidate.fingerprint}|${candidate.merchant.trim()}|$orderToken|$summaryHead"
     }
 
-    private fun buildIgnoreKey(candidate: BillCandidate): String =
-        "${candidate.fingerprint}|${candidate.merchant.trim()}"
+    private fun buildIgnoreKey(candidate: BillCandidate): String {
+        val orderToken = extractOrderToken(candidate.rawSummary).orEmpty()
+        return "${candidate.fingerprint}|${candidate.merchant.trim()}|$orderToken"
+    }
 
     suspend fun evaluate(
         candidate: BillCandidate,
-        findDbRecent: suspend (fingerprint: String, windowMs: Long) -> TransactionEntity?,
-        findDbRecentCrossChannel: suspend (type: TransactionType, amountCents: Long, windowMs: Long) -> TransactionEntity? = { _, _, _ -> null }
+        findDbRecent: suspend (fingerprint: String, windowMs: Long) -> TransactionEntity? = { _, _ -> null },
+        findDbRecentCrossChannel: suspend (type: TransactionType, amountCents: Long, windowMs: Long) -> TransactionEntity? = { _, _, _ -> null },
+        findDbRecentList: (suspend (fingerprint: String, windowMs: Long, refTimestamp: Long) -> List<TransactionEntity>)? = null,
+        findDbRecentCrossChannelList: (suspend (type: TransactionType, amountCents: Long, windowMs: Long, refTimestamp: Long) -> List<TransactionEntity>)? = null
     ): DedupDecision = mutex.withLock {
         val now = candidate.timestamp
         val maxKeepMs = maxOf(windowMs, repeatScreenWindowMs)
         // Evict expired cache entries
-        recentByFingerprint.entries.removeIf { now - it.value.timestamp > maxKeepMs }
+        recentEntries.removeAll { now - it.timestamp > maxKeepMs }
         recentScreenSignatures.entries.removeIf { now - it.value > exactScreenCooldownMs }
         ignoredKeys.entries.removeIf { now - it.value > ignoredCooldownMs }
 
@@ -79,86 +90,201 @@ class BillDeduplicator(
         }
 
         // 0.5. Exact same screen snapshot reopened (e.g. reopening same chat / transfer / bill detail)
-        if (candidate.source != com.pocket.autoledger.data.model.CaptureSource.NOTIFICATION &&
+        if (candidate.source != CaptureSource.NOTIFICATION &&
             candidate.rawSummary.isNotBlank() &&
             recentScreenSignatures.containsKey(screenSig)
         ) {
             return DedupDecision.DropDuplicate("相同页面内容已识别过，跳过重复弹窗")
         }
 
-        // 1. Exact same-channel fingerprint match in memory
-        val cached = recentByFingerprint[fp]
-        if (cached != null) {
-            val ageMs = now - cached.timestamp
-            val isSameScreenRepeat = candidate.source != com.pocket.autoledger.data.model.CaptureSource.NOTIFICATION &&
-                cached.merchant.equals(candidate.merchant, ignoreCase = true)
-            if (ageMs <= windowMs || (isSameScreenRepeat && ageMs <= repeatScreenWindowMs)) {
-                return handleMatch(
-                    cached,
-                    candidate,
-                    if (ageMs <= windowMs) "20秒窗口内已捕获相同金额与渠道" else "2分钟内重复打开相同账单页面，自动防重"
-                )
-            }
+        // 1. Same-channel fingerprint match in memory (exact explicit order ID takes priority over weak merchant match!)
+        val sameChannelCandidates = recentEntries.filter { entry ->
+            if (entry.fingerprint != fp) return@filter false
+            val deltaMs = abs(now - entry.timestamp)
+            val compatible = isLikelySameBill(
+                existingChannel = entry.channel,
+                existingType = entry.type,
+                existingAmountCents = entry.amountCents,
+                existingMerchant = entry.merchant,
+                existingRawSummary = entry.rawSummary,
+                incoming = candidate
+            )
+            if (!compatible) return@filter false
+            val isSameScreenRepeat = candidate.source != CaptureSource.NOTIFICATION &&
+                entry.merchant.equals(candidate.merchant, ignoreCase = true)
+            val isSameExplicitOrder = hasSameExplicitOrder(entry.rawSummary, candidate.rawSummary)
+            deltaMs <= windowMs || ((isSameScreenRepeat || isSameExplicitOrder) && deltaMs <= repeatScreenWindowMs)
+        }
+        val sameChannelMatch = sameChannelCandidates.lastOrNull { hasSameExplicitOrder(it.rawSummary, candidate.rawSummary) }
+            ?: sameChannelCandidates.lastOrNull()
+        if (sameChannelMatch != null) {
+            val deltaMs = abs(now - sameChannelMatch.timestamp)
+            return handleMatch(
+                sameChannelMatch,
+                candidate,
+                if (deltaMs <= windowMs) "20秒窗口内已捕获相同账单" else "2分钟内重复打开相同账单页面，自动防重"
+            )
         }
 
         // 2. Cross-channel bank-card fast-pay match in memory (e.g., JD + 招商银行短信)
-        val crossCached = recentByFingerprint.values.firstOrNull { entry ->
-            now - entry.timestamp <= windowMs &&
+        val crossCandidates = recentEntries.filter { entry ->
+            val deltaMs = abs(now - entry.timestamp)
+            deltaMs <= windowMs &&
                 entry.type == candidate.type &&
                 entry.amountCents == candidate.amountCents &&
-                isCrossChannelPair(entry.channel, candidate.channel)
+                isCrossChannelPair(entry.channel, candidate.channel) &&
+                isLikelySameBill(
+                    existingChannel = entry.channel,
+                    existingType = entry.type,
+                    existingAmountCents = entry.amountCents,
+                    existingMerchant = entry.merchant,
+                    existingRawSummary = entry.rawSummary,
+                    incoming = candidate
+                )
         }
+        val crossCached = crossCandidates.lastOrNull { hasSameExplicitOrder(it.rawSummary, candidate.rawSummary) }
+            ?: crossCandidates.lastOrNull()
         if (crossCached != null) {
             return handleMatch(crossCached, candidate, "跨渠道银行卡快捷支付自动合并去重")
         }
 
-        // 3. DB fallback for exact fingerprint (longer 2-minute window for repeated screen views with same merchant)
-        val dbLookupWindow = if (candidate.source == com.pocket.autoledger.data.model.CaptureSource.NOTIFICATION) {
+        // 3. DB fallback for exact fingerprint:
+        //    - Explicit order IDs look back up to repeatScreenWindowMs (2 min) even on cold cache
+        //    - Non-notification screens also look back 2 min for same-merchant repeats
+        //    - Orderless notifications strictly stay within windowMs (20s)
+        val incomingHasExplicitOrder = extractOrderToken(candidate.rawSummary) != null
+        val dbLookupWindow = if (candidate.source == CaptureSource.NOTIFICATION && !incomingHasExplicitOrder) {
             windowMs
         } else {
             repeatScreenWindowMs
         }
-        val dbRecent = findDbRecent(fp, dbLookupWindow)
-        if (dbRecent != null) {
-            val ageMs = now - dbRecent.timestamp
-            val sameMerchant = dbRecent.merchant.equals(candidate.merchant, ignoreCase = true)
-            if (ageMs <= windowMs || sameMerchant) {
-                val entry = registerFromDb(dbRecent)
-                return handleMatch(entry, candidate, "数据库近期已有相同账单记录")
-            }
+        val dbRecentRows = findDbRecentList?.invoke(fp, dbLookupWindow, now)
+            ?: listOfNotNull(findDbRecent(fp, dbLookupWindow))
+        val matchedDbCandidates = dbRecentRows.filter { row ->
+            val deltaMs = abs(now - row.timestamp)
+            val compatible = isLikelySameBill(
+                existingChannel = PaymentChannel.fromName(row.paymentChannel),
+                existingType = TransactionType.fromName(row.type),
+                existingAmountCents = row.amountCents,
+                existingMerchant = row.merchant,
+                existingRawSummary = row.rawSummary,
+                incoming = candidate
+            )
+            if (!compatible) return@filter false
+            val sameMerchant = row.merchant.equals(candidate.merchant, ignoreCase = true)
+            val isSameExplicitOrder = hasSameExplicitOrder(row.rawSummary, candidate.rawSummary)
+            deltaMs <= windowMs ||
+                (isSameExplicitOrder && deltaMs <= repeatScreenWindowMs) ||
+                (candidate.source != CaptureSource.NOTIFICATION && sameMerchant && deltaMs <= repeatScreenWindowMs)
+        }
+        val matchedDbSame = matchedDbCandidates.firstOrNull { hasSameExplicitOrder(it.rawSummary, candidate.rawSummary) }
+            ?: matchedDbCandidates.firstOrNull()
+        if (matchedDbSame != null) {
+            val entry = registerFromDb(matchedDbSame)
+            return handleMatch(entry, candidate, "数据库近期已有相同账单记录")
         }
 
         // 4. DB fallback for cross-channel bank card payment
-        val dbCross = findDbRecentCrossChannel(candidate.type, candidate.amountCents, windowMs)
-        if (dbCross != null && isCrossChannelPair(PaymentChannel.fromName(dbCross.paymentChannel), candidate.channel)) {
-            val entry = registerFromDb(dbCross)
+        val dbCrossRows = findDbRecentCrossChannelList?.invoke(candidate.type, candidate.amountCents, windowMs, now)
+            ?: listOfNotNull(findDbRecentCrossChannel(candidate.type, candidate.amountCents, windowMs))
+        val matchedDbCrossCandidates = dbCrossRows.filter { row ->
+            val deltaMs = abs(now - row.timestamp)
+            val rowChannel = PaymentChannel.fromName(row.paymentChannel)
+            deltaMs <= windowMs &&
+                isCrossChannelPair(rowChannel, candidate.channel) &&
+                isLikelySameBill(
+                    existingChannel = rowChannel,
+                    existingType = TransactionType.fromName(row.type),
+                    existingAmountCents = row.amountCents,
+                    existingMerchant = row.merchant,
+                    existingRawSummary = row.rawSummary,
+                    incoming = candidate
+                )
+        }
+        val matchedDbCross = matchedDbCrossCandidates.firstOrNull { hasSameExplicitOrder(it.rawSummary, candidate.rawSummary) }
+            ?: matchedDbCrossCandidates.firstOrNull()
+        if (matchedDbCross != null) {
+            val entry = registerFromDb(matchedDbCross)
             return handleMatch(entry, candidate, "跨渠道银行卡动账自动合并去重")
         }
 
-        recentByFingerprint[fp] = SeenEntry(
-            fingerprint = fp,
-            screenSignature = screenSig,
-            channel = candidate.channel,
-            type = candidate.type,
-            amountCents = candidate.amountCents,
-            timestamp = now,
-            merchant = candidate.merchant,
-            paymentMethod = candidate.paymentMethod,
-            source = candidate.source
+        appendRecentEntry(
+            SeenEntry(
+                fingerprint = fp,
+                screenSignature = screenSig,
+                channel = candidate.channel,
+                type = candidate.type,
+                amountCents = candidate.amountCents,
+                timestamp = now,
+                merchant = candidate.merchant,
+                paymentMethod = candidate.paymentMethod,
+                rawSummary = candidate.rawSummary,
+                source = candidate.source
+            )
         )
-        if (candidate.source != com.pocket.autoledger.data.model.CaptureSource.NOTIFICATION &&
+        if (candidate.source != CaptureSource.NOTIFICATION &&
             candidate.rawSummary.isNotBlank()
         ) {
-            recentScreenSignatures[screenSig] = now
+            putScreenSignature(screenSig, now)
         }
         return DedupDecision.AcceptNew
     }
 
+    private fun appendRecentEntry(entry: SeenEntry) {
+        recentEntries += entry
+        while (recentEntries.size > MAX_RECENT_ENTRIES) {
+            var oldestIdx = 0
+            var oldestTs = recentEntries[0].timestamp
+            for (i in 1 until recentEntries.size) {
+                if (recentEntries[i].timestamp < oldestTs) {
+                    oldestTs = recentEntries[i].timestamp
+                    oldestIdx = i
+                }
+            }
+            recentEntries.removeAt(oldestIdx)
+        }
+    }
+
+    private fun putScreenSignature(sig: String, ts: Long) {
+        recentScreenSignatures.remove(sig)
+        recentScreenSignatures[sig] = ts
+        while (recentScreenSignatures.size > MAX_SCREEN_SIGNATURES) {
+            val oldestKey = recentScreenSignatures.keys.firstOrNull() ?: break
+            recentScreenSignatures.remove(oldestKey)
+        }
+    }
+
+    private fun putIgnoredKey(key: String, ts: Long) {
+        ignoredKeys.remove(key)
+        ignoredKeys[key] = ts
+        while (ignoredKeys.size > MAX_IGNORED_KEYS) {
+            val oldestKey = ignoredKeys.keys.firstOrNull() ?: break
+            ignoredKeys.remove(oldestKey)
+        }
+    }
+
+    suspend fun releasePending(candidate: BillCandidate) = mutex.withLock {
+        val candOrder = extractOrderToken(candidate.rawSummary)
+        val idx = recentEntries.indexOfLast { entry ->
+            entry.savedTransactionId == null &&
+                entry.fingerprint == candidate.fingerprint &&
+                entry.timestamp == candidate.timestamp &&
+                entry.merchant == candidate.merchant &&
+                extractOrderToken(entry.rawSummary) == candOrder
+        }
+        if (idx >= 0) {
+            val removed = recentEntries.removeAt(idx)
+            if (candidate.source != CaptureSource.NOTIFICATION) {
+                recentScreenSignatures.remove(removed.screenSignature)
+            }
+        }
+    }
+
     suspend fun markIgnored(candidate: BillCandidate) = mutex.withLock {
-        val now = System.currentTimeMillis()
-        ignoredKeys[buildIgnoreKey(candidate)] = now
+        val now = candidate.timestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+        putIgnoredKey(buildIgnoreKey(candidate), now)
         if (candidate.rawSummary.isNotBlank()) {
-            recentScreenSignatures[buildScreenSignature(candidate)] = now
+            putScreenSignature(buildScreenSignature(candidate), now)
         }
     }
 
@@ -172,10 +298,16 @@ class BillDeduplicator(
         val betterMethod = pickBetterMethod(existing.paymentMethod, incoming.paymentMethod)
 
         if (existingId != null && (betterMerchant != null || betterMethod != null)) {
-            recentByFingerprint[existing.fingerprint] = existing.copy(
+            val idx = recentEntries.indexOfFirst { it === existing }
+            val updated = existing.copy(
                 merchant = betterMerchant ?: existing.merchant,
                 paymentMethod = betterMethod ?: existing.paymentMethod
             )
+            if (idx >= 0) {
+                recentEntries[idx] = updated
+            } else {
+                recentEntries += updated
+            }
             return DedupDecision.MergeIntoExisting(
                 existingTransactionId = existingId,
                 betterMerchant = betterMerchant,
@@ -193,6 +325,8 @@ class BillDeduplicator(
                 tx.amountCents
             )
         }
+        val existing = recentEntries.lastOrNull { it.savedTransactionId == tx.id }
+        if (existing != null) return existing
         val entry = SeenEntry(
             fingerprint = fp,
             screenSignature = "$fp|${tx.merchant.trim()}|${tx.rawSummary.trim().take(160)}",
@@ -202,27 +336,35 @@ class BillDeduplicator(
             timestamp = tx.timestamp,
             merchant = tx.merchant,
             paymentMethod = tx.paymentMethod,
-            source = runCatching { com.pocket.autoledger.data.model.CaptureSource.valueOf(tx.captureSource) }
-                .getOrDefault(com.pocket.autoledger.data.model.CaptureSource.ACCESSIBILITY),
+            rawSummary = tx.rawSummary,
+            source = runCatching { CaptureSource.valueOf(tx.captureSource) }
+                .getOrDefault(CaptureSource.ACCESSIBILITY),
             savedTransactionId = tx.id
         )
-        recentByFingerprint[entry.fingerprint] = entry
+        appendRecentEntry(entry)
         return entry
     }
 
     suspend fun markSaved(fingerprint: String, transactionId: Long) = mutex.withLock {
-        recentByFingerprint[fingerprint]?.savedTransactionId = transactionId
+        val target = recentEntries.lastOrNull { it.fingerprint == fingerprint && it.savedTransactionId == null }
+            ?: recentEntries.lastOrNull { it.fingerprint == fingerprint }
+        target?.savedTransactionId = transactionId
     }
 
-    private fun isCrossChannelPair(a: PaymentChannel, b: PaymentChannel): Boolean {
-        if (a == b) return true
-        val bankSide = setOf(PaymentChannel.BANK, PaymentChannel.UNIONPAY)
-        // E.g. JD / Meituan / Taobao / Douyin / PDD / WeChat / Alipay paired with Bank SMS / UnionPay
-        return (a in bankSide && b.isEcommerceOrWallet()) ||
-            (b in bankSide && a.isEcommerceOrWallet()) ||
-            // E.g. JD/Taobao/Meituan screen + WeChat/Alipay wallet notification for the same order
-            (a in setOf(PaymentChannel.WECHAT, PaymentChannel.ALIPAY) && b in setOf(PaymentChannel.JD, PaymentChannel.TAOBAO, PaymentChannel.MEITUAN, PaymentChannel.DOUYIN, PaymentChannel.PDD)) ||
-            (b in setOf(PaymentChannel.WECHAT, PaymentChannel.ALIPAY) && a in setOf(PaymentChannel.JD, PaymentChannel.TAOBAO, PaymentChannel.MEITUAN, PaymentChannel.DOUYIN, PaymentChannel.PDD))
+    suspend fun markSaved(candidate: BillCandidate, savedFingerprint: String, transactionId: Long) = mutex.withLock {
+        val candOrder = extractOrderToken(candidate.rawSummary)
+        val target = recentEntries.lastOrNull { entry ->
+            entry.fingerprint == candidate.fingerprint &&
+                entry.timestamp == candidate.timestamp &&
+                entry.merchant == candidate.merchant &&
+                extractOrderToken(entry.rawSummary) == candOrder
+        } ?: recentEntries.lastOrNull { entry ->
+            (entry.fingerprint == candidate.fingerprint || entry.fingerprint == savedFingerprint) &&
+                entry.savedTransactionId == null &&
+                entry.merchant == candidate.merchant &&
+                extractOrderToken(entry.rawSummary) == candOrder
+        }
+        target?.savedTransactionId = transactionId
     }
 
     private fun pickBetterMerchant(existing: String, incoming: String): String? {
@@ -231,7 +373,7 @@ class BillDeduplicator(
         val incomingGeneric = LedgerRepository.isGenericMerchant(incoming)
         return when {
             existingGeneric && !incomingGeneric -> incoming
-            !incomingGeneric && incoming.length > existing.length + 2 -> incoming
+            !incomingGeneric && areMerchantsCompatible(existing, incoming) && incoming.length > existing.length + 2 -> incoming
             else -> null
         }
     }
@@ -244,6 +386,126 @@ class BillDeduplicator(
             // Prefer exact bank card with tail number like 招商银行储蓄卡(1234) over generic label
             incoming.contains("(") && !existing.contains("(") -> incoming
             else -> null
+        }
+    }
+
+    companion object {
+        private const val MAX_RECENT_ENTRIES = 100
+        private const val MAX_SCREEN_SIGNATURES = 120
+        private const val MAX_IGNORED_KEYS = 100
+
+        private val ORDER_ID_REGEX = Regex(
+            """(?:订单号|订单编号|交易单号|交易号|商户单号|支付单号|银行参考号|参考号|流水号|单号|\border\s*(?:id|no\.?|number))\s*[:：#]?\s*([A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-]|\.\d)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val DATE_ONLY_REGEX = Regex("""^\d{4}[-/]\d{1,2}[-/]\d{1,2}$""")
+        private val BRANCH_SUFFIX_REGEX = Regex("""[（(]([^()（）]{1,16})[)）]""")
+
+        private val PLATFORM_GENERIC_MERCHANTS = setOf(
+            "微信", "微信支付", "财付通",
+            "支付宝", "支付宝收款", "支付宝付款",
+            "qq", "qq钱包", "qq支付",
+            "京东", "京东支付", "京东购物", "京东商城", "京东自营",
+            "淘宝", "淘宝购物", "天猫",
+            "美团", "美团消费", "美团外卖", "美团点评", "美团优选",
+            "抖音", "抖音支付", "抖音消费", "抖音月付", "抖省省",
+            "拼多多", "拼多多购物", "多多支付",
+            "云闪付", "云闪付消费", "银联",
+            "银行", "银行卡", "银行卡交易", "银行卡消费"
+        )
+
+        fun extractOrderToken(rawSummary: String): String? {
+            if (rawSummary.isBlank()) return null
+            for (result in ORDER_ID_REGEX.findAll(rawSummary)) {
+                val match = result.groupValues.getOrNull(1)?.trim() ?: continue
+                // Require at least one digit; reject short pure-digit card tails (<6 digits) while keeping alphanumeric IDs like AB123
+                if (match.length < 4 || !match.any { it.isDigit() }) continue
+                if (match.all { it.isDigit() } && match.length < 6) continue
+                // Reject plain calendar dates like 2026-12-08
+                if (DATE_ONLY_REGEX.matches(match)) continue
+                return match.lowercase()
+            }
+            return null
+        }
+
+        fun hasSameExplicitOrder(rawA: String, rawB: String): Boolean {
+            val a = extractOrderToken(rawA) ?: return false
+            val b = extractOrderToken(rawB) ?: return false
+            return a == b
+        }
+
+        fun isCrossChannelPair(a: PaymentChannel, b: PaymentChannel): Boolean {
+            if (a == b) return true
+            val bankSide = setOf(PaymentChannel.BANK, PaymentChannel.UNIONPAY)
+            return (a in bankSide && b.isEcommerceOrWallet()) ||
+                (b in bankSide && a.isEcommerceOrWallet()) ||
+                (a in setOf(PaymentChannel.WECHAT, PaymentChannel.ALIPAY) && b in setOf(PaymentChannel.JD, PaymentChannel.TAOBAO, PaymentChannel.MEITUAN, PaymentChannel.DOUYIN, PaymentChannel.PDD)) ||
+                (b in setOf(PaymentChannel.WECHAT, PaymentChannel.ALIPAY) && a in setOf(PaymentChannel.JD, PaymentChannel.TAOBAO, PaymentChannel.MEITUAN, PaymentChannel.DOUYIN, PaymentChannel.PDD))
+        }
+
+        fun areMerchantsCompatible(a: String, b: String): Boolean {
+            val branchA = BRANCH_SUFFIX_REGEX.find(a)?.groupValues?.getOrNull(1)?.trim()?.lowercase()
+            val branchB = BRANCH_SUFFIX_REGEX.find(b)?.groupValues?.getOrNull(1)?.trim()?.lowercase()
+            if (!branchA.isNullOrBlank() && !branchB.isNullOrBlank() && branchA != branchB) {
+                return false
+            }
+            val normA = LedgerRepository.normalizeMerchant(a).lowercase()
+            val normB = LedgerRepository.normalizeMerchant(b).lowercase()
+            if (normA.isBlank() || normB.isBlank()) return true
+            if (normA == normB) return true
+            return (normA.length >= 2 && normB.contains(normA)) ||
+                (normB.length >= 2 && normA.contains(normB))
+        }
+
+        fun isGenericOrPlatformMerchant(
+            merchant: String,
+            channelA: PaymentChannel,
+            channelB: PaymentChannel
+        ): Boolean {
+            val trimmed = merchant.trim()
+            if (trimmed.length < 2 || LedgerRepository.isGenericMerchant(trimmed)) return true
+            val norm = LedgerRepository.normalizeMerchant(trimmed).lowercase()
+            if (norm in PLATFORM_GENERIC_MERCHANTS) return true
+            // Cross-channel notification often shows only the bank name or platform name
+            if (channelA != channelB) {
+                if (norm.endsWith("银行") || norm.endsWith("支付") || norm.endsWith("钱包")) return true
+                if (norm == channelA.shortLabel.lowercase() || norm == channelB.shortLabel.lowercase() ||
+                    norm == channelA.label.lowercase() || norm == channelB.label.lowercase()
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * Determines whether two bill candidates with matching type & amount actually represent
+         * the SAME real-world transaction (rather than two distinct purchases of the same amount).
+         */
+        fun isLikelySameBill(
+            existingChannel: PaymentChannel,
+            existingType: TransactionType,
+            existingAmountCents: Long,
+            existingMerchant: String,
+            existingRawSummary: String,
+            incoming: BillCandidate
+        ): Boolean {
+            if (existingType != incoming.type || existingAmountCents != incoming.amountCents) return false
+            if (!isCrossChannelPair(existingChannel, incoming.channel)) return false
+
+            val orderA = extractOrderToken(existingRawSummary)
+            val orderB = extractOrderToken(incoming.rawSummary)
+            if (orderA != null && orderB != null) {
+                return orderA == orderB
+            }
+
+            if (isGenericOrPlatformMerchant(existingMerchant, existingChannel, incoming.channel) ||
+                isGenericOrPlatformMerchant(incoming.merchant, existingChannel, incoming.channel)
+            ) {
+                return true
+            }
+
+            return areMerchantsCompatible(existingMerchant, incoming.merchant)
         }
     }
 }

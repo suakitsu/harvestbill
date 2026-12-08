@@ -65,6 +65,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -202,9 +203,9 @@ private fun AutoLedgerRoot(
     var showFarm by rememberSaveable { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
-    val toastMsg by viewModel.toastMessage.collectAsState()
-    val categories by viewModel.categories.collectAsState()
-    val settings by viewModel.settings.collectAsState()
+    val toastMsg by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val farmState by farmViewModel.uiState.collectAsState()
     val density = LocalDensity.current
 
@@ -336,9 +337,7 @@ private fun AutoLedgerRoot(
                 initialRightSide = settings.floatingOrbRightSide,
                 initialYFraction = settings.floatingOrbYFraction,
                 onPositionSaved = { rightSide, yFrac ->
-                    viewModel.updateSettings {
-                        it.copy(floatingOrbRightSide = rightSide, floatingOrbYFraction = yFrac)
-                    }
+                    viewModel.saveFloatingOrbPosition(rightSide, yFrac)
                 },
                 onTap = { openVoiceAi() },
                 onLongPress = { openVoiceAi(AiAssistantMode.BOOKKEEPING) },
@@ -402,7 +401,6 @@ private fun AutoLedgerRoot(
             onDismiss = { showQuickAdd = false },
             onSave = { amountCents, type, cat, merchant, channel, method, note, ts ->
                 viewModel.saveTransaction(null, amountCents, type, cat, merchant, channel, method, note, ts)
-                viewModel.postToast("记账成功，已同步更新账单与统计")
                 showQuickAdd = false
             },
             onDelete = null,

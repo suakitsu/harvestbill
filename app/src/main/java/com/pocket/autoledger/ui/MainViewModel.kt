@@ -35,6 +35,7 @@ import com.pocket.autoledger.util.PermissionHealth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,7 +43,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -180,12 +185,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val baseTransactions: StateFlow<List<TransactionEntity>> = _searchQuery
-        .flatMapLatest { raw ->
-            val q = raw.trim()
+    @OptIn(FlowPreview::class)
+    private val baseTransactions = _searchQuery
+        .map { it.trim() }
+        .distinctUntilChanged()
+        .debounce { q -> if (q.isEmpty()) 0L else 200L }
+        .flatMapLatest { q ->
             if (q.isEmpty()) monthlyTransactions else repository.searchTransactions(q)
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val displayedTransactions: StateFlow<List<TransactionEntity>> = combine(
         baseTransactions,
@@ -193,10 +200,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) { list, filter ->
         val targetType = filter.txType?.name
         if (targetType == null) list else list.filter { it.type == targetType }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val monthlySummary: StateFlow<MonthlySummary> = monthlyTransactions
-        .combine(_selectedMonth) { list, _ ->
+        .map { list ->
             var expense = 0L
             var income = 0L
             var other = 0L
@@ -209,6 +217,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             MonthlySummary(expenseCents = expense, incomeCents = income, otherCents = other)
         }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MonthlySummary())
 
     val categoryTotals: StateFlow<List<CategoryTotal>> = combine(_selectedMonth, _statsFilter) { ym, filter ->
@@ -369,6 +378,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             app.debugOverlayManager.setVisible(updated.debugDumpOverlayEnabled)
             AutoLedgerAccessibilityService.refreshShakeSetting()
+        }
+    }
+
+    /** Lightweight coordinate-only persistence for the floating AI orb (no service/overlay re-sync overhead). */
+    fun saveFloatingOrbPosition(rightSide: Boolean, yFraction: Float) {
+        viewModelScope.launch {
+            settingsStore.update {
+                it.copy(floatingOrbRightSide = rightSide, floatingOrbYFraction = yFraction)
+            }
         }
     }
 
@@ -797,7 +815,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val expenseCats = allCats.filter { it.type == TransactionType.EXPENSE.name }.map { it.name }
             val incomeCats = allCats.filter { it.type == TransactionType.INCOME.name }.map { it.name }
             val transferCats = allCats.filter { it.type == TransactionType.TRANSFER.name }.map { it.name }
-            val detailedContext = buildDetailedStewardContext(allTxs)
+            val detailedContext = withContext(Dispatchers.Default) {
+                buildDetailedStewardContext(allTxs)
+            }
 
             _assistantMessages.update { list ->
                 list + AssistantMessage(

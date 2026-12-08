@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -45,9 +46,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket.autoledger.ui.theme.GlassAccent
 import com.pocket.autoledger.ui.theme.GlassPrimary
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -96,22 +97,28 @@ fun InAppFloatingAiOrb(
 
         var isRightSide by remember { mutableStateOf(initialRightSide) }
         var isDragging by remember { mutableStateOf(false) }
+        var isSettling by remember { mutableStateOf(false) }
         var isIdle by remember { mutableStateOf(false) }
         var interactionTick by remember { mutableIntStateOf(0) }
+        var settleJob by remember { mutableStateOf<Job?>(null) }
 
-        val offsetX = remember {
-            Animatable(if (initialRightSide) maxX else minX)
-        }
-        val offsetY = remember {
-            Animatable((parentH * initialYFraction).coerceIn(minY, maxY))
+        var position by remember {
+            mutableStateOf(
+                Offset(
+                    if (initialRightSide) maxX else minX,
+                    (parentH * initialYFraction).coerceIn(minY, maxY)
+                )
+            )
         }
 
         // Keep docked cleanly when foldable/tablet resizes OR when DataStore hydrates saved position on cold start
         LaunchedEffect(initialRightSide, initialYFraction, parentW, parentH) {
-            if (!isDragging) {
+            if (!isDragging && !isSettling) {
                 isRightSide = initialRightSide
-                offsetX.snapTo(if (initialRightSide) maxX else minX)
-                offsetY.snapTo((parentH * initialYFraction).coerceIn(minY, maxY))
+                position = Offset(
+                    if (initialRightSide) maxX else minX,
+                    (parentH * initialYFraction).coerceIn(minY, maxY)
+                )
             }
         }
 
@@ -150,8 +157,8 @@ fun InAppFloatingAiOrb(
             modifier = Modifier
                 .offset {
                     IntOffset(
-                        x = (offsetX.value + tuckShiftX).roundToInt(),
-                        y = offsetY.value.roundToInt()
+                        x = (position.x + tuckShiftX).roundToInt(),
+                        y = position.y.roundToInt()
                     )
                 }
                 .size(orbSizeDp)
@@ -177,10 +184,12 @@ fun InAppFloatingAiOrb(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = true)
                         down.consume()
+                        settleJob?.cancel()
+                        isSettling = false
                         interactionTick++
                         val downTime = System.currentTimeMillis()
-                        var curX = offsetX.value
-                        var curY = offsetY.value
+                        var curX = position.x
+                        var curY = position.y
                         var totalDx = 0f
                         var totalDy = 0f
                         var moved = false
@@ -221,12 +230,8 @@ fun InAppFloatingAiOrb(
                                     change.consume()
                                     curX = (curX + dx).coerceIn(minX, maxX)
                                     curY = (curY + dy).coerceIn(minY, maxY)
-                                    val snapX = curX
-                                    val snapY = curY
-                                    scope.launch {
-                                        offsetX.snapTo(snapX)
-                                        offsetY.snapTo(snapY)
-                                    }
+                                    // Direct zero-coroutine Offset write read strictly inside offset {} lambda
+                                    position = Offset(curX, curY)
                                 }
                             }
                         } finally {
@@ -240,13 +245,17 @@ fun InAppFloatingAiOrb(
                             val targetX = if (snapRight) maxX else minX
                             val clampedY = curY.coerceIn(minY, maxY)
                             val yFrac = (clampedY / parentH).coerceIn(0.14f, 0.84f)
-                            latestOnPositionSaved(snapRight, yFrac)
-                            scope.launch {
-                                offsetX.animateTo(targetX, tween(240, easing = OrbSmoothEasing))
-                            }
-                            if (abs(curY - clampedY) > 1f) {
-                                scope.launch {
-                                    offsetY.animateTo(clampedY, tween(200, easing = OrbSmoothEasing))
+                            val startX = position.x
+                            isSettling = true
+                            settleJob = scope.launch {
+                                try {
+                                    Animatable(startX).animateTo(targetX, tween(240, easing = OrbSmoothEasing)) {
+                                        position = Offset(value, clampedY)
+                                    }
+                                    position = Offset(targetX, clampedY)
+                                    latestOnPositionSaved(snapRight, yFrac)
+                                } finally {
+                                    isSettling = false
                                 }
                             }
                             interactionTick++

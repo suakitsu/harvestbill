@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
@@ -34,6 +35,7 @@ import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.parser.BillCandidate
+import com.pocket.autoledger.parser.BillDeduplicator
 import kotlin.math.abs
 
 /**
@@ -56,17 +58,72 @@ class ConfirmOverlayManager(private val context: Context) {
     private val enterInterpolator = PathInterpolator(0.20f, 0.96f, 0.25f, 1.0f)
     private val exitInterpolator = PathInterpolator(0.40f, 0.0f, 1.0f, 1.0f)
 
+    private class OverlayRequest(
+        val candidate: BillCandidate,
+        val initialClassification: ClassificationResult,
+        val allCategories: List<CategoryEntity>,
+        val countdownSeconds: Int,
+        val onConfirm: (
+            type: TransactionType,
+            category: CategoryEntity,
+            amountCents: Long,
+            merchant: String,
+            note: String,
+            userChangedCategory: Boolean
+        ) -> Unit,
+        val onIgnore: () -> Unit
+    )
+
+    private val pendingLock = Any()
+    private var activeRequest: OverlayRequest? = null
+    private val pendingQueue = ArrayDeque<OverlayRequest>()
+
     private var currentWrapper: View? = null
     private var currentContainer: View? = null
+    private var currentBadgeUpdater: ((queuedCount: Int) -> Unit)? = null
     private var progressAnimator: ObjectAnimator? = null
     private var countdownTickRunnable: Runnable? = null
+    private var countdownDeadlineRunnable: Runnable? = null
+    private var dismissFallbackRunnable: Runnable? = null
+
+    @Volatile
     private var isDismissing: Boolean = false
 
     @Volatile
     private var activeFingerprint: String? = null
 
     fun isShowingFingerprint(fingerprint: String): Boolean {
-        return activeFingerprint != null && activeFingerprint == fingerprint && !isDismissing
+        return synchronized(pendingLock) {
+            (activeRequest?.candidate?.fingerprint == fingerprint && !isDismissing) ||
+                pendingQueue.any { it.candidate.fingerprint == fingerprint }
+        }
+    }
+
+    /**
+     * Checks whether an identical/compatible bill is currently displayed OR waiting in the FIFO queue,
+     * while allowing distinct merchants/order IDs with the same amount & channel to enqueue cleanly.
+     */
+    fun hasPendingMatch(candidate: BillCandidate): Boolean = synchronized(pendingLock) {
+        hasPendingMatchLocked(candidate)
+    }
+
+    private fun hasPendingMatchLocked(candidate: BillCandidate): Boolean {
+        val active = activeRequest
+        if (active != null && !isDismissing && isSamePendingBill(active.candidate, candidate)) {
+            return true
+        }
+        return pendingQueue.any { isSamePendingBill(it.candidate, candidate) }
+    }
+
+    private fun isSamePendingBill(existing: BillCandidate, incoming: BillCandidate): Boolean {
+        return BillDeduplicator.isLikelySameBill(
+            existingChannel = existing.channel,
+            existingType = existing.type,
+            existingAmountCents = existing.amountCents,
+            existingMerchant = existing.merchant,
+            existingRawSummary = existing.rawSummary,
+            incoming = incoming
+        )
     }
 
     fun show(
@@ -84,11 +141,119 @@ class ConfirmOverlayManager(private val context: Context) {
         ) -> Unit,
         onIgnore: () -> Unit
     ) {
-        if (!Settings.canDrawOverlays(context)) return
+        val request = OverlayRequest(
+            candidate = candidate,
+            initialClassification = initialClassification,
+            allCategories = allCategories,
+            countdownSeconds = countdownSeconds,
+            onConfirm = onConfirm,
+            onIgnore = onIgnore
+        )
 
-        mainHandler.post {
-            dismissImmediate()
+        if (!Settings.canDrawOverlays(context)) {
+            fallbackAutoConfirm(request)
+            return
+        }
 
+        val autoConfirmOverflow: Boolean
+        val accepted = synchronized(pendingLock) {
+            if (hasPendingMatchLocked(candidate)) {
+                autoConfirmOverflow = false
+                false
+            } else if (pendingQueue.size >= MAX_PENDING_QUEUE) {
+                // Only auto-confirm overflow when countdown auto-confirm is enabled; never bypass manual confirmation (countdownSeconds == 0)
+                if (countdownSeconds > 0) {
+                    autoConfirmOverflow = true
+                    false
+                } else if (pendingQueue.size < MAX_MANUAL_PENDING_QUEUE) {
+                    autoConfirmOverflow = false
+                    pendingQueue.addLast(request)
+                    true
+                } else {
+                    autoConfirmOverflow = false
+                    false
+                }
+            } else {
+                autoConfirmOverflow = false
+                pendingQueue.addLast(request)
+                true
+            }
+        }
+        if (autoConfirmOverflow) {
+            fallbackAutoConfirm(request)
+            return
+        }
+        if (!accepted) return
+
+        scheduleDrainOnMain()
+    }
+
+    private fun scheduleDrainOnMain() {
+        mainHandler.removeCallbacks(drainRunnable)
+        mainHandler.post(drainRunnable)
+    }
+
+    private val drainRunnable = Runnable { drainQueueOnMain() }
+
+    private fun drainQueueOnMain() {
+        while (true) {
+            val queuedCount = synchronized(pendingLock) { pendingQueue.size }
+            if (currentWrapper != null || isDismissing) {
+                // Never preempt/drop an unconfirmed active card; notify the user that another bill is queued
+                currentBadgeUpdater?.invoke(queuedCount)
+                return
+            }
+            val next = synchronized(pendingLock) {
+                if (pendingQueue.isEmpty()) {
+                    activeRequest = null
+                    null
+                } else {
+                    pendingQueue.removeFirst().also { activeRequest = it }
+                }
+            } ?: return
+
+            // Iterative loop: if presentRequestOnMain fails immediately (no permission/empty categories/addView error),
+            // it returns false after fallback and we seamlessly advance to the next item without recursion!
+            if (presentRequestOnMain(next)) {
+                return
+            }
+        }
+    }
+
+    private fun fallbackAutoConfirm(req: OverlayRequest) {
+        val cats = req.allCategories.filter { it.type == req.candidate.type.name }.ifEmpty { req.allCategories }
+        val fallbackCat = cats.firstOrNull { it.id == req.initialClassification.categoryId } ?: cats.firstOrNull() ?: return
+        req.onConfirm(
+            req.candidate.type,
+            fallbackCat,
+            req.candidate.amountCents,
+            req.candidate.merchant.ifBlank { req.candidate.channel.label },
+            "",
+            false
+        )
+    }
+
+    /**
+     * Returns true if the overlay card was successfully added and is now active on screen;
+     * returns false if it fell back immediately so [drainQueueOnMain] can iteratively advance.
+     */
+    private fun presentRequestOnMain(request: OverlayRequest): Boolean {
+        val candidate = request.candidate
+        val initialClassification = request.initialClassification
+        val allCategories = request.allCategories
+        val countdownSeconds = request.countdownSeconds
+        val onConfirm = request.onConfirm
+        val onIgnore = request.onIgnore
+
+        if (!Settings.canDrawOverlays(context)) {
+            synchronized(pendingLock) {
+                if (activeRequest === request) activeRequest = null
+            }
+            fallbackAutoConfirm(request)
+            return false
+        }
+
+        run {
             var selectedType = candidate.type
             fun categoriesFor(type: TransactionType): List<CategoryEntity> {
                 val matched = allCategories.filter { it.type == type.name }
@@ -98,12 +263,20 @@ class ConfirmOverlayManager(private val context: Context) {
             val initialCats = categoriesFor(selectedType)
             val selectedCatInitial = initialCats.firstOrNull { it.id == initialClassification.categoryId }
                 ?: initialCats.firstOrNull()
-                ?: return@post
+                ?: run {
+                    synchronized(pendingLock) {
+                        if (activeRequest === request) activeRequest = null
+                    }
+                    return false
+                }
 
             var selectedCategory = selectedCatInitial
             var userChangedCategory = false
             var isFocusableEnabled = false
             var countdownPaused = false
+            var touchSuspended = false
+            var activeDeadlineUptime = 0L
+            var remainingMsOnTouch = 0L
             var actionCommitted = false
 
             // Responsive overlay width (live WindowMetrics on API 30+ foldables/tablets, capped at 460dp centered)
@@ -162,8 +335,10 @@ class ConfirmOverlayManager(private val context: Context) {
                 gravity = Gravity.CENTER_VERTICAL
             }
 
+            val baseBadgeText = "${candidate.channel.shortLabel} · ${initialClassification.matchedTier.label}"
             val badgeView = TextView(context).apply {
-                text = "${candidate.channel.shortLabel} · ${initialClassification.matchedTier.label}"
+                val initialQueued = synchronized(pendingLock) { pendingQueue.size }
+                text = if (initialQueued > 0) "$baseBadgeText · 队列 +$initialQueued" else baseBadgeText
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(Color.parseColor("#2563EB"))
                 setPadding(dp(10), dp(3), dp(10), dp(3))
@@ -171,6 +346,9 @@ class ConfirmOverlayManager(private val context: Context) {
                     setColor(Color.parseColor("#E5F0FF"))
                     cornerRadius = dp(12).toFloat()
                 }
+            }
+            val badgeUpdater: (Int) -> Unit = { queued ->
+                badgeView.text = if (queued > 0) "$baseBadgeText · 队列 +$queued" else baseBadgeText
             }
 
             val countdownLabel = TextView(context).apply {
@@ -211,6 +389,7 @@ class ConfirmOverlayManager(private val context: Context) {
             fun pauseCountdown() {
                 if (countdownPaused) return
                 countdownPaused = true
+                touchSuspended = false
                 cancelTimers()
                 countdownLabel.text = "已暂停自动入账"
                 progressFill.animate().alpha(0.35f).setDuration(150L).start()
@@ -537,14 +716,15 @@ class ConfirmOverlayManager(private val context: Context) {
             )
 
             fun commitConfirm() {
-                if (actionCommitted) return
+                if (actionCommitted || isDismissing || activeRequest !== request || currentWrapper !== wrapper) return
                 actionCommitted = true
                 val parsedCents = MoneyFormat.parseYuanToCents(amountInput.text?.toString().orEmpty())
                     ?: candidate.amountCents
                 val finalMerchant = merchantInput.text?.toString()?.trim().orEmpty()
                     .ifBlank { candidate.merchant.ifBlank { candidate.channel.label } }
                 val note = noteInput.text?.toString()?.trim().orEmpty()
-                dismissAnimated {
+                // Submit persistence immediately BEFORE cosmetic exit animation so slow/cancelled animations can never delay or lose a bill!
+                try {
                     onConfirm(
                         selectedType,
                         selectedCategory,
@@ -553,13 +733,79 @@ class ConfirmOverlayManager(private val context: Context) {
                         note,
                         userChangedCategory
                     )
+                } finally {
+                    dismissAnimated(request)
                 }
             }
 
             fun commitIgnore() {
-                if (actionCommitted) return
+                if (actionCommitted || isDismissing || activeRequest !== request || currentWrapper !== wrapper) return
                 actionCommitted = true
-                dismissAnimated { onIgnore() }
+                try {
+                    onIgnore()
+                } finally {
+                    dismissAnimated(request)
+                }
+            }
+
+            fun startOrResumeCountdown(durationMs: Long) {
+                if (durationMs <= 0L || countdownPaused || isDismissing || actionCommitted || currentWrapper !== wrapper) return
+                cancelTimers()
+                val totalMs = (countdownSeconds * 1000L).coerceAtLeast(1L)
+                val startScale = (durationMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+                val deadlineUptime = SystemClock.uptimeMillis() + durationMs
+                activeDeadlineUptime = deadlineUptime
+
+                progressFill.post {
+                    if (currentWrapper !== wrapper || countdownPaused || touchSuspended || isDismissing || actionCommitted) return@post
+                    progressFill.pivotX = 0f
+                    progressFill.scaleX = startScale
+                    progressAnimator = ObjectAnimator.ofFloat(progressFill, View.SCALE_X, startScale, 0f).apply {
+                        duration = durationMs
+                        interpolator = LinearInterpolator()
+                        start()
+                    }
+                }
+
+                // Absolute uptime deadline guarantees exact expiration even under busy Main thread or Robolectric looper jumps
+                val deadlineCommit = Runnable {
+                    if (!countdownPaused && !touchSuspended && !isDismissing && !actionCommitted && currentWrapper === wrapper) {
+                        commitConfirm()
+                    }
+                }
+                countdownDeadlineRunnable = deadlineCommit
+                mainHandler.postAtTime(deadlineCommit, deadlineUptime)
+
+                val tick = object : Runnable {
+                    override fun run() {
+                        if (countdownPaused || touchSuspended || isDismissing || actionCommitted || currentWrapper !== wrapper) return
+                        val remainingMs = deadlineUptime - SystemClock.uptimeMillis()
+                        if (remainingMs <= 0L) {
+                            commitConfirm()
+                        } else {
+                            val sec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+                            countdownLabel.text = "${sec}s 后自动入账"
+                            mainHandler.postDelayed(this, minOf(1000L, remainingMs))
+                        }
+                    }
+                }
+                countdownTickRunnable = tick
+                val initialSec = ((durationMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+                countdownLabel.text = "${initialSec}s 后自动入账"
+                mainHandler.postDelayed(tick, minOf(1000L, durationMs))
+            }
+
+            fun suspendCountdownForTouch() {
+                if (countdownSeconds <= 0 || countdownPaused || touchSuspended || actionCommitted) return
+                touchSuspended = true
+                remainingMsOnTouch = (activeDeadlineUptime - SystemClock.uptimeMillis()).coerceAtLeast(800L)
+                cancelTimers()
+            }
+
+            fun resumeCountdownAfterTouch() {
+                if (!touchSuspended || countdownPaused || actionCommitted || isDismissing || currentWrapper !== wrapper) return
+                touchSuspended = false
+                startOrResumeCountdown(remainingMsOnTouch)
             }
 
             // 7. Action buttons
@@ -611,7 +857,8 @@ class ConfirmOverlayManager(private val context: Context) {
                 }
             }
             val grabberHolder = FrameLayout(context).apply {
-                setPadding(0, dp(8), 0, dp(1))
+                isClickable = true
+                setPadding(0, dp(10), 0, dp(4))
                 addView(
                     grabber,
                     FrameLayout.LayoutParams(dp(34), dp(3), Gravity.CENTER)
@@ -619,27 +866,30 @@ class ConfirmOverlayManager(private val context: Context) {
             }
             container.addView(grabberHolder)
 
-            // Interactive 1:1 swipe-up-to-dismiss gesture on non-scrolling chrome
+            // Interactive 1:1 swipe-up-to-dismiss gesture (dedicated grabber owns DOWN->MOVE->UP/CANCEL reliably)
             val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
             var downY = 0f
             var isDraggingUp = false
             var velocityTracker: VelocityTracker? = null
 
-            val swipeTouchListener = View.OnTouchListener { _, event ->
+            fun createSwipeListener(consumeDown: Boolean): View.OnTouchListener = View.OnTouchListener { _, event ->
+                if (isDismissing || actionCommitted) return@OnTouchListener false
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        if (!consumeDown) return@OnTouchListener false
                         downY = event.rawY
                         isDraggingUp = false
                         velocityTracker?.recycle()
                         velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
-                        pauseCountdown()
-                        false
+                        suspendCountdownForTouch()
+                        true
                     }
                     MotionEvent.ACTION_MOVE -> {
                         velocityTracker?.addMovement(event)
                         val dy = event.rawY - downY
                         if (!isDraggingUp && dy < -touchSlop) {
                             isDraggingUp = true
+                            container.animate().cancel()
                         }
                         if (isDraggingUp) {
                             val clamped = dy.coerceAtMost(0f)
@@ -647,11 +897,13 @@ class ConfirmOverlayManager(private val context: Context) {
                             container.alpha = (1f + clamped / dp(160)).coerceIn(0.45f, 1f)
                             true
                         } else {
-                            false
+                            consumeDown
                         }
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val isCancel = event.actionMasked == MotionEvent.ACTION_CANCEL
                         val vt = velocityTracker
+                        vt?.addMovement(event)
                         vt?.computeCurrentVelocity(1000)
                         val vy = vt?.yVelocity ?: 0f
                         vt?.recycle()
@@ -660,7 +912,7 @@ class ConfirmOverlayManager(private val context: Context) {
                         if (isDraggingUp) {
                             isDraggingUp = false
                             val moved = container.translationY
-                            if (moved < -dp(42) || vy < -850f) {
+                            if (!isCancel && (moved < -dp(42) || vy < -850f)) {
                                 commitIgnore()
                             } else {
                                 container.animate()
@@ -669,19 +921,29 @@ class ConfirmOverlayManager(private val context: Context) {
                                     .setDuration(200L)
                                     .setInterpolator(enterInterpolator)
                                     .start()
+                                resumeCountdownAfterTouch()
                             }
                             true
                         } else {
-                            false
+                            resumeCountdownAfterTouch()
+                            consumeDown
                         }
                     }
                     else -> false
                 }
             }
 
-            container.setOnTouchListener(swipeTouchListener)
-            headerRow.setOnTouchListener(swipeTouchListener)
-            grabberHolder.setOnTouchListener(swipeTouchListener)
+            wrapper.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                }
+            })
+
+            grabberHolder.setOnTouchListener(createSwipeListener(consumeDown = true))
+            headerRow.isClickable = true
+            headerRow.setOnTouchListener(createSwipeListener(consumeDown = true))
 
             wrapper.addView(
                 container,
@@ -699,84 +961,108 @@ class ConfirmOverlayManager(private val context: Context) {
             container.scaleX = 0.96f
             container.scaleY = 0.96f
 
-            runCatching {
+            val added = runCatching {
                 windowManager.addView(wrapper, params)
-                currentWrapper = wrapper
-                currentContainer = container
-                activeFingerprint = candidate.fingerprint
-                isDismissing = false
+                true
+            }.getOrDefault(false)
 
-                // Start fluid 120fps RenderThread entrance animation on first frame
-                container.post {
-                    container.animate()
-                        .translationY(0f)
-                        .alpha(1f)
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(290L)
-                        .setInterpolator(enterInterpolator)
-                        .withLayer()
-                        .start()
+            if (!added) {
+                // If WindowManager.addView failed (e.g. OEM denied overlay mid-flight), never drop the bill silently!
+                synchronized(pendingLock) {
+                    if (activeRequest === request) activeRequest = null
                 }
-
-                if (countdownSeconds > 0) {
-                    val totalMs = countdownSeconds * 1000L
-                    progressFill.post {
-                        progressFill.pivotX = 0f
-                        progressAnimator = ObjectAnimator.ofFloat(progressFill, View.SCALE_X, 1f, 0f).apply {
-                            duration = totalMs
-                            interpolator = LinearInterpolator()
-                            start()
-                        }
-                    }
-
-                    // Reliable 1Hz wall-clock countdown (independent of Developer Options animator scale)
-                    var remainingSec = countdownSeconds
-                    val tick = object : Runnable {
-                        override fun run() {
-                            if (countdownPaused || isDismissing) return
-                            remainingSec--
-                            if (remainingSec > 0) {
-                                countdownLabel.text = "${remainingSec}s 后自动入账"
-                                mainHandler.postDelayed(this, 1000L)
-                            } else {
-                                commitConfirm()
-                            }
-                        }
-                    }
-                    countdownTickRunnable = tick
-                    mainHandler.postDelayed(tick, 1000L)
-                }
+                fallbackAutoConfirm(request)
+                return false
             }
+
+            currentWrapper = wrapper
+            currentContainer = container
+            currentBadgeUpdater = badgeUpdater
+            activeFingerprint = candidate.fingerprint
+            isDismissing = false
+
+            // Start fluid RenderThread entrance animation on first frame (guarded against committed/dismissing state)
+            container.post {
+                if (currentWrapper !== wrapper || isDismissing || actionCommitted) return@post
+                container.animate()
+                    .translationY(0f)
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(290L)
+                    .setInterpolator(enterInterpolator)
+                    .withLayer()
+                    .start()
+            }
+
+            if (countdownSeconds > 0) {
+                startOrResumeCountdown(countdownSeconds * 1000L)
+            }
+            return true
         }
     }
 
     fun dismiss() {
-        mainHandler.post { dismissAnimated(null) }
+        val target = synchronized(pendingLock) { activeRequest }
+        mainHandler.post { dismissAnimated(target) }
     }
 
     private fun cancelTimers() {
         countdownTickRunnable?.let { mainHandler.removeCallbacks(it) }
         countdownTickRunnable = null
+        countdownDeadlineRunnable?.let { mainHandler.removeCallbacks(it) }
+        countdownDeadlineRunnable = null
         progressAnimator?.cancel()
         progressAnimator = null
     }
 
-    private fun dismissAnimated(onFinished: (() -> Unit)?) {
+    private fun dismissAnimated(request: OverlayRequest?) {
+        if (request != null) {
+            val isCurrent = synchronized(pendingLock) { activeRequest === request }
+            if (!isCurrent) return
+        }
         cancelTimers()
         val wrapper = currentWrapper
         val container = currentContainer
         if (wrapper == null || container == null) {
             activeFingerprint = null
+            currentBadgeUpdater = null
             isDismissing = false
-            onFinished?.invoke()
+            synchronized(pendingLock) {
+                if (request == null || activeRequest === request) activeRequest = null
+            }
+            scheduleDrainOnMain()
             return
         }
         if (isDismissing) return
         isDismissing = true
         activeFingerprint = null
+        currentBadgeUpdater = null
 
-        inputMethodManager?.hideSoftInputFromWindow(wrapper.windowToken, 0)
+        var finalized = false
+        fun finishRemoval() {
+            if (finalized) return
+            finalized = true
+            dismissFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            dismissFallbackRunnable = null
+            if (currentWrapper === wrapper) {
+                runCatching { windowManager.removeView(wrapper) }
+                currentWrapper = null
+                currentContainer = null
+                isDismissing = false
+            }
+            synchronized(pendingLock) {
+                if (request == null || activeRequest === request) activeRequest = null
+            }
+            scheduleDrainOnMain()
+        }
+
+        // Register unscaled 220ms fallback BEFORE touching IME or animations so no exception can ever stall the queue
+        val fallback = Runnable { finishRemoval() }
+        dismissFallbackRunnable = fallback
+        mainHandler.postDelayed(fallback, 220L)
+
+        runCatching { inputMethodManager?.hideSoftInputFromWindow(wrapper.windowToken, 0) }
 
         container.animate().cancel()
         container.animate()
@@ -787,28 +1073,8 @@ class ConfirmOverlayManager(private val context: Context) {
             .setDuration(190L)
             .setInterpolator(exitInterpolator)
             .withLayer()
-            .withEndAction {
-                if (currentWrapper === wrapper) {
-                    runCatching { windowManager.removeView(wrapper) }
-                    currentWrapper = null
-                    currentContainer = null
-                    isDismissing = false
-                }
-                onFinished?.invoke()
-            }
+            .withEndAction { finishRemoval() }
             .start()
-    }
-
-    private fun dismissImmediate() {
-        cancelTimers()
-        currentContainer?.animate()?.cancel()
-        currentWrapper?.let { v ->
-            runCatching { windowManager.removeView(v) }
-        }
-        currentWrapper = null
-        currentContainer = null
-        activeFingerprint = null
-        isDismissing = false
     }
 
     private fun disableForceDarkRecursively(view: View) {
@@ -852,4 +1118,9 @@ class ConfirmOverlayManager(private val context: Context) {
             value.toFloat(),
             context.resources.displayMetrics
         ).toInt()
+
+    companion object {
+        private const val MAX_PENDING_QUEUE = 64
+        private const val MAX_MANUAL_PENDING_QUEUE = 256
+    }
 }

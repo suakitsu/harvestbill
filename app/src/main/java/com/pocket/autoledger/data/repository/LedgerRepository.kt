@@ -205,6 +205,19 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         return transactionDao.findRecentByFingerprint(fingerprint, since)
     }
 
+    suspend fun findRecentDuplicates(
+        fingerprint: String,
+        windowMs: Long = 20_000L,
+        referenceTimestamp: Long = System.currentTimeMillis()
+    ): List<TransactionEntity> {
+        if (fingerprint.isBlank()) return emptyList()
+        return transactionDao.findRecentListByFingerprint(
+            fingerprint = fingerprint,
+            minMs = referenceTimestamp - windowMs,
+            maxMs = referenceTimestamp + windowMs
+        )
+    }
+
     suspend fun findRecentByAmountAndType(
         type: TransactionType,
         amountCents: Long,
@@ -212,6 +225,20 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     ): TransactionEntity? {
         val since = System.currentTimeMillis() - windowMs
         return transactionDao.findRecentByAmountAndType(type.name, amountCents, since)
+    }
+
+    suspend fun findRecentListByAmountAndType(
+        type: TransactionType,
+        amountCents: Long,
+        windowMs: Long = 20_000L,
+        referenceTimestamp: Long = System.currentTimeMillis()
+    ): List<TransactionEntity> {
+        return transactionDao.findRecentListByAmountAndType(
+            type = type.name,
+            amountCents = amountCents,
+            minMs = referenceTimestamp - windowMs,
+            maxMs = referenceTimestamp + windowMs
+        )
     }
 
     suspend fun getRulesForType(type: TransactionType): List<MerchantRuleEntity> {

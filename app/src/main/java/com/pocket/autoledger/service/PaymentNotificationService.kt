@@ -18,6 +18,11 @@ class PaymentNotificationService : NotificationListenerService() {
         isConnected = false
     }
 
+    override fun onDestroy() {
+        isConnected = false
+        super.onDestroy()
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         val pkg = sbn.packageName.orEmpty()

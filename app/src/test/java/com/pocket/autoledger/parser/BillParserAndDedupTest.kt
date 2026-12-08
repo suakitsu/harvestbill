@@ -1426,4 +1426,256 @@ class BillParserAndDedupTest {
         assertEquals(1, decodedActions[0].billsToAdd.size)
         assertEquals("便利店", decodedActions[0].billsToAdd[0].merchant)
     }
+
+    @Test
+    fun deduplicator_preservesDistinctMerchantsSameAmountWithin10sAndDedupsExactDuplicate() = runTest {
+        val t0 = 1_765_000_000_000L
+
+        // Helper mimicking real SQLite recent-rows lookup using referenceTimestamp
+        suspend fun runPair(firstMerchant: String, firstOrder: String, secondMerchant: String, secondOrder: String, gapMs: Long) {
+            val dedup = BillDeduplicator(windowMs = 20_000L)
+            val savedDb = mutableListOf<com.pocket.autoledger.data.db.TransactionEntity>()
+
+            val first = NotificationBillParser.parse(
+                packageName = WeChatScreenParser.PACKAGE_NAME,
+                title = "微信支付",
+                text = "付款成功 ¥12.00，收款方：$firstMerchant，订单号：$firstOrder",
+                nowMs = t0
+            )!!
+            val d1 = dedup.evaluate(
+                candidate = first,
+                findDbRecentList = { fp, win, refTs ->
+                    savedDb.filter { it.fingerprint == fp && it.timestamp >= refTs - win }
+                }
+            )
+            assertTrue("First bill must be accepted", d1 is DedupDecision.AcceptNew)
+            val id1 = 1L
+            savedDb += com.pocket.autoledger.data.db.TransactionEntity(
+                id = id1,
+                amountCents = first.amountCents,
+                type = first.type.name,
+                categoryId = 1L,
+                categoryName = "日用百货",
+                merchant = first.merchant,
+                paymentChannel = first.channel.name,
+                paymentMethod = first.paymentMethod,
+                note = "",
+                timestamp = first.timestamp,
+                captureSource = first.source.name,
+                rawSummary = first.rawSummary,
+                fingerprint = first.fingerprint
+            )
+            dedup.markSaved(first, first.fingerprint, id1)
+
+            val second = NotificationBillParser.parse(
+                packageName = WeChatScreenParser.PACKAGE_NAME,
+                title = "微信支付",
+                text = "付款成功 ¥12.00，收款方：$secondMerchant，订单号：$secondOrder",
+                nowMs = t0 + gapMs
+            )!!
+            val d2 = dedup.evaluate(
+                candidate = second,
+                findDbRecentList = { fp, win, refTs ->
+                    savedDb.filter { it.fingerprint == fp && it.timestamp >= refTs - win }
+                }
+            )
+            assertTrue("Distinct merchant '$secondMerchant' after '$firstMerchant' (${gapMs}ms) must be accepted, got $d2", d2 is DedupDecision.AcceptNew)
+            val id2 = 2L
+            savedDb += com.pocket.autoledger.data.db.TransactionEntity(
+                id = id2,
+                amountCents = second.amountCents,
+                type = second.type.name,
+                categoryId = 1L,
+                categoryName = "日用百货",
+                merchant = second.merchant,
+                paymentChannel = second.channel.name,
+                paymentMethod = second.paymentMethod,
+                note = "",
+                timestamp = second.timestamp,
+                captureSource = second.source.name,
+                rawSummary = second.rawSummary,
+                fingerprint = second.fingerprint
+            )
+            dedup.markSaved(second, second.fingerprint, id2)
+
+            // Redelivering the FIRST order must still be dropped as duplicate even after the second distinct order arrived!
+            val redeliverFirst = first.copy(timestamp = t0 + gapMs + 2_000L)
+            val d3 = dedup.evaluate(
+                candidate = redeliverFirst,
+                findDbRecentList = { fp, win, refTs ->
+                    savedDb.filter { it.fingerprint == fp && it.timestamp >= refTs - win }
+                }
+            )
+            assertTrue("Redelivered first order must be dropped, got $d3", d3 is DedupDecision.DropDuplicate)
+            assertEquals(2, savedDb.size)
+            assertEquals(2400L, savedDb.sumOf { it.amountCents })
+        }
+
+        // 1. 青禾书店 -> 星河超市 (10s apart & exact 20.000s boundary)
+        runPair("青禾书店", "WX20261208001", "星河超市", "WX20261208002", 10_000L)
+        runPair("青禾书店", "WX20261208001", "星河超市", "WX20261208002", 20_000L)
+        // 2. Swapped order: 星河超市 -> 青禾书店 (10s apart)
+        runPair("星河超市", "WX20261208002", "青禾书店", "WX20261208001", 10_000L)
+        // 3. Same merchant, explicitly different order IDs (10s apart) -> both accepted
+        runPair("青禾书店", "WX20261208001", "青禾书店", "WX20261208002", 10_000L)
+
+        // 4. Different merchants WITHOUT order numbers (10s apart) -> still both accepted!
+        val dedupNoOrder = BillDeduplicator(windowMs = 20_000L)
+        val a = BillCandidate(1200L, TransactionType.EXPENSE, "青禾书店", PaymentChannel.WECHAT, timestamp = t0, source = CaptureSource.NOTIFICATION)
+        val b = BillCandidate(1200L, TransactionType.EXPENSE, "星河超市", PaymentChannel.WECHAT, timestamp = t0 + 10_000L, source = CaptureSource.NOTIFICATION)
+        assertTrue(dedupNoOrder.evaluate(a) is DedupDecision.AcceptNew)
+        assertTrue(dedupNoOrder.evaluate(b) is DedupDecision.AcceptNew)
+
+        // 5. Same merchant WITHOUT order numbers: 20.000s -> DropDuplicate, 20.001s -> AcceptNew
+        val dedupBoundary = BillDeduplicator(windowMs = 20_000L)
+        assertTrue(dedupBoundary.evaluate(a) is DedupDecision.AcceptNew)
+        assertTrue(dedupBoundary.evaluate(a.copy(timestamp = t0 + 20_000L)) is DedupDecision.DropDuplicate)
+        assertTrue(dedupBoundary.evaluate(a.copy(timestamp = t0 + 20_001L)) is DedupDecision.AcceptNew)
+
+        // 6. Plain English "Order payment successful" must NOT manufacture a fake order token "payment"
+        assertNull(BillDeduplicator.extractOrderToken("Order payment successful"))
+        assertEquals("wx20261208001", BillDeduplicator.extractOrderToken("付款成功，订单号：WX20261208001"))
+
+        // 7. Reverse-order delivery (t0 + 10s then t0) for same bill must STILL deduplicate!
+        val dedupReverse = BillDeduplicator(windowMs = 20_000L)
+        assertTrue(dedupReverse.evaluate(a.copy(timestamp = t0 + 10_000L)) is DedupDecision.AcceptNew)
+        assertTrue(dedupReverse.evaluate(a.copy(timestamp = t0)) is DedupDecision.DropDuplicate)
+
+        // 8. Ignoring order WX0001 at 青禾书店 must NOT suppress distinct order WX0002 at 青禾书店
+        val dedupIgnore = BillDeduplicator(windowMs = 20_000L)
+        val ord1 = a.copy(rawSummary = "付款12.00元 收款方:青禾书店 订单号:WX0001")
+        val ord2 = a.copy(timestamp = t0 + 5_000L, rawSummary = "付款12.00元 收款方:青禾书店 订单号:WX0002")
+        assertTrue(dedupIgnore.evaluate(ord1) is DedupDecision.AcceptNew)
+        dedupIgnore.markIgnored(ord1)
+        assertTrue(dedupIgnore.evaluate(ord1.copy(timestamp = t0 + 3_000L)) is DedupDecision.DropDuplicate)
+        assertTrue(dedupIgnore.evaluate(ord2) is DedupDecision.AcceptNew)
+    }
+
+    @Test
+    fun `dual partner audit hardening - cold cache order dedup, distinct branches, token filtering, priority, and rollback`() = runTest {
+        val t0 = 1_765_000_000_000L
+
+        // 1. Cold-cache (brand new BillDeduplicator instance) 22s redelivery of explicit order MUST drop via DB lookup!
+        val firstOrd = BillCandidate(
+            amountCents = 1200L,
+            type = TransactionType.EXPENSE,
+            merchant = "青禾书店",
+            channel = PaymentChannel.WECHAT,
+            timestamp = t0,
+            source = CaptureSource.NOTIFICATION,
+            rawSummary = "微信支付 12.00元 收款方:青禾书店 交易单号:WX20261208999"
+        )
+        val persistedRow = com.pocket.autoledger.data.db.TransactionEntity(
+            id = 101L,
+            amountCents = firstOrd.amountCents,
+            type = firstOrd.type.name,
+            categoryId = 1L,
+            categoryName = "购物",
+            merchant = firstOrd.merchant,
+            paymentChannel = firstOrd.channel.name,
+            paymentMethod = "零钱",
+            timestamp = firstOrd.timestamp,
+            captureSource = firstOrd.source.name,
+            rawSummary = firstOrd.rawSummary,
+            fingerprint = firstOrd.fingerprint
+        )
+        val coldDedup = BillDeduplicator(windowMs = 20_000L, repeatScreenWindowMs = 120_000L)
+        val redeliverAt22s = firstOrd.copy(timestamp = t0 + 22_000L)
+        val coldDecision = coldDedup.evaluate(
+            candidate = redeliverAt22s,
+            findDbRecentList = { fp, win, refTs ->
+                // Simulate real symmetric SQL window: [refTs - win, refTs + win]
+                listOf(persistedRow).filter {
+                    it.fingerprint == fp && it.timestamp in (refTs - win)..(refTs + win)
+                }
+            }
+        )
+        assertTrue("Cold-cache 22s explicit-order redelivery must drop, got $coldDecision", coldDecision is DedupDecision.DropDuplicate)
+
+        // 2. Distinct store branches with same amount within 10s must BOTH be accepted!
+        val branchDedup = BillDeduplicator(windowMs = 20_000L)
+        val branchA = BillCandidate(1200L, TransactionType.EXPENSE, "瑞幸咖啡(东门店)", PaymentChannel.WECHAT, timestamp = t0, source = CaptureSource.NOTIFICATION)
+        val branchB = BillCandidate(1200L, TransactionType.EXPENSE, "瑞幸咖啡(西门店)", PaymentChannel.WECHAT, timestamp = t0 + 10_000L, source = CaptureSource.NOTIFICATION)
+        assertTrue(branchDedup.evaluate(branchA) is DedupDecision.AcceptNew)
+        assertTrue("Distinct branches must not merge", branchDedup.evaluate(branchB) is DedupDecision.AcceptNew)
+
+        // 3. Order token extraction rejects dates, decimals (incl. long backtracking cases), short 4-digit tails, substring 'preorder id',
+        //    preserves short alphanumeric IDs (AB123/AB124), and iterates past invalid first match
+        assertNull(BillDeduplicator.extractOrderToken("订单号：2026-12-08"))
+        assertNull(BillDeduplicator.extractOrderToken("单号:1234.56"))
+        assertNull(BillDeduplicator.extractOrderToken("参考号:1234567.89"))
+        assertNull(BillDeduplicator.extractOrderToken("参考号:1234567.01"))
+        assertNull(BillDeduplicator.extractOrderToken("单号:1234"))
+        assertNull(BillDeduplicator.extractOrderToken("preorder id: AB123456"))
+        assertEquals("ab123", BillDeduplicator.extractOrderToken("订单号:AB123"))
+        assertEquals("wx0001", BillDeduplicator.extractOrderToken("订单号:unknown 交易单号:WX0001"))
+        assertEquals("202612080001", BillDeduplicator.extractOrderToken("交易号:202612080001"))
+        assertEquals("abc12345", BillDeduplicator.extractOrderToken("银行参考号:ABC12345"))
+
+        // 3.5. Short distinct alphanumeric orders (AB123 vs AB124) at same merchant within 10s must BOTH be accepted
+        val shortOrdDedup = BillDeduplicator(windowMs = 20_000L)
+        val short1 = BillCandidate(1200L, TransactionType.EXPENSE, "青禾书店", PaymentChannel.WECHAT, timestamp = t0, source = CaptureSource.NOTIFICATION, rawSummary = "付款12元 订单号:AB123")
+        val short2 = BillCandidate(1200L, TransactionType.EXPENSE, "青禾书店", PaymentChannel.WECHAT, timestamp = t0 + 10_000L, source = CaptureSource.NOTIFICATION, rawSummary = "付款12元 订单号:AB124")
+        assertTrue(shortOrdDedup.evaluate(short1) is DedupDecision.AcceptNew)
+        assertTrue("Distinct short alphanumeric orders must both be kept", shortOrdDedup.evaluate(short2) is DedupDecision.AcceptNew)
+
+        // 4. Exact explicit order match takes priority over a newer orderless entry when incoming merchant is generic!
+        val priorityDedup = BillDeduplicator(windowMs = 20_000L)
+        val entryA = BillCandidate(
+            amountCents = 1200L,
+            type = TransactionType.EXPENSE,
+            merchant = "青禾书店",
+            channel = PaymentChannel.WECHAT,
+            paymentMethod = "",
+            timestamp = t0,
+            source = CaptureSource.NOTIFICATION,
+            rawSummary = "付款12.00元 收款方:青禾书店 订单号:WX777888"
+        )
+        val entryB = BillCandidate(
+            amountCents = 1200L,
+            type = TransactionType.EXPENSE,
+            merchant = "星河超市",
+            channel = PaymentChannel.WECHAT,
+            paymentMethod = "",
+            timestamp = t0 + 2_000L,
+            source = CaptureSource.NOTIFICATION,
+            rawSummary = "付款12.00元 收款方:星河超市"
+        )
+        assertTrue(priorityDedup.evaluate(entryA) is DedupDecision.AcceptNew)
+        priorityDedup.markSaved(entryA, entryA.fingerprint, 501L)
+        assertTrue(priorityDedup.evaluate(entryB) is DedupDecision.AcceptNew)
+        priorityDedup.markSaved(entryB, entryB.fingerprint, 502L)
+
+        val genericWithOrderA = BillCandidate(
+            amountCents = 1200L,
+            type = TransactionType.EXPENSE,
+            merchant = "微信支付",
+            channel = PaymentChannel.WECHAT,
+            paymentMethod = "招商银行储蓄卡(8888)",
+            timestamp = t0 + 4_000L,
+            source = CaptureSource.NOTIFICATION,
+            rawSummary = "微信支付成功 订单号:WX777888"
+        )
+        val prioDecision = priorityDedup.evaluate(genericWithOrderA)
+        assertTrue("Expected MergeIntoExisting for order A, got $prioDecision", prioDecision is DedupDecision.MergeIntoExisting)
+        assertEquals(501L, (prioDecision as DedupDecision.MergeIntoExisting).existingTransactionId)
+
+        // 5. Failed pre-insert save followed by releasePending MUST allow immediate retry as AcceptNew!
+        val rollbackDedup = BillDeduplicator(windowMs = 20_000L)
+        val screenBill = BillCandidate(
+            amountCents = 2500L,
+            type = TransactionType.EXPENSE,
+            merchant = "全家便利店",
+            channel = PaymentChannel.ALIPAY,
+            timestamp = t0,
+            source = CaptureSource.ACCESSIBILITY,
+            rawSummary = "支付宝付款成功 25.00元 全家便利店"
+        )
+        assertTrue(rollbackDedup.evaluate(screenBill) is DedupDecision.AcceptNew)
+        rollbackDedup.releasePending(screenBill)
+        assertTrue(
+            "Retry after releasePending must be accepted",
+            rollbackDedup.evaluate(screenBill.copy(timestamp = t0 + 500L)) is DedupDecision.AcceptNew
+        )
+    }
 }

@@ -5,6 +5,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.SystemClock
 import kotlin.math.sqrt
 
 /**
@@ -27,11 +28,15 @@ class ShakeTriggerManager(
 
     fun setEnabled(enabled: Boolean) {
         if (enabled && !isRegistered && accelerometer != null) {
-            sensorManager?.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_NORMAL)
-            isRegistered = true
+            isRegistered = sensorManager?.registerListener(
+                this,
+                accelerometer,
+                SensorManager.SENSOR_DELAY_NORMAL
+            ) == true
         } else if (!enabled && isRegistered) {
             sensorManager?.unregisterListener(this)
             isRegistered = false
+            shakeCount = 0
         }
     }
 
@@ -43,8 +48,8 @@ class ShakeTriggerManager(
         val gForce = sqrt(gx * gx + gy * gy + gz * gz)
 
         if (gForce > 2.55f) {
-            val now = System.currentTimeMillis()
-            if (now - lastTriggerMs < 3_500L) return
+            val now = SystemClock.elapsedRealtime()
+            if (lastTriggerMs != 0L && now - lastTriggerMs < 3_500L) return
             if (now - lastShakeSpikeMs > 650L) {
                 shakeCount = 0
             }

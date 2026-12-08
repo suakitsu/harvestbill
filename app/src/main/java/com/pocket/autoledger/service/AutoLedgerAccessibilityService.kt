@@ -25,8 +25,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Low-power, event-throttled AccessibilityService.
@@ -462,16 +464,28 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             mainExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
-                    serviceScope.launch {
-                        val hwBuffer = screenshot.hardwareBuffer
-                        val colorSpace = screenshot.colorSpace
+                    val hwBuffer = screenshot.hardwareBuffer
+                    val colorSpace = screenshot.colorSpace
+                    val bufferClosed = AtomicBoolean(false)
+                    fun closeBufferOnce() {
+                        if (bufferClosed.compareAndSet(false, true)) {
+                            runCatching { hwBuffer.close() }
+                        }
+                    }
+                    if (!isRunning || !serviceScope.isActive) {
+                        closeBufferOnce()
+                        return
+                    }
+                    val job = serviceScope.launch {
                         val swBitmap = try {
                             val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
-                            val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                            wrapped?.recycle()
-                            copy
+                            try {
+                                wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                            } finally {
+                                wrapped?.recycle()
+                            }
                         } finally {
-                            hwBuffer.close()
+                            closeBufferOnce()
                         } ?: return@launch
 
                         try {
@@ -509,6 +523,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                             if (!swBitmap.isRecycled) swBitmap.recycle()
                         }
                     }
+                    job.invokeOnCompletion { closeBufferOnce() }
                 }
 
                 override fun onFailure(errorCode: Int) {
@@ -549,9 +564,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         depth: Int,
         maxDepth: Int,
         maxNodes: Int,
-        includeViewId: Boolean = false
+        includeViewId: Boolean = false,
+        visitedBudget: IntArray = intArrayOf(MAX_VISITED_NODES)
     ) {
-        if (node == null || depth > maxDepth || out.size >= maxNodes) return
+        if (node == null || depth > maxDepth || out.size >= maxNodes || visitedBudget[0] <= 0 || !serviceScope.isActive) return
+        visitedBudget[0]--
         // Skip hidden/off-screen subtrees to slash Binder IPC and prevent off-screen ads eating node budget
         if (depth > 0 && !node.isVisibleToUser) return
 
@@ -565,11 +582,14 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             out += if (includeViewId && viewId.isNotEmpty()) "[$viewId/desc] $desc" else desc
         }
 
+        if (depth >= maxDepth) return
         val count = node.childCount
         for (i in 0 until count) {
-            if (out.size >= maxNodes) break
+            if (out.size >= maxNodes || visitedBudget[0] <= 0 || !serviceScope.isActive) break
+            // Deduct Binder IPC budget BEFORE calling getChild(i), even when child is null
+            visitedBudget[0]--
             val child = node.getChild(i) ?: continue
-            collectVisibleTexts(child, out, depth + 1, maxDepth, maxNodes, includeViewId)
+            collectVisibleTexts(child, out, depth + 1, maxDepth, maxNodes, includeViewId, visitedBudget)
         }
     }
 
@@ -581,14 +601,16 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         shakeTrigger = null
         isRunning = false
         instanceRef = null
+        mainHandler.removeCallbacksAndMessages(null)
         serviceScope.cancel()
         KeepAliveForegroundService.refreshIfNeeded(this)
     }
 
     companion object {
-        // Depth 22 reaches deep Alipay BirdNest/MspContainer result trees while isVisibleToUser skips hidden bloat
+        // Depth 22 reaches deep Alipay BirdNest/MspContainer result trees while isVisibleToUser + visitedBudget cap Binder IPC
         private const val MAX_DEPTH = 22
         private const val MAX_NODES = 120
+        private const val MAX_VISITED_NODES = 480
         private const val AUTO_OCR_COOLDOWN_MS = 20_000L
 
         private val WECHAT_SKIP_CLASSES = listOf(

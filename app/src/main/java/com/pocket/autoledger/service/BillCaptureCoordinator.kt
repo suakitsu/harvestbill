@@ -20,10 +20,16 @@ import com.pocket.autoledger.parser.BillCandidate
 import com.pocket.autoledger.parser.BillDeduplicator
 import com.pocket.autoledger.parser.DedupDecision
 import com.pocket.autoledger.util.NotificationHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 class BillCaptureCoordinator(
     private val context: Context,
@@ -32,11 +38,36 @@ class BillCaptureCoordinator(
     private val classifier: BillClassifier
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val captureMutex = Mutex()
     private val deduplicator = BillDeduplicator(
         windowMs = 20_000L,
         repeatScreenWindowMs = 120_000L
     )
     private val overlayManager = ConfirmOverlayManager(context)
+    private val inFlightLock = Any()
+    private val inFlightCandidates = ArrayList<BillCandidate>()
+
+    private fun hasInFlightMatch(candidate: BillCandidate): Boolean = synchronized(inFlightLock) {
+        inFlightCandidates.any { existing ->
+            BillDeduplicator.isLikelySameBill(
+                existingChannel = existing.channel,
+                existingType = existing.type,
+                existingAmountCents = existing.amountCents,
+                existingMerchant = existing.merchant,
+                existingRawSummary = existing.rawSummary,
+                incoming = candidate
+            )
+        }
+    }
+
+    private fun addInFlight(candidate: BillCandidate) = synchronized(inFlightLock) {
+        inFlightCandidates.add(candidate)
+    }
+
+    private fun removeInFlight(candidate: BillCandidate) = synchronized(inFlightLock) {
+        val idx = inFlightCandidates.indexOfFirst { it === candidate }
+        if (idx >= 0) inFlightCandidates.removeAt(idx)
+    }
 
     fun onCandidateCaptured(
         candidate: BillCandidate,
@@ -55,6 +86,17 @@ class BillCaptureCoordinator(
         bypassEnabledCheck: Boolean = false,
         bypassDedup: Boolean = false
     ) {
+        captureMutex.withLock {
+            processCandidateLocked(candidate, sourcePackage, bypassEnabledCheck, bypassDedup)
+        }
+    }
+
+    private suspend fun processCandidateLocked(
+        candidate: BillCandidate,
+        sourcePackage: String,
+        bypassEnabledCheck: Boolean,
+        bypassDedup: Boolean
+    ) {
         repository.ensureInitialized()
         val settings = settingsStore.current()
         if (!bypassEnabledCheck) {
@@ -70,17 +112,18 @@ class BillCaptureCoordinator(
             if (candidate.type == TransactionType.TRANSFER && !settings.recordTransfers) return
         }
 
+        var acceptedByDedup = false
         if (!bypassDedup) {
-            // If the floating confirmation popup is already showing for this exact bill fingerprint, don't flicker/re-pop
-            if (overlayManager.isShowingFingerprint(candidate.fingerprint)) {
+            // If the floating confirmation popup is already showing/queued OR its IO commit/ignore is still in-flight, don't flicker/re-pop
+            if (overlayManager.hasPendingMatch(candidate) || hasInFlightMatch(candidate)) {
                 return
             }
 
             val decision = deduplicator.evaluate(
                 candidate = candidate,
-                findDbRecent = { fp, win -> repository.findRecentDuplicate(fp, win) },
-                findDbRecentCrossChannel = { type, amount, win ->
-                    repository.findRecentByAmountAndType(type, amount, win)
+                findDbRecentList = { fp, win, refTs -> repository.findRecentDuplicates(fp, win, refTs) },
+                findDbRecentCrossChannelList = { type, amount, win, refTs ->
+                    repository.findRecentListByAmountAndType(type, amount, win, refTs)
                 }
             )
 
@@ -131,28 +174,43 @@ class BillCaptureCoordinator(
                     return
                 }
 
-                DedupDecision.AcceptNew -> Unit
+                DedupDecision.AcceptNew -> {
+                    acceptedByDedup = true
+                }
             }
         }
 
-        val classification = classifier.classify(
-            merchant = candidate.merchant,
-            rawSummary = candidate.rawSummary,
-            amountCents = candidate.amountCents,
-            type = candidate.type,
-            settings = settings
-        )
+        val classification = try {
+            classifier.classify(
+                merchant = candidate.merchant,
+                rawSummary = candidate.rawSummary,
+                amountCents = candidate.amountCents,
+                type = candidate.type,
+                settings = settings
+            )
+        } catch (t: Throwable) {
+            if (acceptedByDedup) withContext(NonCancellable) { deduplicator.releasePending(candidate) }
+            if (t is CancellationException) throw t
+            return
+        }
 
-        val allCategories = repository.getAllCategories()
         val canDrawOverlay = Settings.canDrawOverlays(context)
 
         if (settings.recordMode == RecordMode.FLOATING_CONFIRM && canDrawOverlay) {
+            val allCategories = try {
+                repository.getAllCategories()
+            } catch (t: Throwable) {
+                if (acceptedByDedup) withContext(NonCancellable) { deduplicator.releasePending(candidate) }
+                if (t is CancellationException) throw t
+                return
+            }
             showFloatingConfirm(
                 candidate = candidate,
                 sourcePackage = sourcePackage,
                 classification = classification,
                 allCategories = allCategories,
-                countdownSeconds = settings.overlayCountdownSeconds
+                countdownSeconds = settings.overlayCountdownSeconds,
+                acceptedByDedup = acceptedByDedup
             )
         } else {
             saveDirectly(
@@ -165,7 +223,8 @@ class BillCaptureCoordinator(
                 amountCents = candidate.amountCents,
                 merchant = candidate.merchant,
                 classificationTag = classification.matchedTier.label,
-                notifyUser = true
+                notifyUser = true,
+                acceptedByDedup = acceptedByDedup
             )
         }
     }
@@ -175,48 +234,65 @@ class BillCaptureCoordinator(
         sourcePackage: String,
         classification: ClassificationResult,
         allCategories: List<CategoryEntity>,
-        countdownSeconds: Int
+        countdownSeconds: Int,
+        acceptedByDedup: Boolean
     ) {
+        val settled = AtomicBoolean(false)
         overlayManager.show(
             candidate = candidate,
             initialClassification = classification,
             allCategories = allCategories,
             countdownSeconds = countdownSeconds,
             onConfirm = { chosenType, chosenCat, editedAmountCents, editedMerchant, note, userChangedCategory ->
+                if (!settled.compareAndSet(false, true)) return@show
+                addInFlight(candidate)
                 scope.launch {
-                    saveDirectly(
-                        candidate = candidate,
-                        finalType = chosenType,
-                        sourcePackage = sourcePackage,
-                        categoryId = chosenCat.id,
-                        categoryName = chosenCat.name,
-                        note = note,
-                        amountCents = editedAmountCents,
-                        merchant = editedMerchant,
-                        classificationTag = if (userChangedCategory) "手动微调" else classification.matchedTier.label,
-                        notifyUser = false
-                    )
-                    if (userChangedCategory && editedMerchant.isNotBlank()) {
-                        repository.learnMerchantRule(
-                            merchant = editedMerchant,
+                    try {
+                        val saved = saveDirectly(
+                            candidate = candidate,
+                            finalType = chosenType,
+                            sourcePackage = sourcePackage,
                             categoryId = chosenCat.id,
                             categoryName = chosenCat.name,
-                            type = chosenType,
-                            source = RuleSource.USER_LEARNED
+                            note = note,
+                            amountCents = editedAmountCents,
+                            merchant = editedMerchant,
+                            classificationTag = if (userChangedCategory) "手动微调" else classification.matchedTier.label,
+                            notifyUser = false,
+                            acceptedByDedup = acceptedByDedup
                         )
+                        if (saved && userChangedCategory && editedMerchant.isNotBlank()) {
+                            runCatching {
+                                repository.learnMerchantRule(
+                                    merchant = editedMerchant,
+                                    categoryId = chosenCat.id,
+                                    categoryName = chosenCat.name,
+                                    type = chosenType,
+                                    source = RuleSource.USER_LEARNED
+                                )
+                            }
+                        }
+                    } finally {
+                        removeInFlight(candidate)
                     }
                 }
             },
             onIgnore = {
+                if (!settled.compareAndSet(false, true)) return@show
+                addInFlight(candidate)
                 scope.launch {
-                    deduplicator.markIgnored(candidate)
-                    repository.logCapture(
-                        source = candidate.source.name,
-                        packageName = sourcePackage,
-                        status = CaptureStatus.IGNORED_USER,
-                        summary = "用户忽略：${candidate.merchant} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)}",
-                        rawText = candidate.rawSummary
-                    )
+                    try {
+                        deduplicator.markIgnored(candidate)
+                        repository.logCapture(
+                            source = candidate.source.name,
+                            packageName = sourcePackage,
+                            status = CaptureStatus.IGNORED_USER,
+                            summary = "用户忽略：${candidate.merchant} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)}",
+                            rawText = candidate.rawSummary
+                        )
+                    } finally {
+                        removeInFlight(candidate)
+                    }
                 }
             }
         )
@@ -232,8 +308,9 @@ class BillCaptureCoordinator(
         amountCents: Long,
         merchant: String,
         classificationTag: String,
-        notifyUser: Boolean
-    ) {
+        notifyUser: Boolean,
+        acceptedByDedup: Boolean
+    ): Boolean {
         val entity = TransactionEntity(
             amountCents = amountCents,
             type = finalType.name,
@@ -248,29 +325,39 @@ class BillCaptureCoordinator(
             rawSummary = candidate.rawSummary,
             fingerprint = BillCandidate.buildFingerprint(candidate.channel, finalType, amountCents)
         )
-        val newId = repository.insertTransaction(entity)
-        deduplicator.markSaved(candidate.fingerprint, newId)
-        deduplicator.markSaved(entity.fingerprint, newId)
+        val newId = try {
+            repository.insertTransaction(entity)
+        } catch (t: Throwable) {
+            if (acceptedByDedup) withContext(NonCancellable) { deduplicator.releasePending(candidate) }
+            if (t is CancellationException) throw t
+            return false
+        }
+        deduplicator.markSaved(candidate, entity.fingerprint, newId)
 
-        repository.logCapture(
-            source = candidate.source.name,
-            packageName = sourcePackage,
-            status = CaptureStatus.RECORDED,
-            summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(amountCents, finalType)} · $merchant → $categoryName ($classificationTag)",
-            rawText = candidate.rawSummary
-        )
-
-        if (notifyUser) {
-            NotificationHelper.showSilentRecordedNotification(
-                context = context,
-                txId = newId,
-                amountCents = amountCents,
-                type = finalType,
-                categoryName = categoryName,
-                merchant = merchant,
-                channel = candidate.channel
+        runCatching {
+            repository.logCapture(
+                source = candidate.source.name,
+                packageName = sourcePackage,
+                status = CaptureStatus.RECORDED,
+                summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(amountCents, finalType)} · $merchant → $categoryName ($classificationTag)",
+                rawText = candidate.rawSummary
             )
         }
+
+        if (notifyUser) {
+            runCatching {
+                NotificationHelper.showSilentRecordedNotification(
+                    context = context,
+                    txId = newId,
+                    amountCents = amountCents,
+                    type = finalType,
+                    categoryName = categoryName,
+                    merchant = merchant,
+                    channel = candidate.channel
+                )
+            }
+        }
+        return true
     }
 
     fun simulatePayment(channel: PaymentChannel) {

@@ -95,12 +95,32 @@ interface TransactionDao {
     @Query(
         """
         SELECT * FROM transactions
+        WHERE fingerprint = :fingerprint AND timestamp >= :minMs AND timestamp <= :maxMs
+        ORDER BY timestamp DESC
+        LIMIT 10
+        """
+    )
+    suspend fun findRecentListByFingerprint(fingerprint: String, minMs: Long, maxMs: Long): List<TransactionEntity>
+
+    @Query(
+        """
+        SELECT * FROM transactions
         WHERE type = :type AND amountCents = :amountCents AND timestamp >= :sinceMs
         ORDER BY timestamp DESC
         LIMIT 1
         """
     )
     suspend fun findRecentByAmountAndType(type: String, amountCents: Long, sinceMs: Long): TransactionEntity?
+
+    @Query(
+        """
+        SELECT * FROM transactions
+        WHERE type = :type AND amountCents = :amountCents AND timestamp >= :minMs AND timestamp <= :maxMs
+        ORDER BY timestamp DESC
+        LIMIT 10
+        """
+    )
+    suspend fun findRecentListByAmountAndType(type: String, amountCents: Long, minMs: Long, maxMs: Long): List<TransactionEntity>
 
     @Query(
         """
