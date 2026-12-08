@@ -307,10 +307,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 postToast("已保存记账")
             } else {
-                val oldList = monthlyTransactions.value
-                val old = oldList.firstOrNull { it.id == existingId }
-                val updated = TransactionEntity(
-                    id = existingId,
+                // Always load the authoritative entity from DB so editing a cross-month search result
+                // never wipes captureSource, rawSummary, fingerprint, or isPinned!
+                val old = repository.getTransactionById(existingId)
+                if (old == null) {
+                    postToast("该账单已被删除，无法更新")
+                    return@launch
+                }
+                val updated = old.copy(
                     amountCents = amountCents,
                     type = type.name,
                     categoryId = category.id,
@@ -319,11 +323,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     paymentChannel = channel.name,
                     paymentMethod = paymentMethod,
                     note = note,
-                    timestamp = timestamp,
-                    captureSource = old?.captureSource ?: CaptureSource.MANUAL.name,
-                    rawSummary = old?.rawSummary ?: "",
-                    fingerprint = old?.fingerprint ?: "",
-                    isPinned = old?.isPinned ?: false
+                    timestamp = timestamp
                 )
                 repository.updateTransaction(updated, learnMerchant = true)
                 postToast("已更新账单，并记住该商户分类")
@@ -1392,10 +1392,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         card.newCategoryName.isNotBlank() -> {
                             sameTypeCats.firstOrNull { it.name == card.newCategoryName }
                                 ?: sameTypeCats.firstOrNull { it.name.contains(card.newCategoryName) }
+                                ?: if (typeChanged) sameTypeCats.lastOrNull() else null
                         }
-                        typeChanged -> sameTypeCats.firstOrNull()
+                        typeChanged -> sameTypeCats.lastOrNull()
                         else -> null
                     }
+                    // Never persist a cross-type category mismatch when type changed
+                    if (typeChanged && resolvedCat == null) return@forEach
                     val updated = existing.copy(
                         type = targetType.name,
                         categoryId = resolvedCat?.id ?: existing.categoryId,
@@ -1432,10 +1435,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fallbackNotice: String?
     ): AssistantMessage {
         // 1. Offline export intent ("导出Excel / 导出PDF / 导出图片 / 生成长图 / 导出CSV")
-        val wantsExport = text.contains("导出") || text.contains("生成") || text.contains("长图") ||
-            text.contains("报表") || text.contains("pdf", ignoreCase = true) ||
-            text.contains("excel", ignoreCase = true) || text.contains("xlsx", ignoreCase = true) ||
-            text.contains("csv", ignoreCase = true)
+        val negatesExport = text.contains("不要导出") || text.contains("别导出") || text.contains("不用导出")
+        val wantsExport = !negatesExport && (
+            text.contains("导出") || text.contains("长图") ||
+                text.contains("报表") || text.contains("pdf", ignoreCase = true) ||
+                text.contains("excel", ignoreCase = true) || text.contains("xlsx", ignoreCase = true) ||
+                text.contains("csv", ignoreCase = true) ||
+                (text.contains("生成") && (text.contains("表") || text.contains("图") || text.contains("文件")))
+            )
         if (wantsExport) {
             val format = when {
                 text.contains("pdf", ignoreCase = true) -> ExportFormat.PDF
@@ -1448,10 +1455,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 text.contains("上月") || text.contains("上个月") -> "LAST_MONTH"
                 else -> "CURRENT_MONTH"
             }
+            val typeFilter = when {
+                text.contains("只导出收入") || text.contains("收入报表") || text.contains("收入账单") || text.contains("本月收入") -> TransactionType.INCOME.name
+                text.contains("只导出支出") || text.contains("支出报表") || text.contains("支出账单") || text.contains("本月支出") -> TransactionType.EXPENSE.name
+                text.contains("只导出转账") || text.contains("内部转账") -> TransactionType.TRANSFER.name
+                else -> ""
+            }
             val mentionedCat = allCats.firstOrNull { cat ->
                 text.contains(cat.name) || (cat.name.length >= 2 && text.contains(cat.name.take(2)))
             }?.name.orEmpty()
-            val scopeTxs = filterTransactionsForExport(allTxs, scope, mentionedCat, "")
+            val scopeTxs = filterTransactionsForExport(allTxs, scope, mentionedCat, typeFilter)
             val title = defaultExportTitle(scope, mentionedCat)
             val generated = withContext(Dispatchers.IO) {
                 LedgerExportEngine.exportToCache(app, format, title, scopeTxs)
@@ -1464,6 +1477,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 exportScope = scope,
                 exportTitle = title,
                 exportCategoryFilter = mentionedCat,
+                exportTypeFilter = typeFilter,
                 exportedFile = generated
             )
             val reply = buildString {
@@ -1481,7 +1495,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // 2. Offline duplicate detection ("查重" / "重复")
         if (text.contains("重复") || text.contains("查重") || text.contains("整理")) {
-            val monthTxs = monthlyTransactions.value
+            val monthTxs = filterTransactionsForExport(allTxs, "CURRENT_MONTH", "", "")
             val dupPairs = repository.findPotentialDuplicateTransactions(monthTxs)
             if (dupPairs.isEmpty()) {
                 val reply = buildString {

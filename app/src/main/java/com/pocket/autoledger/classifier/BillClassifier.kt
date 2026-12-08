@@ -35,7 +35,19 @@ class BillClassifier(
     ): ClassificationResult {
         val categories = repository.getCategoriesByType(type)
         val fallbackCategory = categories.lastOrNull()
-            ?: repository.getAllCategories().first()
+            ?: CategoryEntity(
+                id = 0L,
+                name = when (type) {
+                    TransactionType.EXPENSE -> "其他支出"
+                    TransactionType.INCOME -> "其他收入"
+                    TransactionType.TRANSFER -> "内部转账"
+                },
+                type = type.name,
+                iconKey = "more_horiz",
+                colorHex = 0xFF546E7A,
+                sortOrder = 99,
+                isSystem = true
+            )
 
         // Transfers use the default transfer category directly unless custom rule exists
         val rules = repository.getRulesForType(type)

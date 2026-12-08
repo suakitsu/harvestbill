@@ -49,6 +49,7 @@ data class DynamicScreenRule(
     val guardNone: List<String>,
     val cutoffMarkers: List<String>,
     val amountHints: List<String>,
+    val type: TransactionType = TransactionType.EXPENSE,
     val channel: PaymentChannel,
     val defaultMerchant: String,
     val defaultMethod: String,
@@ -179,6 +180,7 @@ object DynamicRuleEngine {
             if (!trimmed.startsWith("https://", ignoreCase = true)) {
                 return@withContext Result.failure(IllegalArgumentException("规则热更新地址必须使用 HTTPS 协议"))
             }
+            val startToken = mutationEpoch.incrementAndGet()
             val rawJson = runCatching {
                 val request = Request.Builder()
                     .url(trimmed)
@@ -206,21 +208,25 @@ object DynamicRuleEngine {
                 }
             }.getOrElse { return@withContext Result.failure(it) }
 
-            importRemoteOrJson(context, rawJson, targetUserLayer = false)
+            importRemoteOrJson(context, rawJson, targetUserLayer = false, expectedEpoch = startToken)
         }
 
     suspend fun importCustomJson(
         context: Context,
         rawJson: String
     ): Result<RuleEngineStatus> = withContext(Dispatchers.IO) {
-        importRemoteOrJson(context, rawJson, targetUserLayer = true)
+        importRemoteOrJson(context, rawJson, targetUserLayer = true, expectedEpoch = null)
     }
 
     private suspend fun importRemoteOrJson(
         context: Context,
         rawJson: String,
-        targetUserLayer: Boolean
+        targetUserLayer: Boolean,
+        expectedEpoch: Long?
     ): Result<RuleEngineStatus> = ioMutex.withLock {
+        if (expectedEpoch != null && mutationEpoch.get() != expectedEpoch) {
+            return@withLock Result.failure(IllegalStateException("规则已被其他操作更新或重置，已忽略过期热更新"))
+        }
         val bytes = rawJson.trim().toByteArray(Charsets.UTF_8)
         if (bytes.isEmpty()) {
             return@withLock Result.failure(IllegalArgumentException("规则 JSON 不能为空"))
@@ -228,7 +234,7 @@ object DynamicRuleEngine {
         if (bytes.size > MAX_JSON_BYTES) {
             return@withLock Result.failure(IllegalArgumentException("规则 JSON 超过 512KB 上限"))
         }
-        val parsed = parseRulePackJson(rawJson).getOrElse {
+        val parsed = parseRulePackJson(rawJson, requireRulePackSchema = true).getOrElse {
             return@withLock Result.failure(it)
         }
         val targetFile = File(context.filesDir, if (targetUserLayer) USER_FILE else REMOTE_FILE)
@@ -284,6 +290,7 @@ object DynamicRuleEngine {
                         put("guardNone", JSONArray(listOf("确认订单", "提交订单", "立即支付", "输入支付密码")))
                         put("cutoffMarkers", JSONArray(listOf("猜你喜欢", "为你推荐", "订单详情", "查看订单")))
                         put("amountHints", JSONArray(listOf("实付", "实付款", "已支付", "支付金额", "付款金额")))
+                        put("type", type.name)
                         put("channel", channel.name)
                         put("defaultMerchant", cleanName)
                         put("defaultMethod", channel.label)
@@ -332,6 +339,7 @@ object DynamicRuleEngine {
 
     suspend fun resetToBuiltIn(context: Context): Result<RuleEngineStatus> = withContext(Dispatchers.IO) {
         ioMutex.withLock {
+            mutationEpoch.incrementAndGet()
             val fRemote = File(context.filesDir, REMOTE_FILE)
             val fUser = File(context.filesDir, USER_FILE)
             val remoteCleared = !fRemote.exists() || fRemote.delete()
@@ -405,8 +413,10 @@ object DynamicRuleEngine {
             .take(MAX_MATCH_BODY_CHARS)
         if (body.length < 4) return null
 
-        // Globally block conditional promo thresholds ("单笔消费100元返20元") and pre-auth/freeze/failed/pending notices
-        if (PROMO_CONDITIONAL_REGEX.containsMatchIn(body) ||
+        // Globally block conditional promo thresholds ("单笔消费100元返20元") unless explicit actual-paid amount is present,
+        // and block pre-auth/freeze/failed/pending notices
+        val hasExplicitActualPaid = ACTUAL_PAID_NOTIF_REGEX.containsMatchIn(body)
+        if ((!hasExplicitActualPaid && PROMO_CONDITIONAL_REGEX.containsMatchIn(body)) ||
             GLOBAL_NON_TX_HINTS.any { body.contains(it) }
         ) return null
 
@@ -565,7 +575,7 @@ object DynamicRuleEngine {
 
             return BillCandidate(
                 amountCents = amountCents,
-                type = TransactionType.EXPENSE,
+                type = rule.type,
                 merchant = labeledMerchant ?: rule.defaultMerchant.ifBlank { rule.channel.label },
                 channel = rule.channel,
                 paymentMethod = method,
@@ -671,8 +681,27 @@ object DynamicRuleEngine {
         return newStatus
     }
 
-    fun parseRulePackJson(rawJson: String): Result<CaptureRulePack> = runCatching {
+    fun parseRulePackJson(rawJson: String, requireRulePackSchema: Boolean = false): Result<CaptureRulePack> = runCatching {
         val obj = JSONObject(rawJson.trim())
+        val knownSectionKeys = listOf(
+            "notificationRules", "screenRules", "extraEcommercePackages",
+            "extraSmsPackages", "extraBankPackages", "extraScreenAllowClasses", "genericMerchantNames"
+        )
+        if (requireRulePackSchema && knownSectionKeys.none { obj.has(it) }) {
+            throw IllegalArgumentException("规则包格式无效：缺少规则字段")
+        }
+        val arrayKeys = listOf(
+            "notificationRules", "screenRules", "extraSmsPackages",
+            "extraBankPackages", "extraScreenAllowClasses", "genericMerchantNames"
+        )
+        for (k in arrayKeys) {
+            if (obj.has(k) && !obj.isNull(k) && obj.optJSONArray(k) == null) {
+                throw IllegalArgumentException("规则包字段「$k」类型错误，应为 JSON 数组")
+            }
+        }
+        if (obj.has("extraEcommercePackages") && !obj.isNull("extraEcommercePackages") && obj.optJSONObject("extraEcommercePackages") == null) {
+            throw IllegalArgumentException("规则包字段「extraEcommercePackages」类型错误，应为 JSON 对象")
+        }
         val version = obj.optInt("version", 1).coerceAtLeast(1)
         val updatedAt = obj.optString("updatedAt", "").trim()
         val description = obj.optString("description", "").trim()
@@ -710,6 +739,12 @@ object DynamicRuleEngine {
                 val compiledAmt = if (rawAmt.isNotBlank()) {
                     safeCompileRegex(rawAmt) ?: throw IllegalArgumentException("规则「$name」金额正则无效或过长")
                 } else null
+                val compiledMer = if (rawMer.isNotBlank()) {
+                    safeCompileRegex(rawMer) ?: throw IllegalArgumentException("规则「$name」商户正则无效或过长")
+                } else null
+                val compiledMet = if (rawMet.isNotBlank()) {
+                    safeCompileRegex(rawMet) ?: throw IllegalArgumentException("规则「$name」方式正则无效或过长")
+                } else null
                 add(
                     DynamicNotificationRule(
                         id = id,
@@ -722,8 +757,8 @@ object DynamicRuleEngine {
                         type = TransactionType.fromName(item.optString("type", "EXPENSE")),
                         channel = PaymentChannel.fromName(item.optString("channel", "OTHER")),
                         amountRegex = compiledAmt,
-                        merchantRegex = safeCompileRegex(rawMer),
-                        methodRegex = safeCompileRegex(rawMet),
+                        merchantRegex = compiledMer,
+                        methodRegex = compiledMet,
                         defaultMerchant = item.optString("defaultMerchant", "").trim(),
                         defaultMethod = item.optString("defaultMethod", "").trim(),
                         enabled = item.optBoolean("enabled", true),
@@ -753,6 +788,7 @@ object DynamicRuleEngine {
                         guardNone = item.optJSONArray("guardNone").toStringList(),
                         cutoffMarkers = item.optJSONArray("cutoffMarkers").toStringList(),
                         amountHints = item.optJSONArray("amountHints").toStringList(),
+                        type = TransactionType.fromName(item.optString("type", "EXPENSE")),
                         channel = PaymentChannel.fromName(item.optString("channel", "OTHER")),
                         defaultMerchant = item.optString("defaultMerchant", "").trim(),
                         defaultMethod = item.optString("defaultMethod", "").trim(),
@@ -815,8 +851,10 @@ object DynamicRuleEngine {
         """(?:单笔|累计)?(?:消费|支付|满)\s*[0-9,.]+\s*元?\s*(?:即可|即享|返|减|立减|享|赠)"""
     )
 
+    private val mutationEpoch = AtomicLong(0L)
+
     private val ACTUAL_PAID_NOTIF_REGEX = Regex(
-        """(?:实际扣款|实际支付|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)""",
+        """(?:实际扣款|实际支付|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -825,7 +863,7 @@ object DynamicRuleEngine {
     )
 
     private val RMB_NORMALIZE_REGEX = Regex(
-        """(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"""
+        """(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])"""
     )
 
     private val BANK_METHOD_REGEX = Regex(

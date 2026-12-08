@@ -395,11 +395,16 @@ class BillDeduplicator(
         private const val MAX_IGNORED_KEYS = 100
 
         private val ORDER_ID_REGEX = Regex(
-            """(?:订单号|订单编号|交易单号|交易号|商户单号|支付单号|银行参考号|参考号|流水号|单号|\border\s*(?:id|no\.?|number))\s*[:：#]?\s*([A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-]|\.\d)""",
+            """(订单号|订单编号|交易单号|交易号|商户单号|支付单号|银行参考号|参考号|流水号|单号|\border\s*(?:id|no\.?|number))\s*[:：#]?\s*([A-Za-z0-9_-]{4,64})(?![A-Za-z0-9_-]|\.\d)""",
             RegexOption.IGNORE_CASE
         )
         private val DATE_ONLY_REGEX = Regex("""^\d{4}[-/]\d{1,2}[-/]\d{1,2}$""")
         private val BRANCH_SUFFIX_REGEX = Regex("""[（(]([^()（）]{1,16})[)）]""")
+
+        private val CLEARING_HOUSE_TOKENS = listOf(
+            "合众易宝", "财付通", "网联", "银联商务", "支付宝(中国)", "支付宝（中国）",
+            "抖音支付", "微信支付", "京东支付", "美团支付", "多多支付"
+        )
 
         private val PLATFORM_GENERIC_MERCHANTS = setOf(
             "微信", "微信支付", "财付通",
@@ -415,19 +420,25 @@ class BillDeduplicator(
             "银行", "银行卡", "银行卡交易", "银行卡消费"
         )
 
-        fun extractOrderToken(rawSummary: String): String? {
+        private fun extractNamespacedOrderToken(rawSummary: String): Pair<String, String>? {
             if (rawSummary.isBlank()) return null
             for (result in ORDER_ID_REGEX.findAll(rawSummary)) {
-                val match = result.groupValues.getOrNull(1)?.trim() ?: continue
-                // Require at least one digit; reject short pure-digit card tails (<6 digits) while keeping alphanumeric IDs like AB123
+                val label = result.groupValues.getOrNull(1)?.trim()?.lowercase().orEmpty()
+                val match = result.groupValues.getOrNull(2)?.trim() ?: continue
                 if (match.length < 4 || !match.any { it.isDigit() }) continue
                 if (match.all { it.isDigit() } && match.length < 6) continue
-                // Reject plain calendar dates like 2026-12-08
                 if (DATE_ONLY_REGEX.matches(match)) continue
-                return match.lowercase()
+                val ns = when {
+                    label.contains("银行参考") || label.contains("参考号") || label.contains("流水号") -> "BANK_REF"
+                    else -> "MERCHANT_ORDER"
+                }
+                return ns to match.lowercase()
             }
             return null
         }
+
+        fun extractOrderToken(rawSummary: String): String? =
+            extractNamespacedOrderToken(rawSummary)?.second
 
         fun hasSameExplicitOrder(rawA: String, rawB: String): Boolean {
             val a = extractOrderToken(rawA) ?: return false
@@ -470,8 +481,9 @@ class BillDeduplicator(
             if (DynamicRuleEngine.genericMerchantNames().any { it.equals(trimmed, ignoreCase = true) || it.equals(norm, ignoreCase = true) }) {
                 return true
             }
-            // Cross-channel notification often shows only the bank name or platform name
+            // Cross-channel notification often shows only the bank name, platform name, or clearing-house label like "合众易宝(抖音支付)"
             if (channelA != channelB) {
+                if (CLEARING_HOUSE_TOKENS.any { norm.contains(it, ignoreCase = true) }) return true
                 if (norm.endsWith("银行") || norm.endsWith("支付") || norm.endsWith("钱包")) return true
                 if (norm == channelA.shortLabel.lowercase() || norm == channelB.shortLabel.lowercase() ||
                     norm == channelA.label.lowercase() || norm == channelB.label.lowercase()
@@ -497,10 +509,13 @@ class BillDeduplicator(
             if (existingType != incoming.type || existingAmountCents != incoming.amountCents) return false
             if (!isCrossChannelPair(existingChannel, incoming.channel)) return false
 
-            val orderA = extractOrderToken(existingRawSummary)
-            val orderB = extractOrderToken(incoming.rawSummary)
+            val orderA = extractNamespacedOrderToken(existingRawSummary)
+            val orderB = extractNamespacedOrderToken(incoming.rawSummary)
             if (orderA != null && orderB != null) {
-                return orderA == orderB
+                if (orderA.second == orderB.second) return true
+                // Only reject as different bills when BOTH IDs are in the same namespace (e.g. two merchant order IDs);
+                // a merchant order ID (JD123456) and a bank reference number (BK987654) are cross-system IDs for the SAME payment!
+                if (orderA.first == orderB.first) return false
             }
 
             if (isGenericOrPlatformMerchant(existingMerchant, existingChannel, incoming.channel) ||

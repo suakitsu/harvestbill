@@ -33,7 +33,7 @@ class UnmatchedBillAiFallback(
     private val hashTtlMs: Long = 5 * 60 * 1000L
 ) {
     private val lock = Any()
-    private val recentHashes = LinkedHashMap<Int, Long>()
+    private val recentHashes = LinkedHashMap<Pair<String, String>, Long>()
     private var lastDispatchedAtMs = 0L
     private var inFlight = false
 
@@ -48,9 +48,15 @@ class UnmatchedBillAiFallback(
             return PreFilterResult(false, 0, "文本过短", "")
         }
 
-        if (HARD_REJECT_HINTS.any { compact.contains(it, ignoreCase = true) } ||
-            PROMO_CONDITIONAL_REGEX.containsMatchIn(compact)
-        ) {
+        val hasCompletedRefund = compact.contains("退款成功") || compact.contains("原路退回") ||
+            (compact.contains("退款") && compact.contains("已到账"))
+        val hitHardReject = HARD_REJECT_HINTS.any { hint ->
+            if (!compact.contains(hint, ignoreCase = true)) return@any false
+            if (hasCompletedRefund && (hint == "退款申请" || hint == "申请退款")) return@any false
+            true
+        }
+        val hasExplicitPaid = EXPLICIT_PAID_AMOUNT_REGEX.containsMatchIn(compact)
+        if (hitHardReject || (PROMO_CONDITIONAL_REGEX.containsMatchIn(compact) && !hasExplicitPaid)) {
             return PreFilterResult(false, 0, "命中验证码/营销/未完成支付拦截词", "")
         }
         if (source == CaptureSource.ACCESSIBILITY &&
@@ -64,11 +70,13 @@ class UnmatchedBillAiFallback(
             pkgLower == "com.tencent.mobileqq" || pkgLower == "com.tencent.tim"
         if (isChatApp && source == CaptureSource.NOTIFICATION) {
             val cleanTitle = notificationTitle.trim()
-            if (cleanTitle.isBlank() || cleanTitle.contains("群") || cleanTitle.contains("拼单")) {
-                return PreFilterResult(false, 0, "聊天应用群聊或空标题通知不触发AI兜底", "")
+            if (cleanTitle.isBlank() || cleanTitle.contains("群") || cleanTitle.contains("拼单") ||
+                cleanTitle.contains("同事") || cleanTitle.contains("同学") || cleanTitle.contains("好友")
+            ) {
+                return PreFilterResult(false, 0, "聊天应用群聊/好友或空标题通知不触发AI兜底", "")
             }
             val hasOfficialTitle = cleanTitle in WECHAT_EXACT_OFFICIAL_TITLES ||
-                OFFICIAL_CHAT_SENDER_TITLES.any { cleanTitle.contains(it) }
+                OFFICIAL_CHAT_SENDER_TITLES.any { cleanTitle.endsWith(it) || cleanTitle == it }
             if (!hasOfficialTitle) {
                 return PreFilterResult(false, 0, "非官方金融发件人，拦截普通聊天消息", "")
             }
@@ -104,11 +112,13 @@ class UnmatchedBillAiFallback(
     }
 
     /**
-     * Atomically checks cooldown, content-hash dedup, and single-flight occupancy inside a single
+     * Atomically checks cooldown, content-key dedup, and single-flight occupancy inside a single
      * synchronized critical section so concurrent threads can never slip past cooldown.
+     * Note: call [releaseSlot] with `recordDedup = true` when the AI returned a definitive response
+     * so transient network failures can be retried after cooldown instead of being locked out for 5 minutes.
      */
     fun tryAcquireSlot(packageName: String, sanitizedText: String, monotonicNowMs: Long): Boolean {
-        val sig = (packageName.hashCode() * 31) + sanitizedText.hashCode()
+        val sig = packageName to sanitizedText
         return synchronized(lock) {
             if (inFlight) return@synchronized false
             recentHashes.entries.removeIf { monotonicNowMs - it.value > hashTtlMs }
@@ -128,8 +138,11 @@ class UnmatchedBillAiFallback(
         }
     }
 
-    fun releaseSlot() {
+    fun releaseSlot(packageName: String = "", sanitizedText: String = "", keepDedup: Boolean = true) {
         synchronized(lock) {
+            if (!keepDedup && packageName.isNotEmpty()) {
+                recentHashes.remove(packageName to sanitizedText)
+            }
             inFlight = false
         }
     }
@@ -158,9 +171,13 @@ class UnmatchedBillAiFallback(
         private val PHONE_MASK_REGEX = Regex("""(?<!\d)(1[3-9]\d)[\s-]?\d{4}[\s-]?(\d{4})(?!\d)""")
         private val LONG_CARD_MASK_REGEX = Regex("""(?<!\d)(?:\d[\s-]?){8,15}(\d{4})(?!\d)""")
         private val CARD_TAIL_STRIP_REGEX = Regex("""(?:尾号|卡号后四位|末四位|[（(])\s*[0-9]{4}\s*[)）]?""")
-        private val ORDER_TOKEN_STRIP_REGEX = Regex("""(?:订单号|订单编号|交易单号|交易号|流水号|单号)\s*[:：#]?\s*[A-Za-z0-9_-]{4,64}""")
+        private val ORDER_TOKEN_STRIP_REGEX = Regex("""(?:订单号|订单编号|交易单号|交易号|商户单号|支付单号|流水号|单号|户号)\s*[:：#]?\s*[A-Za-z0-9_-]{4,64}""")
+        private val EXPLICIT_PAID_AMOUNT_REGEX = Regex(
+            """(?:实际支付|实际扣款|实付金额|实付款|实付|到账金额|退款金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
+            RegexOption.IGNORE_CASE
+        )
         private val MONETARY_CANDIDATE_REGEX = Regex(
-            """(?:[¥￥]\s*|人民币\s*|RMB\s*|CNY\s*|(?:实付|实付款|已支付|支付|付款|支出|消费|扣款|扣除|入账|收入|退款|金额)[:：为]?\s*[¥￥]?\s*)([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)|([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""",
+            """(?:[¥￥]\s*|人民币\s*|RMB\s*|CNY\s*|(?:实付金额|实付款|实付|实际支付|实际扣款|已支付|支付|付款|支出|消费|扣款|扣除|入账|收入|退款|到账金额|金额)[:：为]?\s*[¥￥]?\s*)([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])|(?<![0-9.])([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""",
             RegexOption.IGNORE_CASE
         )
 
@@ -170,27 +187,30 @@ class UnmatchedBillAiFallback(
             "还款提醒", "提醒还款", "账单已出", "最低还款", "提升额度", "临时额度",
             "待支付", "待付款", "支付失败", "扣款失败", "转账失败", "余额不足", "取消订单",
             "退款失败", "申请退款", "退款申请", "退款中", "退款处理中", "预计退回",
-            "预授权", "冻结", "解冻", "子钱包开通", "单笔限额"
+            "预授权", "冻结", "解冻", "子钱包开通", "单笔限额",
+            "明日将", "将于", "预计扣款", "即将扣款", "拟于"
         )
 
         private val PRE_PAYMENT_SCREEN_GUARDS = listOf(
-            "确认订单", "提交订单", "立即支付", "去结算", "确认付款", "输入支付密码", "指纹支付", "面容支付"
+            "确认订单", "提交订单", "立即支付", "去结算", "确认付款", "请输入支付密码", "请验证指纹", "验证指纹支付", "请验证面容"
         )
 
         private val COMPLETED_TX_VERBS = listOf(
             "支付成功", "付款成功", "购买成功", "团购成功", "购券成功", "下单成功", "交易成功",
-            "扣款成功", "支付完成", "付款完成", "扣款", "扣除", "消费", "支出", "快捷支付",
+            "扣款成功", "扣费成功", "支付完成", "付款完成", "扣款", "扣费", "扣除", "消费", "支出", "快捷支付",
             "网上支付", "代扣", "自动扣费", "入账", "收款到账", "退款", "原路退回", "动账", "交易提醒"
         )
 
         private val FINANCIAL_ANCHORS = listOf(
-            "尾号", "银行", "储蓄卡", "信用卡", "借记卡", "收款方", "商户", "商家",
-            "支付方式", "付款方式", "实付", "单号", "流水号", "银联", "云闪付", "网联",
-            "合众易宝", "抖音支付", "微信支付", "支付宝", "花呗", "白条", "月付"
+            "尾号", "卡号", "银行", "储蓄卡", "信用卡", "借记卡", "收款方", "商户", "商家",
+            "支付方式", "付款方式", "实付", "单号", "流水号", "户号", "银联", "云闪付", "网联",
+            "合众易宝", "抖音支付", "微信支付", "支付宝", "花呗", "白条", "月付",
+            "账户余额", "卡内余额", "剩余余额", "当前余额", "可用余额",
+            "一卡通", "ETC", "电费", "水费", "燃气费", "自动代扣", "自动扣款", "缴费", "已到账", "原路退回"
         )
 
         private val OFFICIAL_CHAT_SENDER_TITLES = listOf(
-            "微信支付", "微信收款", "服务通知", "银行", "微银行", "掌上生活", "云闪付", "银联", "信用卡", "农信", "买单吧", "动卡空间"
+            "微信支付", "微信收款", "服务通知", "银行", "微银行", "掌上生活", "云闪付", "银联", "信用卡中心", "农信", "买单吧", "动卡空间"
         )
 
         private fun isFinancialOrEcommercePackage(pkgLower: String): Boolean {
@@ -208,6 +228,7 @@ class UnmatchedBillAiFallback(
             return text
                 .replace(PHONE_MASK_REGEX, "$1****$2")
                 .replace(LONG_CARD_MASK_REGEX, "****$1")
+                .replace(ORDER_TOKEN_STRIP_REGEX, "单号已脱敏")
                 .take(MAX_AI_TEXT_CHARS)
                 .trim()
         }
@@ -215,12 +236,20 @@ class UnmatchedBillAiFallback(
         /**
          * Verifies that the AI-reported amount actually matches a real monetary candidate in the sanitized text
          * (explicitly stripping balances, card tails like 尾号1234, and order IDs to prevent LLM hallucinations).
+         * If an explicit paid amount (实付/实际支付/实际扣款/到账金额) is present, ONLY that amount is accepted.
          */
         fun isAmountGroundedInText(amountCents: Long, sanitizedText: String): Boolean {
+            if (sanitizedText.isBlank()) return false
             val cleaned = sanitizedText
                 .replace(BALANCE_STRIP_REGEX, "")
                 .replace(CARD_TAIL_STRIP_REGEX, "")
                 .replace(ORDER_TOKEN_STRIP_REGEX, "")
+            val explicitPaidMatches = EXPLICIT_PAID_AMOUNT_REGEX.findAll(cleaned)
+                .mapNotNull { ParserUtils.parsePlainDecimal(it.groupValues[1]) }
+                .toList()
+            if (explicitPaidMatches.isNotEmpty()) {
+                return explicitPaidMatches.any { abs(it - amountCents) == 0L }
+            }
             for (match in MONETARY_CANDIDATE_REGEX.findAll(cleaned)) {
                 val rawNum = match.groupValues[1].ifBlank { match.groupValues[2] }
                 val parsed = ParserUtils.parsePlainDecimal(rawNum) ?: continue
@@ -260,7 +289,7 @@ class UnmatchedBillAiFallback(
             val amountCents = (amountYuan * 100.0).roundToLong()
             if (amountCents <= 0L) return null
 
-            if (sanitizedText.isNotBlank() && !isAmountGroundedInText(amountCents, sanitizedText)) {
+            if (!isAmountGroundedInText(amountCents, sanitizedText)) {
                 return null
             }
 

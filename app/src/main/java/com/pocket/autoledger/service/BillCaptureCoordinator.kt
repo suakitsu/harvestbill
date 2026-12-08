@@ -142,6 +142,7 @@ class BillCaptureCoordinator(
             if (!unmatchedAiFallback.tryAcquireSlot(sourcePackage, pre.sanitizedText, monoNow)) {
                 return@launch
             }
+            var keepDedup = false
             try {
                 val extracted = client.extractStructuredBill(
                     baseUrl = settings.aiBaseUrl,
@@ -152,10 +153,14 @@ class BillCaptureCoordinator(
                     sanitizedText = pre.sanitizedText,
                     nowMs = nowMs
                 )
+                keepDedup = true
                 if (extracted != null) {
-                    // Re-verify live settings before feeding back into coordinator
+                    // Re-verify ALL live AI & source authorizations before feeding back into coordinator
                     val liveSettings = settingsStore.current()
-                    if (!liveSettings.autoLedgerEnabled || !liveSettings.aiFallbackBillParseEnabled) return@launch
+                    if (!liveSettings.autoLedgerEnabled ||
+                        !liveSettings.aiEnabled ||
+                        !liveSettings.aiFallbackBillParseEnabled
+                    ) return@launch
                     if (!isSourcePackageAuthorized(liveSettings, source, sourcePackage)) return@launch
                     processCandidate(
                         candidate = extracted,
@@ -165,7 +170,7 @@ class BillCaptureCoordinator(
                     )
                 }
             } finally {
-                unmatchedAiFallback.releaseSlot()
+                unmatchedAiFallback.releaseSlot(sourcePackage, pre.sanitizedText, keepDedup = keepDedup)
             }
         }
     }
@@ -295,9 +300,17 @@ class BillCaptureCoordinator(
                 settings = settings
             )
         } catch (t: Throwable) {
-            if (acceptedByDedup) withContext(NonCancellable) { deduplicator.releasePending(candidate) }
-            if (t is CancellationException) throw t
-            return
+            if (t is CancellationException) {
+                if (acceptedByDedup) withContext(NonCancellable) { deduplicator.releasePending(candidate) }
+                throw t
+            }
+            // Fall back to local default category so a transient classifier error never silently drops a real payment
+            val fallbackCat = repository.getCategoriesByType(candidate.type).lastOrNull()
+            ClassificationResult(
+                categoryId = fallbackCat?.id ?: 0L,
+                categoryName = fallbackCat?.name ?: candidate.type.label,
+                matchedTier = com.pocket.autoledger.classifier.MatchTier.DEFAULT_FALLBACK
+            )
         }
 
         val canDrawOverlay = Settings.canDrawOverlays(context)

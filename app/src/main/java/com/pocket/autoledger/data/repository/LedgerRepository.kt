@@ -17,7 +17,9 @@ import com.pocket.autoledger.data.model.RuleMatchMode
 import com.pocket.autoledger.data.model.RuleSource
 import com.pocket.autoledger.data.model.TransactionType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -91,32 +93,39 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     suspend fun findPotentialDuplicateTransactions(
         transactions: List<TransactionEntity>,
         windowMs: Long = 10 * 60_000L
-    ): List<Pair<TransactionEntity, TransactionEntity>> {
-        val sorted = transactions.sortedByDescending { it.timestamp }
+    ): List<Pair<TransactionEntity, TransactionEntity>> = withContext(Dispatchers.Default) {
+        // Bucket by (type, amountCents) first to avoid O(N^2) work on UI thread,
+        // sort ascending by (timestamp, id) so Pair.first is ALWAYS the EARLIER kept record
+        // and Pair.second is ALWAYS the LATER duplicate to delete!
         val pairs = mutableListOf<Pair<TransactionEntity, TransactionEntity>>()
-        val seenIds = mutableSetOf<Long>()
-        for (i in sorted.indices) {
-            val a = sorted[i]
-            if (a.id in seenIds) continue
-            for (j in (i + 1) until sorted.size) {
-                val b = sorted[j]
-                if (a.timestamp - b.timestamp > windowMs) break
-                if (b.id in seenIds) continue
-                val sameAmountAndType = a.amountCents == b.amountCents && a.type == b.type
-                val normA = normalizeMerchant(a.merchant)
-                val normB = normalizeMerchant(b.merchant)
-                val similarMerchant = normA == normB ||
-                    (normA.length >= 2 && normB.contains(normA)) ||
-                    (normB.length >= 2 && normA.contains(normB))
-                if (sameAmountAndType && similarMerchant) {
-                    pairs += a to b
-                    seenIds += a.id
-                    seenIds += b.id
-                    break
+        val grouped = transactions.groupBy { it.type to it.amountCents }
+        for ((_, bucket) in grouped) {
+            if (bucket.size < 2) continue
+            val sorted = bucket.sortedWith(compareBy<TransactionEntity> { it.timestamp }.thenBy { it.id })
+            val normalized = sorted.map { normalizeMerchant(it.merchant) }
+            val markedDup = BooleanArray(sorted.size)
+            for (i in sorted.indices) {
+                if (markedDup[i]) continue
+                val keep = sorted[i]
+                val normA = normalized[i]
+                if (normA.isBlank() || isGenericMerchant(normA)) continue
+                for (j in (i + 1) until sorted.size) {
+                    val dup = sorted[j]
+                    if (dup.timestamp - keep.timestamp > windowMs) break
+                    if (markedDup[j]) continue
+                    val normB = normalized[j]
+                    if (normB.isBlank() || isGenericMerchant(normB)) continue
+                    val similarMerchant = normA.equals(normB, ignoreCase = true) ||
+                        (normA.length >= 2 && normB.contains(normA, ignoreCase = true)) ||
+                        (normB.length >= 2 && normA.contains(normB, ignoreCase = true))
+                    if (similarMerchant) {
+                        pairs += keep to dup
+                        markedDup[j] = true
+                    }
                 }
             }
         }
-        return pairs
+        pairs
     }
 
     suspend fun getAllCategories(): List<CategoryEntity> {
@@ -412,98 +421,189 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         return root.toString(2)
     }
 
-    suspend fun importBackupJson(jsonStr: String): Pair<Int, Int> {
+    suspend fun importBackupJson(jsonStr: String): Pair<Int, Int> = withContext(Dispatchers.IO) {
         ensureInitialized()
-        val root = JSONObject(jsonStr)
+        val root = JSONObject(jsonStr.trim())
+        if (!root.has("transactions") && !root.has("categories") && !root.has("rules")) {
+            throw IllegalArgumentException("备份文件格式无效：缺少 categories/rules/transactions 字段")
+        }
+        val validTypes = TransactionType.entries.map { it.name }.toSet()
 
-        // Restore custom categories
-        val catsArr = root.optJSONArray("categories")
-        if (catsArr != null) {
+        val parsedCats = mutableListOf<CategoryEntity>()
+        if (root.has("categories") && !root.isNull("categories")) {
+            val catsArr = root.optJSONArray("categories")
+                ?: throw IllegalArgumentException("categories 字段类型错误，应为数组")
             for (i in 0 until catsArr.length()) {
                 val obj = catsArr.getJSONObject(i)
-                categoryDao.insert(
-                    CategoryEntity(
-                        name = obj.getString("name"),
-                        type = obj.getString("type"),
-                        iconKey = obj.optString("iconKey", "more_horiz"),
-                        colorHex = obj.optLong("colorHex", 0xFF546E7A),
-                        sortOrder = obj.optInt("sortOrder", 50),
-                        isSystem = obj.optBoolean("isSystem", false)
-                    )
+                val name = obj.getString("name").trim()
+                val type = obj.getString("type").trim().uppercase()
+                if (name.isBlank() || type !in validTypes) {
+                    throw IllegalArgumentException("第 ${i + 1} 条分类数据无效")
+                }
+                parsedCats += CategoryEntity(
+                    name = name,
+                    type = type,
+                    iconKey = obj.optString("iconKey", "more_horiz"),
+                    colorHex = obj.optLong("colorHex", 0xFF546E7A),
+                    sortOrder = obj.optInt("sortOrder", 50),
+                    isSystem = obj.optBoolean("isSystem", false)
                 )
             }
         }
 
-        val allCats = categoryDao.getAll().associateBy { "${it.type}:${it.name}" }
-
-        var importedRules = 0
-        val rulesArr = root.optJSONArray("rules")
-        if (rulesArr != null) {
+        data class RawRule(
+            val keyword: String,
+            val matchMode: String,
+            val catName: String,
+            val type: String,
+            val priority: Int,
+            val source: String,
+            val hitCount: Int
+        )
+        val parsedRules = mutableListOf<RawRule>()
+        if (root.has("rules") && !root.isNull("rules")) {
+            val rulesArr = root.optJSONArray("rules")
+                ?: throw IllegalArgumentException("rules 字段类型错误，应为数组")
             for (i in 0 until rulesArr.length()) {
                 val obj = rulesArr.getJSONObject(i)
-                val type = obj.getString("transactionType")
-                val catName = obj.getString("categoryName")
-                val cat = allCats["$type:$catName"] ?: continue
+                val type = obj.getString("transactionType").trim().uppercase()
+                val keyword = obj.getString("keyword").trim()
+                if (keyword.isBlank() || type !in validTypes) continue
+                parsedRules += RawRule(
+                    keyword = keyword,
+                    matchMode = obj.optString("matchMode", RuleMatchMode.EXACT_MERCHANT.name),
+                    catName = obj.getString("categoryName").trim(),
+                    type = type,
+                    priority = obj.optInt("priority", 95),
+                    source = obj.optString("source", RuleSource.USER_LEARNED.name),
+                    hitCount = obj.optInt("hitCount", 1)
+                )
+            }
+        }
+
+        data class RawTx(
+            val amountCents: Long,
+            val type: String,
+            val catName: String,
+            val merchant: String,
+            val paymentChannel: String,
+            val paymentMethod: String,
+            val note: String,
+            val timestamp: Long,
+            val captureSource: String,
+            val rawSummary: String,
+            val fingerprint: String,
+            val isPinned: Boolean
+        )
+        val parsedTxs = mutableListOf<RawTx>()
+        if (root.has("transactions") && !root.isNull("transactions")) {
+            val txArr = root.optJSONArray("transactions")
+                ?: throw IllegalArgumentException("transactions 字段类型错误，应为数组")
+            for (i in 0 until txArr.length()) {
+                val obj = txArr.getJSONObject(i)
+                val type = obj.getString("type").trim().uppercase()
+                if (type !in validTypes) {
+                    throw IllegalArgumentException("第 ${i + 1} 笔账单类型无效：$type")
+                }
+                if (!obj.has("amountCents") || obj.isNull("amountCents")) {
+                    throw IllegalArgumentException("第 ${i + 1} 笔账单缺少金额字段")
+                }
+                val amountCents = obj.getLong("amountCents")
+                if (amountCents <= 0L) {
+                    throw IllegalArgumentException("第 ${i + 1} 笔账单金额无效")
+                }
+                val ts = obj.optLong("timestamp", -1L)
+                if (ts <= 0L) {
+                    throw IllegalArgumentException("第 ${i + 1} 笔账单缺少有效时间戳")
+                }
+                parsedTxs += RawTx(
+                    amountCents = amountCents,
+                    type = type,
+                    catName = obj.optString("categoryName", "").trim(),
+                    merchant = obj.optString("merchant", ""),
+                    paymentChannel = obj.optString("paymentChannel", PaymentChannel.OTHER.name),
+                    paymentMethod = obj.optString("paymentMethod", ""),
+                    note = obj.optString("note", ""),
+                    timestamp = ts,
+                    captureSource = obj.optString("captureSource", "MANUAL"),
+                    rawSummary = obj.optString("rawSummary", ""),
+                    fingerprint = obj.optString("fingerprint", ""),
+                    isPinned = obj.optBoolean("isPinned", false)
+                )
+            }
+        }
+
+        // Write atomically in ONE Room transaction so partial errors never leave half-imported data
+        db.withTransaction {
+            parsedCats.forEach { categoryDao.insert(it) }
+            val allCats = categoryDao.getAll().associateBy { "${it.type}:${it.name}" }
+
+            var importedRules = 0
+            for (r in parsedRules) {
+                val cat = allCats["${r.type}:${r.catName}"] ?: continue
                 ruleDao.upsert(
                     MerchantRuleEntity(
-                        keyword = obj.getString("keyword"),
-                        matchMode = obj.optString("matchMode", RuleMatchMode.EXACT_MERCHANT.name),
+                        keyword = r.keyword,
+                        matchMode = r.matchMode,
                         categoryId = cat.id,
                         categoryName = cat.name,
-                        transactionType = type,
-                        priority = obj.optInt("priority", 95),
-                        source = obj.optString("source", RuleSource.USER_LEARNED.name),
-                        hitCount = obj.optInt("hitCount", 1)
+                        transactionType = r.type,
+                        priority = r.priority,
+                        source = r.source,
+                        hitCount = r.hitCount
                     )
                 )
                 importedRules++
             }
-        }
 
-        var importedTx = 0
-        val txArr = root.optJSONArray("transactions")
-        if (txArr != null) {
-            for (i in 0 until txArr.length()) {
-                val obj = txArr.getJSONObject(i)
-                val type = obj.getString("type")
-                val catName = obj.getString("categoryName")
-                val fallbackCat = allCats.values.firstOrNull { it.type == type } ?: allCats.values.first()
-                val cat = allCats["$type:$catName"] ?: fallbackCat
+            var importedTx = 0
+            for (t in parsedTxs) {
+                val sameTypeFallback = allCats.values.lastOrNull { it.type == t.type }
+                    ?: throw IllegalStateException("缺少类型 ${t.type} 的默认分类")
+                val cat = allCats["${t.type}:${t.catName}"] ?: sameTypeFallback
                 transactionDao.insert(
                     TransactionEntity(
-                        amountCents = obj.getLong("amountCents"),
-                        type = type,
+                        amountCents = t.amountCents,
+                        type = t.type,
                         categoryId = cat.id,
                         categoryName = cat.name,
-                        merchant = obj.optString("merchant", ""),
-                        paymentChannel = obj.optString("paymentChannel", PaymentChannel.OTHER.name),
-                        paymentMethod = obj.optString("paymentMethod", ""),
-                        note = obj.optString("note", ""),
-                        timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
-                        captureSource = obj.optString("captureSource", "MANUAL"),
-                        rawSummary = obj.optString("rawSummary", ""),
-                        fingerprint = obj.optString("fingerprint", ""),
-                        isPinned = obj.optBoolean("isPinned", false)
+                        merchant = t.merchant,
+                        paymentChannel = t.paymentChannel,
+                        paymentMethod = t.paymentMethod,
+                        note = t.note,
+                        timestamp = t.timestamp,
+                        captureSource = t.captureSource,
+                        rawSummary = t.rawSummary,
+                        fingerprint = t.fingerprint,
+                        isPinned = t.isPinned
                     )
                 )
                 importedTx++
             }
+            importedTx to importedRules
         }
-        return importedTx to importedRules
     }
 
     private fun escapeCsv(value: String): String {
-        val escaped = value.replace("\"", "\"\"").replace("\n", " ").replace("\r", " ")
+        val flat = value.replace("\n", " ").replace("\r", " ")
+        val trimmedStart = flat.trimStart()
+        val formulaSafe = if (trimmedStart.isNotEmpty() && trimmedStart[0] in charArrayOf('=', '+', '-', '@')) {
+            "'$flat"
+        } else {
+            flat
+        }
+        val escaped = formulaSafe.replace("\"", "\"\"")
         return "\"$escaped\""
     }
 
     companion object {
         private val BRANCH_SUFFIX_REGEX = Regex("[（(][^()（）]{1,18}(店|分店|分公司|广场|中心|站|校区|门店)[)）]$")
+        private val WHITESPACE_REGEX = Regex("\\s+")
 
         fun normalizeMerchant(raw: String): String {
             return raw.trim()
                 .replace(BRANCH_SUFFIX_REGEX, "")
-                .replace(Regex("\\s+"), " ")
+                .replace(WHITESPACE_REGEX, " ")
                 .trim()
         }
 

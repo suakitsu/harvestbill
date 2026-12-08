@@ -2026,4 +2026,121 @@ class BillParserAndDedupTest {
             DynamicRuleEngine.resetForTesting()
         }
     }
+
+    @Test
+    fun fullFlowAudit_aiClientSafetyDynamicRulesAndCrossChannelDedup() = runTest {
+        // 1. Bare domain normalization & invalid URL rejection
+        assertEquals("https://api.example.com", AiCategoryClient.normalizeBaseUrl("api.example.com"))
+        assertEquals("https://api.example.com/v1", AiCategoryClient.normalizeBaseUrl("api.example.com/v1/chat/completions"))
+        assertEquals("http://localhost:8080", AiCategoryClient.normalizeBaseUrl("localhost:8080/"))
+        assertEquals("", AiCategoryClient.normalizeBaseUrl("   "))
+
+        // 2. Strict AI merchant classification matching (reject negated/ambiguous explanations)
+        assertNull(AiCategoryClient.matchCandidateCategory("不是餐饮，应选交通", listOf("餐饮", "交通")))
+        assertEquals("饮品零食", AiCategoryClient.matchCandidateCategory("「饮品零食」", listOf("餐饮美食", "饮品零食")))
+
+        // 3. Strict SSE truncation & Steward action schema validation
+        assertTrue(
+            AiCategoryClient.parseStreamedBookkeepingOutputStrict(
+                "已整理两笔\n${AiCategoryClient.BILLS_DELIMITER}\n[{\"amount\":18.5"
+            ).isFailure
+        )
+        assertTrue(
+            AiCategoryClient.parseStewardOutputStrict(
+                "计划删除\n${AiCategoryClient.ACTIONS_DELIMITER}\n[{\"action\":\"DELETE_BILLS\",\"targetIds\":[12]"
+            ).isFailure
+        )
+        val badSteward = AiCategoryClient.parseStewardOutput(
+            "计划\n${AiCategoryClient.ACTIONS_DELIMITER}\n[" +
+                """{"action":"DELETE_BILLS","targetIds":[12.9]},""" +
+                """{"action":"PIN_BILLS","targetIds":[8],"pinned":"否"},""" +
+                """{"action":"ADD_BILLS","bills":[{"type":"EXPENSE","amount":1e30,"merchant":"测试"}]},""" +
+                """{"action":"UPDATE_BILLS","targetIds":[8],"newAmount":0.001},""" +
+                """{"action":"EXPORT_BILLS","format":"CSV","scope":"LAST_30_DAYS"}""" +
+                "]"
+        )
+        assertTrue("All malformed steward actions must be rejected", badSteward.actions.isEmpty())
+
+        // 4. UnmatchedBillAiFallback: order-ID masking, strict explicit-paid grounding, scheduled-debit block, failure retry
+        val sanitized = UnmatchedBillAiFallback.sanitizeForAi("支付成功，实付18.50元，订单号:AB12-CD34，手机138-8888-9999")
+        assertFalse("Order ID must be masked before leaving device", sanitized.contains("AB12-CD34"))
+        assertFalse("Phone must be masked before leaving device", sanitized.contains("8888-9999"))
+        assertFalse(
+            "Must NOT ground discount 20元 when explicit 实付80元 exists",
+            UnmatchedBillAiFallback.isAmountGroundedInText(2000L, "支付成功，原价100元，优惠20元，实付80元")
+        )
+        assertTrue(
+            "Must ground explicit 实付80元",
+            UnmatchedBillAiFallback.isAmountGroundedInText(8000L, "支付成功，原价100元，优惠20元，实付80元")
+        )
+        assertFalse(
+            "Must NOT match 7-digit prefix of 8-digit amount",
+            UnmatchedBillAiFallback.isAmountGroundedInText(123456700L, "支付成功，实付￥12345678.90")
+        )
+        val fb = UnmatchedBillAiFallback(minCooldownMs = 10_000L)
+        assertFalse(fb.evaluatePreFilter("cmb.pb", "明日将从银行卡扣款19.90元", CaptureSource.NOTIFICATION, "招商银行").qualified)
+        assertFalse(fb.evaluatePreFilter(WeChatScreenParser.PACKAGE_NAME, "银行同事 银行卡扣款19.90元", CaptureSource.NOTIFICATION, "银行同事").qualified)
+        assertTrue(fb.evaluatePreFilter("com.etc.assistant", "高速通行扣费成功，实际扣除23.50元，卡号6222 0210 0112 3456 789，剩余余额300.00元", CaptureSource.NOTIFICATION, "ETC助手").qualified)
+        assertTrue(fb.evaluatePreFilter("com.xiaohongshu.mall", "退款申请已完成，退款19.90元已到账", CaptureSource.NOTIFICATION, "小红书商城").qualified)
+        assertTrue(fb.tryAcquireSlot("pkg.a", "text", 1_000L))
+        fb.releaseSlot("pkg.a", "text", keepDedup = false)
+        assertTrue("Transient failure should allow retry after cooldown", fb.tryAcquireSlot("pkg.a", "text", 12_000L))
+        fb.releaseSlot("pkg.a", "text", keepDedup = true)
+
+        // 5. DynamicRuleEngine: schema validation, actual-paid boundary, income screen rules, built-in Douyin & DCEP rules
+        val assetJson = java.io.File("src/main/assets/default_capture_rules.json").readText(Charsets.UTF_8)
+        try {
+            DynamicRuleEngine.loadForTesting(assetJson).getOrThrow()
+            assertEquals(3850L, DynamicRuleEngine.matchNotification("com.android.mms", "招商银行", "您尾号8812的储蓄卡在合众易宝(抖音支付)快捷支付38.50元，余额1200.00元")?.amountCents)
+            assertEquals(1990L, DynamicRuleEngine.matchNotification("cn.gov.pbc.dcep", "数字人民币", "您已向春风书店支付19.90元，当前可用余额为：人民币500.00元")?.amountCents)
+            assertEquals(9500L, DynamicRuleEngine.matchNotification("com.android.mms", "95555", "合众易宝消费100元立减5元，实际扣款95元")?.amountCents)
+            assertNull(DynamicRuleEngine.matchNotification("com.android.mms", "95555", "合众易宝扣款通知，实际扣款 12345678.90 元"))
+            assertTrue(DynamicRuleEngine.parseRulePackJson("""{"error":"unavailable"}""", requireRulePackSchema = true).isFailure)
+            assertTrue(DynamicRuleEngine.parseRulePackJson("""{"notificationRules":{}}""", requireRulePackSchema = true).isFailure)
+
+            // Custom INCOME screen rule preserves TransactionType.INCOME
+            DynamicRuleEngine.loadForTesting(
+                """{"version":2,"screenRules":[{"id":"s_inc","name":"收款页","packageNames":["com.demo.pay"],"triggerAny":["收款成功"],"type":"INCOME","channel":"OTHER","defaultMerchant":"收款","enabled":true}]}"""
+            ).getOrThrow()
+            val incScreen = DynamicRuleEngine.matchScreen("com.demo.pay", listOf("收款成功", "实付 ¥12.00"))
+            assertNotNull(incScreen)
+            assertEquals(TransactionType.INCOME, incScreen!!.type)
+
+            // 6. Cross-channel dedup: clearing-house merchant & cross-namespace order IDs merge cleanly
+            val now = 1_765_200_000_000L
+            val dssScreen = BillCandidate(
+                amountCents = 3850L,
+                type = TransactionType.EXPENSE,
+                merchant = "蜜雪冰城(万达店)",
+                channel = PaymentChannel.DOUYIN,
+                paymentMethod = "抖音支付",
+                timestamp = now,
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = "抖省省 订单号：DY998877 实付38.50"
+            )
+            val bankSms = BillCandidate(
+                amountCents = 3850L,
+                type = TransactionType.EXPENSE,
+                merchant = "合众易宝(抖音支付)",
+                channel = PaymentChannel.BANK,
+                paymentMethod = "招商银行储蓄卡(8812)",
+                timestamp = now + 3_000L,
+                source = CaptureSource.NOTIFICATION,
+                rawSummary = "招商银行 银行参考号：BK112233 合众易宝快捷支付38.50元"
+            )
+            assertTrue(
+                "Douyin screen + Bank clearing SMS with cross-namespace IDs must match as same bill",
+                BillDeduplicator.isLikelySameBill(
+                    existingChannel = dssScreen.channel,
+                    existingType = dssScreen.type,
+                    existingAmountCents = dssScreen.amountCents,
+                    existingMerchant = dssScreen.merchant,
+                    existingRawSummary = dssScreen.rawSummary,
+                    incoming = bankSms
+                )
+            )
+        } finally {
+            DynamicRuleEngine.resetForTesting()
+        }
+    }
 }

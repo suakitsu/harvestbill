@@ -90,6 +90,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             if (settings.autoLedgerEnabled) {
                 if (settings.listenWechat) {
                     add(WeChatScreenParser.PACKAGE_NAME)
+                }
+                if (settings.listenWechat || settings.listenEcommerce) {
                     add("com.tencent.mobileqq")
                     add("com.tencent.tim")
                 }
@@ -301,7 +303,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         if (allowAutoOcr &&
             settings.autoOcrFallbackEnabled &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            texts.size in 1..3 &&
+            texts.size in 0..3 &&
             isLikelyPaymentOrWebViewActivity(lastWindowClassName)
         ) {
             val windowKey = "$pkg|$lastWindowClassName"
