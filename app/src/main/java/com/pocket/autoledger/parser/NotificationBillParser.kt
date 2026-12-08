@@ -87,9 +87,11 @@ object NotificationBillParser {
         "登录提醒", "异地登录", "登录成功", "账号登录",
         "领优惠券", "优惠券到期", "发放优惠券", "免费领", "周末活动", "本周活动", "参加活动", "活动邀请", "活动通知",
         "签到", "提醒还款", "还款提醒", "账单已出", "最低还款", "提升额度", "临时额度", "额度调整", "抽奖", "邀请",
-        "直播", "待支付", "待付款", "支付失败", "扣款失败", "转账失败", "余额不足", "取消订单",
+        "直播", "待支付", "待付款", "支付失败", "扣款失败", "转账失败", "交易失败", "消费失败", "付款失败", "余额不足", "取消订单",
         "退款失败", "申请退款", "退款申请", "退款中", "退款处理中", "预计退回",
-        "预授权", "冻结", "解冻", "子钱包开通", "单笔限额"
+        "预授权", "冻结", "解冻", "子钱包开通", "单笔限额",
+        "明日将", "将于明日", "将于次日", "预计扣款", "即将扣款", "自动续费提醒",
+        "配送中", "已取餐", "正在配送", "预计送达", "已送达", "已发货", "派送中", "已签收", "取件码"
     )
 
     private val PROMO_CONDITIONAL_REGEX = Regex(
@@ -211,7 +213,8 @@ object NotificationBillParser {
             if (!isQqPayNotif) return null
         }
 
-        val isIncome = INCOME_HINTS.any { body.contains(it) }
+        val bodyForDirection = body.replace("收款方", "")
+        val isIncome = INCOME_HINTS.any { bodyForDirection.contains(it) }
         val isExpense = EXPENSE_HINTS.any { body.contains(it) }
         val isInternalTransfer = INTERNAL_TRANSFER_HINTS.any { body.contains(it) } &&
             (body.contains("成功") || body.contains("到账") || body.contains("入账") || body.contains("完成") || body.contains("转入") || isExpense)
@@ -227,13 +230,15 @@ object NotificationBillParser {
             ?: ACTION_AMOUNT_REGEX.find(sanitized)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
             ?: return null
 
-        val isRefund = (body.contains("退款") || body.contains("原路退回") || body.contains("退货")) &&
-            (body.contains("到账") || body.contains("成功") || body.contains("退回") || body.contains("入账"))
+        val isRefund = ((body.contains("退款") || body.contains("原路退回") || body.contains("退货")) &&
+            (body.contains("到账") || body.contains("成功") || body.contains("退回") || body.contains("入账") || body.contains("收到"))) ||
+            (body.contains("消费撤销") && (body.contains("入账") || body.contains("退回")))
+        val isBankTransferIn = body.contains("转账存入") || body.contains("转入存入")
 
         val type = when {
-            isRefund -> TransactionType.INCOME
+            isRefund || isBankTransferIn -> TransactionType.INCOME
             isInternalTransfer -> TransactionType.TRANSFER
-            isIncome && !body.contains("扣款") && !body.contains("消费") && !body.contains("支付成功") ->
+            isIncome && !body.contains("扣款") && !body.contains("消费") && !body.contains("支付成功") && !body.contains("付款成功") ->
                 TransactionType.INCOME
             else -> TransactionType.EXPENSE
         }

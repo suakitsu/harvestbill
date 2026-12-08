@@ -116,6 +116,10 @@ class ConfirmOverlayManager(private val context: Context) {
     }
 
     private fun isSamePendingBill(existing: BillCandidate, incoming: BillCandidate): Boolean {
+        val sameExplicitOrder = BillDeduplicator.hasSameExplicitOrder(existing.rawSummary, incoming.rawSummary)
+        if (!sameExplicitOrder && kotlin.math.abs(existing.timestamp - incoming.timestamp) > 120_000L) {
+            return false
+        }
         return BillDeduplicator.isLikelySameBill(
             existingChannel = existing.channel,
             existingType = existing.type,
@@ -841,7 +845,7 @@ class ConfirmOverlayManager(private val context: Context) {
                 setOnTouchListener { _, ev ->
                     when (ev.actionMasked) {
                         MotionEvent.ACTION_DOWN -> suspendCountdownForTouch()
-                        MotionEvent.ACTION_CANCEL -> resumeCountdownAfterTouch()
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> resumeCountdownAfterTouch()
                     }
                     false
                 }
@@ -862,7 +866,7 @@ class ConfirmOverlayManager(private val context: Context) {
                 setOnTouchListener { _, ev ->
                     when (ev.actionMasked) {
                         MotionEvent.ACTION_DOWN -> suspendCountdownForTouch()
-                        MotionEvent.ACTION_CANCEL -> resumeCountdownAfterTouch()
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> resumeCountdownAfterTouch()
                     }
                     false
                 }

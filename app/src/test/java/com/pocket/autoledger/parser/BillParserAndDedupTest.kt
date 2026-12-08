@@ -2228,4 +2228,56 @@ class BillParserAndDedupTest {
             DynamicRuleEngine.resetForTesting()
         }
     }
+
+    @Test
+    fun round3Convergence_thousandsCommaDeliveryVetoPartialRefundAndCrossSystemIds() = runTest {
+        // 1. Ecommerce thousands-separator actual-paid ("实付¥3,299.00" MUST be 329900 cents, NEVER 300!)
+        assertEquals(329900L, EcommerceScreenParser.parse("com.jingdong.app.mall", listOf("支付成功", "实付¥3,299.00", "查看订单"))?.amountCents)
+        assertEquals(129900L, EcommerceScreenParser.parse("com.taobao.taobao", listOf("支付成功", "实付：1,299.00", "完成"))?.amountCents)
+
+        // 2. Alipay closed/unpaid detail & WeChat payer-reopened transfer / old claimed red packet
+        assertNull(AlipayScreenParser.parse(listOf("账单详情", "交易关闭", "¥28.00", "商品说明", "测试"), allowBillDetail = true))
+        assertNull(WeChatScreenParser.parse(listOf("已收款", "¥50.00", "转账时间", "2026-12-08", "收款时间", "2026-12-08")))
+        assertNull(WeChatScreenParser.parse(listOf("小林的红包", "已领取3/5个，共20.00元")))
+
+        // 3. Notification: delivery progress veto, future auto-renew veto, "收款方" on payment stays EXPENSE, "收到消费退款" is INCOME
+        assertNull(NotificationBillParser.parse("com.sankuai.meituan", "美团外卖", "骑手已取餐正在配送中，本单实付28.50元预计15分钟送达。"))
+        assertNull(NotificationBillParser.parse("com.eg.android.AlipayGphone", "支付宝提醒", "自动续费提醒：将于明日自动扣款15.00元。"))
+        assertEquals(TransactionType.EXPENSE, NotificationBillParser.parse("com.eg.android.AlipayGphone", "付款成功", "付款金额：18.00元，收款方：便利店")?.type)
+        assertEquals(TransactionType.INCOME, NotificationBillParser.parse("com.android.mms", "95555", "您尾号1234的信用卡收到一笔消费退款人民币28.00元")?.type)
+
+        // 4. UniversalOcrBillParser: reject unpaid checkout even in manual mode, reject bill detail in strict mode, bottom bubble direction
+        assertNull(com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("待付款", "订单金额 ¥59.90", "立即支付"), strictPaymentContext = false))
+        assertNull(com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("账单详情", "-¥26.00", "当前状态", "支付成功"), strictPaymentContext = true))
+        val bottomTransfer = com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+            listOf("小林", "¥30.00", "已收款", "微信转账", "¥80.00", "已被接收", "微信转账", "按住 说话"),
+            strictPaymentContext = false
+        )
+        assertEquals(8000L, bottomTransfer?.amountCents)
+        assertEquals(TransactionType.EXPENSE, bottomTransfer?.type)
+
+        // 5. UnmatchedBillAiFallback: partial refund grounds refund amount (20.00), rejects original paid (100.00)
+        val partialRefundText = "退款成功，本次退款 20.00 元，原订单实付 100.00 元，已原路退回"
+        assertTrue(UnmatchedBillAiFallback.isAmountGroundedInText(2000L, partialRefundText))
+        assertFalse(UnmatchedBillAiFallback.isAmountGroundedInText(10000L, partialRefundText))
+
+        // 6. BillDeduplicator: Meituan 订单号 + WeChat 交易单号 cross-system merge; consecutive "今日第1笔/第2笔" stay separate
+        val now = 1_765_200_000_000L
+        val mtScreen = BillCandidate(2990L, TransactionType.EXPENSE, "南街茶店", PaymentChannel.MEITUAN, "微信支付", now, CaptureSource.ACCESSIBILITY, "订单号：MT123456")
+        val wxNotif = BillCandidate(2990L, TransactionType.EXPENSE, "南街茶店", PaymentChannel.WECHAT, "零钱", now + 4_000L, CaptureSource.NOTIFICATION, "交易单号：WX987654")
+        assertTrue(BillDeduplicator.isLikelySameBill(mtScreen.channel, mtScreen.type, mtScreen.amountCents, mtScreen.merchant, mtScreen.rawSummary, wxNotif))
+
+        val stall1 = BillCandidate(500L, TransactionType.INCOME, "微信收款", PaymentChannel.WECHAT, "零钱", now, CaptureSource.NOTIFICATION, "微信收款到账5.00元，今日第1笔")
+        val stall2 = BillCandidate(500L, TransactionType.INCOME, "微信收款", PaymentChannel.WECHAT, "零钱", now + 8_000L, CaptureSource.NOTIFICATION, "微信收款到账5.00元，今日第2笔")
+        assertFalse(BillDeduplicator.isLikelySameBill(stall1.channel, stall1.type, stall1.amountCents, stall1.merchant, stall1.rawSummary, stall2))
+
+        // 7. AiCategoryClient: historical backfill >365 days is NOT silently clamped to 365
+        val backfill = AiCategoryClient.parseStreamedBookkeepingOutput(
+            "已补记\n${AiCategoryClient.BILLS_DELIMITER}\n[{\"type\":\"EXPENSE\",\"amount\":3000,\"merchant\":\"房租\",\"category\":\"居家水电\",\"daysAgo\":516}]",
+            nowMillis = now
+        )
+        assertEquals(1, backfill.bills.size)
+        val deltaDays = (now - backfill.bills[0].timestamp) / (24L * 60 * 60 * 1000L)
+        assertEquals(516L, deltaDays)
+    }
 }

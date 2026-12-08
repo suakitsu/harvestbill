@@ -109,11 +109,12 @@ object WeChatScreenParser {
         // 4. Dedicated receive / red-packet receipt page (requires receipt-page anchor, never chat bubble)
         val hasReceived = lines.any { it == "已收款" || it == "已收钱" || it == "收款成功" || it.contains("已存入零钱") }
         if (hasReceived) {
-            val hasReceiptAnchor = lines.any {
+            val hasOwnDepositAnchor = lines.any {
                 it.contains("已存入零钱") || it.contains("查看零钱") || it.contains("收钱时间") ||
-                    it.contains("收款时间") || it.contains("转账时间") || it.contains("大吉大利") || it == "完成"
+                    it.contains("大吉大利") || it == "收款成功" || it == "已收钱"
             }
-            if (!hasReceiptAnchor) return null
+            // Note: payer reopening a transfer claimed by recipient shows "已收款" + "转账时间" + "收款时间" WITHOUT "已存入零钱"!
+            if (!hasOwnDepositAnchor) return null
             val isRedPacket = lines.any { it.contains("红包") || it.contains("大吉大利") }
             // For group red packets ("1.28 / 元 / 已存入零钱 / 已领取3/5个，共20.00元"), cut before "已领取"
             val amountScope = if (isRedPacket) {
@@ -147,9 +148,11 @@ object WeChatScreenParser {
             )
         }
 
-        // 5. Dedicated WeChat Red Packet sent detail screen (e.g. "xxx的红包" + "1个红包共10.00元" / "已领取0/1个，共10.00元", NOT received)
+        // 5. Dedicated WeChat Red Packet sent detail screen (only when explicitly allowed or awaiting initial claim, never reopening old claimed group red packet)
         val missedRedPacketMarkers = listOf("手慢了", "派完了", "已抢完", "抢光了", "已过期", "超过24小时", "看看大家的手气")
-        val isSentRedPacket = lines.any { it.contains("的红包") } &&
+        val isReopenedPartiallyClaimed = !allowBillDetail && lines.any { Regex("""已领取\s*[1-9]\d*/""").containsMatchIn(it) }
+        val isSentRedPacket = !isReopenedPartiallyClaimed &&
+            lines.any { it.contains("的红包") } &&
             lines.any { it.contains("已领取") || it.contains("等待对方领取") || it.contains("个红包共") } &&
             lines.none { it.contains("已存入零钱") || it.contains("查看零钱") } &&
             lines.none { l -> missedRedPacketMarkers.any { l.contains(it) } }
@@ -204,8 +207,10 @@ object WeChatScreenParser {
 
     private fun parseBillDetail(lines: List<String>, nowMs: Long): BillCandidate? {
         val statusVal = extractLabeledValue(lines, listOf("当前状态")) ?: ""
-        // Never record pending/in-progress refunds as completed income
-        if (statusVal.contains("退款中") || statusVal.contains("退款申请") || statusVal.contains("处理中")) {
+        // Never record pending/in-progress refunds or closed/unpaid orders as completed bills
+        if (statusVal.contains("退款中") || statusVal.contains("退款申请") || statusVal.contains("处理中") ||
+            statusVal.contains("交易关闭") || statusVal.contains("已关闭") || statusVal.contains("未支付")
+        ) {
             return null
         }
         val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null

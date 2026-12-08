@@ -428,6 +428,8 @@ class BillDeduplicator(
             "银行", "银行卡", "银行卡交易", "银行卡消费"
         )
 
+        private val RECEIPT_SEQ_REGEX = Regex("""(?:今日|本日)?第\s*(\d{1,5})\s*笔""")
+
         private fun extractNamespacedOrderToken(rawSummary: String): Pair<String, String>? {
             if (rawSummary.isBlank()) return null
             for (result in ORDER_ID_REGEX.findAll(rawSummary)) {
@@ -438,7 +440,8 @@ class BillDeduplicator(
                 if (DATE_ONLY_REGEX.matches(match)) continue
                 val ns = when {
                     label.contains("银行参考") || label.contains("参考号") || label.contains("流水号") -> "BANK_REF"
-                    else -> "MERCHANT_ORDER"
+                    label.contains("交易单号") || label.contains("交易号") || label.contains("支付单号") -> "WALLET_TX"
+                    else -> "PLATFORM_ORDER"
                 }
                 return ns to match.lowercase()
             }
@@ -517,13 +520,19 @@ class BillDeduplicator(
             if (existingType != incoming.type || existingAmountCents != incoming.amountCents) return false
             if (!isCrossChannelPair(existingChannel, incoming.channel)) return false
 
+            // Distinct sequential receipt counters ("今日第1笔" vs "今日第2笔") are always distinct real transactions!
+            val seqA = RECEIPT_SEQ_REGEX.find(existingRawSummary)?.groupValues?.getOrNull(1)
+            val seqB = RECEIPT_SEQ_REGEX.find(incoming.rawSummary)?.groupValues?.getOrNull(1)
+            if (seqA != null && seqB != null && seqA != seqB) return false
+
             val orderA = extractNamespacedOrderToken(existingRawSummary)
             val orderB = extractNamespacedOrderToken(incoming.rawSummary)
             if (orderA != null && orderB != null) {
                 if (orderA.second == orderB.second) return true
-                // Only reject as different bills when BOTH IDs are in the same namespace (e.g. two merchant order IDs);
-                // a merchant order ID (JD123456) and a bank reference number (BK987654) are cross-system IDs for the SAME payment!
-                if (orderA.first == orderB.first) return false
+                // Only reject as different bills when BOTH IDs share the same issuer namespace AND same channel
+                // (e.g. two distinct Meituan 订单号s); cross-system IDs (Meituan 订单号 vs WeChat 交易单号 vs Bank 银行参考号)
+                // belong to different systems for the SAME real payment!
+                if (orderA.first == orderB.first && existingChannel == incoming.channel) return false
             }
 
             if (isGenericOrPlatformMerchant(existingMerchant, existingChannel, incoming.channel) ||

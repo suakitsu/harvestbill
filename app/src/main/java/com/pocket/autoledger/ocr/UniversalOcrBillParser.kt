@@ -38,13 +38,18 @@ object UniversalOcrBillParser {
     private val STRICT_SETTLEMENT_ANCHORS = listOf(
         "支付成功", "付款成功", "交易成功", "拼单成功", "收款成功", "退款成功",
         "已支付", "已付款", "已存入零钱", "转账成功", "扣款成功", "缴费成功", "充值成功",
-        "提现成功", "购买成功", "团购成功", "购券成功", "支付已完成", "账单详情"
+        "提现成功", "购买成功", "团购成功", "购券成功", "支付已完成"
+    )
+
+    private val ALWAYS_NON_PAYMENT_STATUS_GUARDS = listOf(
+        "待付款", "待支付", "立即支付", "去支付", "去结算", "提交订单", "确认订单",
+        "交易关闭", "等待付款", "订单已取消"
     )
 
     private val STRICT_NON_PAYMENT_GUARDS = listOf(
-        "待付款", "待支付", "立即支付", "去支付", "去结算", "提交订单", "确认订单",
-        "加入购物车", "立即购买", "立即抢购", "订单已取消", "退款中", "退款进度",
-        "公众号", "公众号文章", "教程", "指南", "点赞", "在看", "关注作者", "阅读原文"
+        "加入购物车", "立即购买", "立即抢购", "退款中", "退款进度",
+        "公众号", "公众号文章", "教程", "指南", "点赞", "在看", "关注作者", "阅读原文",
+        "账单详情"
     )
 
     private val ACTUAL_PAID_LABELS = listOf(
@@ -119,15 +124,32 @@ object UniversalOcrBillParser {
             rawCleaned.none { l -> DEDICATED_RECEIPT_ANCHORS.any { l.contains(it) } }
         if (strictPaymentContext && looksLikeChatTransferBubbleOnly) return null
 
+        // Reject closed/unpaid screens in BOTH strict and manual OCR modes so saved unpaid screenshots never become fake expenses
+        if (rawCleaned.any { l -> ALWAYS_NON_PAYMENT_STATUS_GUARDS.any { g -> l == g || l.contains(g) } }) {
+            return null
+        }
+
+        // Also reject pure product detail pages ("加入购物车" + "立即购买") when there is NO settlement proof even in manual OCR
+        val hasBuyButtons = rawCleaned.any { it.contains("加入购物车") } && rawCleaned.any { it.contains("立即购买") || it.contains("立即抢购") }
+        val hasAnySettlement = rawCleaned.any { l -> STRICT_SETTLEMENT_ANCHORS.any { l.contains(it) } || l.contains("实付") }
+        if (hasBuyButtons && !hasAnySettlement) {
+            return null
+        }
+        // In silent auto-OCR strict mode, reject historical bill detail screens before dispatching specialized parsers
+        if (strictPaymentContext && rawCleaned.take(4).any { it == "账单详情" || it == "交易详情" }) {
+            return null
+        }
+
         // 1. Try specialized parsers first (for non-chat dedicated screens)
+        val allowDetail = !strictPaymentContext
         if (!isChatScreenshot) {
             if (sourcePackage == WeChatScreenParser.PACKAGE_NAME || rawCleaned.any { it.contains("微信支付") || it.contains("已存入零钱") }) {
-                WeChatScreenParser.parse(rawCleaned, allowBillDetail = true, nowMs = nowMs)?.let {
+                WeChatScreenParser.parse(rawCleaned, allowBillDetail = allowDetail, nowMs = nowMs)?.let {
                     return it.copy(source = CaptureSource.OCR)
                 }
             }
             if (sourcePackage == AlipayScreenParser.PACKAGE_NAME || rawCleaned.any { it.contains("支付宝") || it.contains("蚂蚁积分") || it.contains("花呗") }) {
-                AlipayScreenParser.parse(rawCleaned, allowBillDetail = true, nowMs = nowMs)?.let {
+                AlipayScreenParser.parse(rawCleaned, allowBillDetail = allowDetail, nowMs = nowMs)?.let {
                     return it.copy(source = CaptureSource.OCR)
                 }
             }
@@ -182,14 +204,28 @@ object UniversalOcrBillParser {
         val joined = header.joinToString(" ")
 
         // For chat screenshots (e.g. multiple bubbles), prefer the BOTTOM-MOST (most recent) ¥ amount
+        // and evaluate direction ONLY on the lines belonging to that bottom bubble (never an older bubble above!)
+        val bubbleResult = if (isChatScreenshot) extractLatestBubbleAmountWithIndex(header) else null
         val amountCents = if (isChatScreenshot) {
-            extractLatestBubbleAmount(header)
+            bubbleResult?.first
         } else {
             extractAmount(amountLines)
         } ?: return null
 
         val channel = detectChannel(sourcePackage, joined, isChatScreenshot)
-        val type = detectType(header, joined)
+        val type = if (isChatScreenshot && bubbleResult != null) {
+            val bubbleIdx = bubbleResult.second
+            // WeChat transfer bubble layout is strictly top-to-bottom: amount -> status ("已收款"/"已被接收") -> "微信转账"
+            val bubbleWindow = header.subList(bubbleIdx, minOf(header.size, bubbleIdx + 3))
+            val bubbleJoined = bubbleWindow.joinToString(" ")
+            when {
+                bubbleJoined.contains("已被接收") || bubbleJoined.contains("对方已收钱") -> TransactionType.EXPENSE
+                bubbleJoined.contains("已存入零钱") || bubbleJoined.contains("已收钱") || bubbleJoined.contains("已收款") -> TransactionType.INCOME
+                else -> TransactionType.EXPENSE
+            }
+        } else {
+            detectType(header, joined)
+        }
         val method = extractMethod(header)
         val merchant = extractMerchant(header, channel, method, isChatScreenshot)
 
@@ -220,15 +256,28 @@ object UniversalOcrBillParser {
         return ParserUtils.stripOcrArtifacts(trimmed)
     }
 
-    private fun extractLatestBubbleAmount(lines: List<String>): Long? {
+    private fun extractLatestBubbleAmountWithIndex(lines: List<String>): Pair<Long, Int>? {
+        // First pass: prefer the bottom-most ¥ line adjacent to an actual transfer/red-packet marker
+        // so a later plain-text chat price quote ("下次那份是 ¥18.00") never overrides an actual transfer bubble!
         for (i in lines.indices.reversed()) {
             val l = lines[i]
             if (ParserUtils.isDiscountLine(l)) continue
             if (l.contains("¥") || l.contains("￥")) {
-                ParserUtils.extractAmountCentsFromLine(l)?.let { return it }
+                val window = lines.subList(maxOf(0, i - 2), minOf(lines.size, i + 3))
+                if (window.any { w -> CHAT_TRANSFER_PROOF_MARKERS.any { w.contains(it) } }) {
+                    ParserUtils.extractAmountCentsFromLine(l)?.let { return it to i }
+                }
             }
         }
-        return extractAmount(lines)
+        for (i in lines.indices.reversed()) {
+            val l = lines[i]
+            if (ParserUtils.isDiscountLine(l)) continue
+            if (l.contains("¥") || l.contains("￥")) {
+                ParserUtils.extractAmountCentsFromLine(l)?.let { return it to i }
+            }
+        }
+        val fallback = extractAmount(lines) ?: return null
+        return fallback to lines.lastIndex.coerceAtLeast(0)
     }
 
     private fun extractAmount(lines: List<String>): Long? {

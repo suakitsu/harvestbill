@@ -587,8 +587,22 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                 importedRules++
             }
 
+            // Multiset match against existing rows so re-importing overlapping backups never duplicates already-saved bills,
+            // while still preserving genuine duplicate-content rows when backup has more occurrences than DB!
+            val existingCounts = HashMap<String, Int>()
+            transactionDao.getAll().forEach { ex ->
+                val key = "${ex.timestamp}|${ex.type}|${ex.amountCents}|${ex.merchant}|${ex.paymentChannel}|${ex.note}"
+                existingCounts[key] = (existingCounts[key] ?: 0) + 1
+            }
+
             var importedTx = 0
             for (t in parsedTxs) {
+                val key = "${t.timestamp}|${t.type}|${t.amountCents}|${t.merchant}|${t.paymentChannel}|${t.note}"
+                val existingRem = existingCounts[key] ?: 0
+                if (existingRem > 0) {
+                    existingCounts[key] = existingRem - 1
+                    continue
+                }
                 val sameTypeFallback = allCats.values.lastOrNull { it.type == t.type }
                     ?: throw IllegalStateException("缺少类型 ${t.type} 的默认分类")
                 val cat = allCats["${t.type}:${t.catName}"] ?: sameTypeFallback

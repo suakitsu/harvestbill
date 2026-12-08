@@ -852,7 +852,9 @@ object DynamicRuleEngine {
 
     private val GLOBAL_NON_TX_HINTS = listOf(
         "预授权", "冻结", "解冻", "待付款", "待支付", "支付失败", "扣款失败", "转账失败",
-        "退款申请", "退款处理中", "预计退回", "子钱包开通", "单笔限额"
+        "退款申请", "退款处理中", "预计退回", "子钱包开通", "单笔限额",
+        "明日将", "将于明日", "将于次日", "预计扣款", "即将扣款", "自动续费提醒",
+        "配送中", "已取餐", "正在配送", "预计送达", "已送达", "已发货", "派送中", "已签收", "取件码"
     )
 
     private val SCREEN_NON_PAYMENT_STATUS_GUARDS = listOf(
@@ -866,7 +868,7 @@ object DynamicRuleEngine {
     private val mutationEpoch = AtomicLong(0L)
 
     private val ACTUAL_PAID_NOTIF_REGEX = Regex(
-        """(?:实际扣款|实际支付|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
+        """(?:实际扣款|实际支付|实付金额|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
         RegexOption.IGNORE_CASE
     )
 

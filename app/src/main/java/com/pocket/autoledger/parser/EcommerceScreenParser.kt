@@ -71,7 +71,8 @@ object EcommerceScreenParser {
 
     private val NON_PAYMENT_PAGE_GUARDS = listOf(
         "确认订单", "提交订单", "立即支付", "去结算", "确认付款", "输入支付密码", "指纹支付",
-        "待付款", "待支付", "去支付", "立即购买", "立即抢购", "加入购物车",
+        "待付款", "待支付", "去支付", "未支付成功", "支付未成功", "支付失败", "重新支付",
+        "立即购买", "立即抢购", "加入购物车",
         "订单已取消", "退款中", "退款进度", "查看退款进度", "全部订单", "直播间", "支付帮助"
     )
 
@@ -240,17 +241,17 @@ object EcommerceScreenParser {
             val line = lines[i]
             if (line.startsWith("原支付")) continue
             val matchedHint = hints.firstOrNull { line.contains(it) } ?: continue
-            // Handle mixed line like "实付¥28.00，已立减¥2.00": extract only the segment starting at the paid label!
+            // Handle mixed line like "实付¥28.00，已立减¥2.00" WITHOUT cutting thousands-separator commas like "实付¥3,299.00"!
             val segment = line.substringAfter(matchedHint)
                 .substringBefore("，")
-                .substringBefore(",")
                 .substringBefore("已立减")
                 .substringBefore("已优惠")
+                .replace(Regex(",(?!\\d{3}(?:\\D|$))"), " ")
                 .trim()
             if (segment.isNotEmpty() && !ParserUtils.isDiscountLine(segment)) {
                 ParserUtils.extractAmountCentsFromLine(segment)?.let { return it }
-                val bareNum = segment.trimStart(':', '：', ' ')
-                if (bareNum.all { it.isDigit() || it == ',' } && bareNum.isNotEmpty() && bareNum.length <= 7) {
+                val bareNum = segment.trimStart(':', '：', ' ').substringBefore(' ')
+                if (bareNum.all { it.isDigit() || it == ',' || it == '.' } && bareNum.any { it.isDigit() } && bareNum.length <= 12) {
                     ParserUtils.parsePlainDecimal(bareNum)?.let { return it }
                 }
             }

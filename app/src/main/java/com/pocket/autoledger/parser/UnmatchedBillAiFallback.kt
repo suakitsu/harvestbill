@@ -172,6 +172,10 @@ class UnmatchedBillAiFallback(
         private val LONG_CARD_MASK_REGEX = Regex("""(?<!\d)(?:\d[\s-]?){8,15}(\d{4})(?!\d)""")
         private val CARD_TAIL_STRIP_REGEX = Regex("""(?:尾号|卡号后四位|末四位|[（(])\s*[0-9]{4}\s*[)）]?""")
         private val ORDER_TOKEN_STRIP_REGEX = Regex("""(?:订单号|订单编号|交易单号|交易号|商户单号|支付单号|流水号|单号|户号)\s*[:：#]?\s*[A-Za-z0-9_-]{4,64}""")
+        private val REFUND_AMOUNT_REGEX = Regex(
+            """(?:本次退款|退款金额|已原路退回|已退回|退回金额|到账金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])|(?:[¥￥]\s*)?([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?\s*已(?:原路)?退回""",
+            RegexOption.IGNORE_CASE
+        )
         private val EXPLICIT_PAID_AMOUNT_REGEX = Regex(
             """(?:实际支付|实际扣款|实付金额|实付款|实付|已支付|已付款|支付金额|扣款金额|到账金额|退款金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
             RegexOption.IGNORE_CASE
@@ -188,7 +192,8 @@ class UnmatchedBillAiFallback(
             "待支付", "待付款", "支付失败", "扣款失败", "转账失败", "余额不足", "取消订单",
             "退款失败", "申请退款", "退款申请", "退款中", "退款处理中", "预计退回",
             "预授权", "冻结", "解冻", "子钱包开通", "单笔限额",
-            "明日将", "将于", "预计扣款", "即将扣款", "拟于", "货到付款", "未付款"
+            "明日将", "将于明日", "将于次日", "将于", "预计扣款", "即将扣款", "拟于", "货到付款", "未付款",
+            "配送中", "已取餐", "正在配送", "预计送达", "已送达", "已发货", "派送中", "已签收", "取件码"
         )
 
         private val PRE_PAYMENT_SCREEN_GUARDS = listOf(
@@ -244,6 +249,18 @@ class UnmatchedBillAiFallback(
                 .replace(BALANCE_STRIP_REGEX, "")
                 .replace(CARD_TAIL_STRIP_REGEX, "")
                 .replace(ORDER_TOKEN_STRIP_REGEX, "")
+            // For completed partial-refund notices ("原订单实付100.00元，本次退款20.00元"), ONLY ground against the refund amount!
+            val isRefundNotice = cleaned.contains("退款成功") || cleaned.contains("原路退回") || cleaned.contains("本次退款")
+            if (isRefundNotice) {
+                val refundMatches = REFUND_AMOUNT_REGEX.findAll(cleaned)
+                    .mapNotNull { m -> ParserUtils.parsePlainDecimal(m.groupValues[1].ifBlank { m.groupValues[2] }) }
+                    .toList()
+                if (refundMatches.isNotEmpty()) {
+                    return refundMatches.any { abs(it - amountCents) == 0L }
+                }
+                // Never validate a partial refund against the original order's 实付 amount!
+                if (cleaned.contains("原订单") || cleaned.contains("原实付")) return false
+            }
             val explicitPaidMatches = EXPLICIT_PAID_AMOUNT_REGEX.findAll(cleaned)
                 .mapNotNull { ParserUtils.parsePlainDecimal(it.groupValues[1]) }
                 .toList()

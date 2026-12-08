@@ -193,6 +193,11 @@ object AlipayScreenParser {
     }
 
     private fun parseBillDetail(lines: List<String>, nowMs: Long): BillCandidate? {
+        // Reject closed / unpaid / pending-refund bill detail pages so cancelled orders are never recorded as expenses
+        val invalidStatuses = listOf("交易关闭", "等待付款", "待付款", "已关闭", "退款中", "退款处理中")
+        if (lines.any { line -> invalidStatuses.any { st -> line == st || line.startsWith("当前状态") && line.contains(st) } }) {
+            return null
+        }
         val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
         val amountLine = lines.getOrNull(amountPair.second).orEmpty()
         val prevLine = lines.getOrNull(amountPair.second - 1)?.trim().orEmpty()

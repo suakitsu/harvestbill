@@ -249,7 +249,7 @@ class AiCategoryClient {
         val systemPrompt = """
             你是严谨的手机自动记账解析器。判断给定通知或页面文本是否代表一笔已经真实完成的支付/扣款/消费/收款/退款交易。
             严格规则：
-            1. 验证码、广告促销、待付款/确认订单页、还款提醒、失败通知、普通朋友聊天必须返回 {"isBill":false}。
+            1. 验证码、广告促销、待付款/确认订单页、还款提醒、外卖/快递配送进度通知（如配送中/已取餐/已发货/已签收）、失败通知、普通朋友聊天必须返回 {"isBill":false}。
             2. 提取真实成交金额（严禁提取余额、原价、立减优惠金额或卡尾号）。
             3. 仅输出单行合法 JSON，不要 markdown 代码块或任何解释：
             {"isBill":true,"amountYuan":19.90,"type":"EXPENSE","merchant":"商户名","channel":"DOUYIN","paymentMethod":"招商银行储蓄卡(1234)","confidence":90}
@@ -1352,7 +1352,7 @@ class AiCategoryClient {
                 val categoryName = item.optString("category").trim()
                 val channel = PaymentChannel.fromName(item.optString("channel", "MANUAL").uppercase())
                 val note = item.optString("note").trim().take(48)
-                val daysAgo = item.optInt("daysAgo", 0).coerceIn(0, 365)
+                val daysAgo = item.optInt("daysAgo", 0).coerceIn(0, 3650)
                 val ts = if (daysAgo == 0) {
                     nowMillis
                 } else {
@@ -1509,7 +1509,7 @@ class AiCategoryClient {
                             val categoryName = item.optString("category").trim()
                             val channel = PaymentChannel.fromName(item.optString("channel", "MANUAL").uppercase())
                             val note = item.optString("note").trim().take(48)
-                            val daysAgo = item.optInt("daysAgo", 0).coerceIn(0, 365)
+                            val daysAgo = item.optInt("daysAgo", 0).coerceIn(0, 3650)
                             val ts = if (daysAgo == 0) {
                                 nowMillis
                             } else {
