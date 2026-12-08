@@ -181,8 +181,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         // Bounded adaptive inspection:
         // - Shot 1 (+380ms): catches instant native payment/transfer/red-packet pages.
         // - If Shot 1 already sees a clear non-payment page (home/chat), STOP immediately (0 extra wakeups!).
-        // - Only if still in a payment/loading window (e.g. Alipay 4G bank-card "转账成功" spinner),
-        //   check again at +1200ms and +1500ms (~3.0s total) then go 100% idle (0% CPU).
+        // - Only if still in a payment/cashier/bank-clearing window (e.g. 抖省省/Alipay bank-card clearing spinner),
+        //   check again at +1150ms, +1500ms, and +1800ms (~4.8s total) then go 100% idle (0% CPU).
         debounceJob?.cancel()
         debounceJob = serviceScope.launch {
             delay(380L)
@@ -198,6 +198,12 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             }
 
             delay(1500L)
+            when (inspectCurrentWindow(pkg, allowAutoOcr = false)) {
+                InspectOutcome.MATCHED, InspectOutcome.DEFINITELY_NON_PAYMENT -> return@launch
+                InspectOutcome.CONTINUE_WAIT -> Unit
+            }
+
+            delay(1800L)
             inspectCurrentWindow(pkg, allowAutoOcr = true)
         }
     }
@@ -219,10 +225,12 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         val texts = ArrayList<String>(40)
         collectVisibleTexts(root, texts, depth = 0, maxDepth = MAX_DEPTH, maxNodes = MAX_NODES)
 
-        // Skip redundant re-parsing when the active window text tree hasn't changed
+        // Skip redundant re-parsing when the active window text tree hasn't changed,
+        // EXCEPT when allowAutoOcr is true on the final shot (so sparse WebView/Lynx payment results can still trigger OCR!)
         val now = System.currentTimeMillis()
         val windowSig = (pkg.hashCode() * 31) + texts.hashCode()
-        if (windowSig == lastInspectedSignature && now - lastInspectedAtMs < 20_000L) {
+        val isDuplicateTree = windowSig == lastInspectedSignature && now - lastInspectedAtMs < 20_000L
+        if (isDuplicateTree && !allowAutoOcr) {
             return if (texts.size >= 8 && looksLikeNonPaymentScreen(texts)) {
                 InspectOutcome.DEFINITELY_NON_PAYMENT
             } else {
@@ -234,7 +242,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         val app = applicationContext as? AutoLedgerApp ?: return InspectOutcome.DEFINITELY_NON_PAYMENT
 
-        val candidate = when {
+        val candidate = if (isDuplicateTree) null else when {
             pkg == WeChatScreenParser.PACKAGE_NAME -> {
                 if (!settings.listenWechat) null
                 else WeChatScreenParser.parse(texts, allowBillDetail = settings.recordBillDetailPage)
@@ -297,7 +305,9 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         return texts.any { t ->
             t.contains("付款") || t.contains("支付") || t.contains("转账") || t.contains("收款") ||
                 t.contains("红包") || t.contains("处理中") || t.contains("加载") ||
-                t.contains("指纹") || t.contains("面容") || t.contains("密码")
+                t.contains("指纹") || t.contains("面容") || t.contains("密码") ||
+                t.contains("银行") || t.contains("储蓄卡") || t.contains("信用卡") ||
+                t.contains("收银台") || t.contains("安全验证") || t.contains("短信验证")
         }
     }
 
@@ -345,12 +355,14 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             }
 
             EcommerceScreenParser.isSupportedPackage(pkg) -> {
-                // On heavy video/e-commerce apps (Douyin, Taobao, JD, Meituan, PDD), ONLY inspect
-                // payment/cashier/order/checkout/result/WebView windows (0% IPC while watching videos/feeds!)
-                if (ECOMMERCE_SKIP_CLASSES.any { c.contains(it, ignoreCase = true) } && !isDialogEvent) {
+                // On heavy video/e-commerce apps (Douyin, 抖省省, Taobao, JD, Meituan, PDD),
+                // allow payment/cashier/order/checkout/result/Lynx/WebView containers while skipping feeds/video/home
+                if (isDialogEvent) {
+                    true
+                } else if (ECOMMERCE_SKIP_CLASSES.any { c.contains(it, ignoreCase = true) }) {
                     false
                 } else {
-                    isDialogEvent || ECOMMERCE_ALLOW_CLASSES.any { c.contains(it, ignoreCase = true) }
+                    ECOMMERCE_ALLOW_CLASSES.any { c.contains(it, ignoreCase = true) }
                 }
             }
 
@@ -634,13 +646,16 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         private val ECOMMERCE_SKIP_CLASSES = listOf(
             "MainActivity", "HomeActivity", "SplashActivity", "Feed", "Video", "Live",
-            "DetailActivity", "Search", "Comment", "Profile", "Shop", "GoodsDetail"
+            "GoodsDetail", "ProductDetail", "ItemDetail", "PoiDetail", "AwemeDetail",
+            "Search", "Comment", "Profile", "Shop"
         )
 
         private val ECOMMERCE_ALLOW_CLASSES = listOf(
             "Pay", "Cashier", "CashDesk", "Checkout", "Order", "Trade", "Wallet", "Bill",
             "Baitiao", "Credit", "Result", "Success", "Msp", "H5", "WebView", "Trans",
-            "Bullet", "CrossPlatform", "MiniApp", "MicroApp", "Bdp", "Tma", "Half"
+            "Bullet", "CrossPlatform", "MiniApp", "MicroApp", "Bdp", "Tma", "Half",
+            "Lynx", "Annie", "Spark", "Container", "CJ", "Caijing", "Finance", "Bank",
+            "Card", "Verify", "Sheet", "LocalLife", "LifeService", "GroupBuy", "Coupon", "Deal"
         )
 
         private val NON_PAYMENT_ACTIVITIES = listOf(
@@ -650,7 +665,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         private val PAYMENT_OR_WEBVIEW_HINTS = listOf(
             "Pay", "Wallet", "Cashier", "CashDesk", "Order", "Bill", "Remittance", "LuckyMoney",
-            "AppBrand", "WebView", "Msp", "FlyBird", "Transfer", "MiniApp", "MicroApp", "Bullet", "CrossPlatform"
+            "AppBrand", "WebView", "Msp", "FlyBird", "Transfer", "MiniApp", "MicroApp", "Bullet",
+            "CrossPlatform", "Lynx", "Annie", "Spark", "CJ", "Caijing", "Bank", "Card"
         )
 
         @Volatile

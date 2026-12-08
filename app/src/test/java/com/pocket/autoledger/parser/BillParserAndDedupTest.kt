@@ -1678,4 +1678,72 @@ class BillParserAndDedupTest {
             rollbackDedup.evaluate(screenBill.copy(timestamp = t0 + 500L)) is DedupDecision.AcceptNew
         )
     }
+
+    @Test
+    fun doushengshengBankCardPayment_parsesScreenWechatBankAlertSmsAndCrossMerges() = runTest {
+        val t0 = 1_765_000_000_000L
+
+        // 1. 抖省省 bank-card payment result ("购买成功" + "团购实付" + short bank card + "去使用" + ad feed below)
+        val dssBankNodes = listOf(
+            "购买成功",
+            "团购实付",
+            "¥19.90",
+            "收款方",
+            "霸王茶姬(高新店)",
+            "支付方式",
+            "招行储蓄卡(1234)",
+            "去使用",
+            "查看订单",
+            "¥89.00",
+            "7折",
+            "半年售1.4万+"
+        )
+        val screenCandidate = EcommerceScreenParser.parse("com.ss.android.ugc.lifeservices", dssBankNodes, nowMs = t0)
+        assertNotNull("抖省省银行卡购买成功页应被识别", screenCandidate)
+        assertEquals(1990L, screenCandidate!!.amountCents)
+        assertEquals(PaymentChannel.DOUYIN, screenCandidate.channel)
+        assertEquals("霸王茶姬(高新店)", screenCandidate.merchant)
+        assertEquals("招行储蓄卡(1234)", screenCandidate.paymentMethod)
+
+        // 2. WeChat Bank Official Account debit alert (e.g. 招商银行公众号提醒 武汉合众易宝/抖音支付)
+        val wechatBankAlert = NotificationBillParser.parse(
+            packageName = WeChatScreenParser.PACKAGE_NAME,
+            title = "招商银行",
+            text = "交易提醒：您尾号1234的储蓄卡在武汉合众易宝快捷支付人民币19.90元，可用余额5200.00元",
+            nowMs = t0 + 2_000L
+        )
+        assertNotNull("微信公众号银行动账提醒应被识别", wechatBankAlert)
+        assertEquals(1990L, wechatBankAlert!!.amountCents)
+        assertEquals(PaymentChannel.DOUYIN, wechatBankAlert.channel)
+        assertEquals("招商银行储蓄卡(1234)", wechatBankAlert.paymentMethod)
+
+        // 3. Normal WeChat friend chat mentioning a bank must NEVER false-trigger!
+        val normalFriendChat = NotificationBillParser.parse(
+            packageName = WeChatScreenParser.PACKAGE_NAME,
+            title = "张三",
+            text = "我刚用招商银行转了19.90元给你",
+            nowMs = t0 + 3_000L
+        )
+        assertNull("普通好友微信聊天不得误触发记账", normalFriendChat)
+
+        // 4. Bank SMS without '元' suffix on Huawei/Honor/OPPO SMS package
+        val bankSmsNoYuan = NotificationBillParser.parse(
+            packageName = "com.huawei.mms",
+            title = "95533",
+            text = "您尾号5678的储蓄卡12月08日20:40快捷支付支出19.90，可用余额5200.00",
+            nowMs = t0 + 4_000L
+        )
+        assertNotNull("无'元'后缀的银行快捷支付短信应被识别", bankSmsNoYuan)
+        assertEquals(1990L, bankSmsNoYuan!!.amountCents)
+        assertEquals(PaymentChannel.BANK, bankSmsNoYuan.channel)
+        assertEquals("银行卡储蓄卡(5678)", bankSmsNoYuan.paymentMethod)
+
+        // 5. Cross-source dedup: WeChat bank alert (武汉合众易宝) followed by 抖省省 screen (霸王茶姬) merges into ONE bill!
+        val dedup = BillDeduplicator(windowMs = 20_000L)
+        assertTrue(dedup.evaluate(wechatBankAlert.copy(timestamp = t0)) is DedupDecision.AcceptNew)
+        dedup.markSaved(wechatBankAlert.copy(timestamp = t0), wechatBankAlert.fingerprint, 701L)
+        val mergeDecision = dedup.evaluate(screenCandidate.copy(timestamp = t0 + 2_000L))
+        assertTrue("Expected MergeIntoExisting, got $mergeDecision", mergeDecision is DedupDecision.MergeIntoExisting)
+        assertEquals("霸王茶姬(高新店)", (mergeDecision as DedupDecision.MergeIntoExisting).betterMerchant)
+    }
 }
