@@ -117,15 +117,17 @@ object NotificationBillParser {
         // Strictly reject OTPs, promo pushes, failed payments, and bill statements
         if (IGNORE_HINTS.any { body.contains(it) }) return null
 
-        val isSms = packageName in SMS_PACKAGES
+        val isSms = packageName in SMS_PACKAGES || packageName in DynamicRuleEngine.extraSmsPackages()
         var channel = when {
             packageName == WeChatScreenParser.PACKAGE_NAME -> PaymentChannel.WECHAT
             packageName == AlipayScreenParser.PACKAGE_NAME -> PaymentChannel.ALIPAY
             QQScreenParser.isSupportedPackage(packageName) -> PaymentChannel.QQ
             EcommerceScreenParser.isSupportedPackage(packageName) ->
-                EcommerceScreenParser.SUPPORTED_PACKAGES[packageName] ?: PaymentChannel.OTHER
+                EcommerceScreenParser.resolveChannelForPackage(packageName) ?: PaymentChannel.OTHER
             packageName == "com.unionpay" -> PaymentChannel.UNIONPAY
-            packageName in SUPPORTED_BANK_PACKAGES || isLikelyBankAppPackage(packageName, body) -> PaymentChannel.BANK
+            packageName in SUPPORTED_BANK_PACKAGES ||
+                packageName in DynamicRuleEngine.extraBankPackages() ||
+                isLikelyBankAppPackage(packageName, body) -> PaymentChannel.BANK
             isSms -> resolveSmsChannel(title, body) ?: return null
             else -> return null
         }

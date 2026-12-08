@@ -27,7 +27,9 @@ import com.pocket.autoledger.data.prefs.AppSettings
 import com.pocket.autoledger.export.ExportFormat
 import com.pocket.autoledger.export.LedgerExportEngine
 import com.pocket.autoledger.ocr.UniversalOcrBillParser
+import com.pocket.autoledger.parser.DynamicRuleEngine
 import com.pocket.autoledger.parser.NaturalLanguageBillParser
+import com.pocket.autoledger.parser.RuleEngineStatus
 import com.pocket.autoledger.service.AutoLedgerAccessibilityService
 import com.pocket.autoledger.service.KeepAliveForegroundService
 import com.pocket.autoledger.util.HyperOsHelper
@@ -177,6 +179,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val captureLogs: StateFlow<List<CaptureLogEntity>> = repository.observeCaptureLogs()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val ruleEngineStatus: StateFlow<RuleEngineStatus> = DynamicRuleEngine.status
+    private val _ruleUpdating = MutableStateFlow(false)
+    val ruleUpdating: StateFlow<Boolean> = _ruleUpdating.asStateFlow()
 
     val monthlyTransactions: StateFlow<List<TransactionEntity>> = _selectedMonth
         .flatMapLatest { ym ->
@@ -387,6 +393,113 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             settingsStore.update {
                 it.copy(floatingOrbRightSide = rightSide, floatingOrbYFraction = yFraction)
             }
+        }
+    }
+
+    fun hotUpdateCaptureRules(customUrl: String? = null, onResult: (Boolean) -> Unit = {}) {
+        if (_ruleUpdating.value) return
+        viewModelScope.launch {
+            _ruleUpdating.value = true
+            try {
+                val targetUrl = customUrl?.trim()?.ifBlank { null }
+                    ?: settingsStore.current().customRuleFeedUrl
+                val result = DynamicRuleEngine.hotUpdateFromUrl(app, targetUrl)
+                result.onSuccess { st ->
+                    if (!customUrl.isNullOrBlank()) {
+                        settingsStore.update { it.copy(customRuleFeedUrl = targetUrl) }
+                    }
+                    AutoLedgerAccessibilityService.refreshPackages()
+                    postToast("规则库已热更新至 v${st.version}（通知 ${st.notificationRuleCount} 条 · 识屏 ${st.screenRuleCount} 条）")
+                    onResult(true)
+                }.onFailure { err ->
+                    postToast("规则热更新失败：${err.message ?: "网络异常"}")
+                    onResult(false)
+                }
+            } finally {
+                _ruleUpdating.value = false
+            }
+        }
+    }
+
+    fun importCaptureRulesJson(rawJson: String, onResult: (Boolean) -> Unit = {}) {
+        if (_ruleUpdating.value) return
+        viewModelScope.launch {
+            _ruleUpdating.value = true
+            try {
+                val result = DynamicRuleEngine.importCustomJson(app, rawJson)
+                result.onSuccess { st ->
+                    AutoLedgerAccessibilityService.refreshPackages()
+                    postToast("已导入自定义规则 v${st.version}（通知 ${st.notificationRuleCount} 条 · 识屏 ${st.screenRuleCount} 条）")
+                    onResult(true)
+                }.onFailure { err ->
+                    postToast("规则 JSON 格式无效：${err.message ?: "请检查语法"}")
+                    onResult(false)
+                }
+            } finally {
+                _ruleUpdating.value = false
+            }
+        }
+    }
+
+    fun addSimpleCaptureRule(
+        name: String,
+        packagePattern: String,
+        triggerKeyword: String,
+        channel: PaymentChannel,
+        type: TransactionType,
+        isScreenRule: Boolean,
+        onResult: (Boolean) -> Unit = {}
+    ) {
+        if (_ruleUpdating.value) return
+        viewModelScope.launch {
+            _ruleUpdating.value = true
+            try {
+                val result = DynamicRuleEngine.addSimpleCustomRule(
+                    context = app,
+                    name = name,
+                    packagePattern = packagePattern,
+                    triggerKeyword = triggerKeyword,
+                    channel = channel,
+                    type = type,
+                    isScreenRule = isScreenRule
+                )
+                result.onSuccess { st ->
+                    AutoLedgerAccessibilityService.refreshPackages()
+                    postToast("已新增规则「${name.trim()}」（当前共 ${st.notificationRuleCount + st.screenRuleCount} 条生效）")
+                    onResult(true)
+                }.onFailure { err ->
+                    postToast(err.message ?: "新增规则失败")
+                    onResult(false)
+                }
+            } finally {
+                _ruleUpdating.value = false
+            }
+        }
+    }
+
+    fun resetCaptureRules(onResult: (Boolean) -> Unit = {}) {
+        if (_ruleUpdating.value) return
+        viewModelScope.launch {
+            _ruleUpdating.value = true
+            try {
+                DynamicRuleEngine.resetToBuiltIn(app).onSuccess { st ->
+                    AutoLedgerAccessibilityService.refreshPackages()
+                    postToast("已恢复内置默认规则库 v${st.version}")
+                    onResult(true)
+                }.onFailure { err ->
+                    postToast("恢复默认失败：${err.message ?: "文件占用"}")
+                    onResult(false)
+                }
+            } finally {
+                _ruleUpdating.value = false
+            }
+        }
+    }
+
+    fun exportCaptureRulesJsonAsync(onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val json = DynamicRuleEngine.exportActiveJson(app)
+            onReady(json)
         }
     }
 

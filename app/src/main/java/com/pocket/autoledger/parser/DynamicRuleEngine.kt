@@ -1,0 +1,774 @@
+package com.pocket.autoledger.parser
+
+import android.content.Context
+import com.pocket.autoledger.data.model.CaptureSource
+import com.pocket.autoledger.data.model.PaymentChannel
+import com.pocket.autoledger.data.model.TransactionType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+
+data class DynamicNotificationRule(
+    val id: String,
+    val name: String,
+    val packagePatterns: List<String>,
+    val titleKeywords: List<String>,
+    val mustContainAny: List<String>,
+    val mustContainActionAny: List<String>,
+    val excludeAny: List<String>,
+    val type: TransactionType,
+    val channel: PaymentChannel,
+    val amountRegex: Regex?,
+    val merchantRegex: Regex?,
+    val methodRegex: Regex?,
+    val defaultMerchant: String,
+    val defaultMethod: String,
+    val enabled: Boolean,
+    val rawAmountPattern: String = "",
+    val rawMerchantPattern: String = "",
+    val rawMethodPattern: String = ""
+)
+
+data class DynamicScreenRule(
+    val id: String,
+    val name: String,
+    val packageNames: Set<String>,
+    val triggerAny: List<String>,
+    val guardNone: List<String>,
+    val cutoffMarkers: List<String>,
+    val amountHints: List<String>,
+    val channel: PaymentChannel,
+    val defaultMerchant: String,
+    val defaultMethod: String,
+    val enabled: Boolean
+)
+
+data class CaptureRulePack(
+    val version: Int = 1,
+    val updatedAt: String = "",
+    val description: String = "",
+    val extraEcommercePackages: Map<String, PaymentChannel> = emptyMap(),
+    val extraSmsPackages: Set<String> = emptySet(),
+    val extraBankPackages: Set<String> = emptySet(),
+    val extraScreenAllowClasses: List<String> = emptyList(),
+    val genericMerchantNames: Set<String> = emptySet(),
+    val notificationRules: List<DynamicNotificationRule> = emptyList(),
+    val screenRules: List<DynamicScreenRule> = emptyList()
+)
+
+data class RuleEngineStatus(
+    val version: Int = 1,
+    val updatedAt: String = "内置默认",
+    val sourceLabel: String = "内置规则库",
+    val notificationRuleCount: Int = 0,
+    val screenRuleCount: Int = 0,
+    val extraPackageCount: Int = 0,
+    val hasCustomOverlay: Boolean = false,
+    val generation: Long = 0L
+)
+
+/**
+ * Zero-overhead, hot-updatable externalized JSON rule engine.
+ *
+ * Layered storage (prevents cloud hot-updates from ever clobbering user custom rules):
+ * 1. Built-in `assets/default_capture_rules.json`
+ * 2. Remote/imported overlay `filesDir/remote_capture_rules.json`
+ * 3. User custom overlay `filesDir/user_capture_rules.json` (highest priority)
+ *
+ * All disk mutations are serialized by [ioMutex] with atomic temp-file replacement,
+ * while capture hot paths perform lock-free `@Volatile` reads with zero disk I/O.
+ */
+object DynamicRuleEngine {
+
+    const val DEFAULT_RULE_FEED_URL =
+        "https://raw.githubusercontent.com/suakitsu/harvestbill/main/auto-ledger/app/src/main/assets/default_capture_rules.json"
+
+    private const val ASSET_FILE = "default_capture_rules.json"
+    private const val REMOTE_FILE = "remote_capture_rules.json"
+    private const val USER_FILE = "user_capture_rules.json"
+    private const val MAX_JSON_BYTES = 512 * 1024
+    private const val MAX_REGEX_LENGTH = 256
+    private const val MAX_MATCH_BODY_CHARS = 600
+
+    private val ioMutex = Mutex()
+    private val genCounter = AtomicLong(0L)
+
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+
+    @Volatile
+    private var activePack: CaptureRulePack = CaptureRulePack()
+
+    @Volatile
+    private var builtInPack: CaptureRulePack = CaptureRulePack()
+
+    @Volatile
+    private var remotePack: CaptureRulePack? = null
+
+    @Volatile
+    private var userPack: CaptureRulePack? = null
+
+    private val _status = MutableStateFlow(RuleEngineStatus())
+    val status: StateFlow<RuleEngineStatus> = _status.asStateFlow()
+
+    fun currentGeneration(): Long = _status.value.generation
+    fun currentPack(): CaptureRulePack = activePack
+
+    fun extraEcommercePackages(): Map<String, PaymentChannel> = activePack.extraEcommercePackages
+    fun allScreenRulePackages(): Set<String> = buildSet {
+        addAll(activePack.extraEcommercePackages.keys)
+        activePack.screenRules.filter { it.enabled }.forEach { addAll(it.packageNames) }
+    }
+    fun extraSmsPackages(): Set<String> = activePack.extraSmsPackages
+    fun extraBankPackages(): Set<String> = activePack.extraBankPackages
+    fun extraScreenAllowClasses(): List<String> = activePack.extraScreenAllowClasses
+    fun genericMerchantNames(): Set<String> = activePack.genericMerchantNames
+
+    fun initialize(context: Context) {
+        val assetJson = runCatching {
+            context.assets.open(ASSET_FILE).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrNull()
+
+        val parsedBuiltIn = assetJson?.let { parseRulePackJson(it).getOrNull() } ?: CaptureRulePack()
+        builtInPack = parsedBuiltIn
+
+        remotePack = readPackFile(File(context.filesDir, REMOTE_FILE))
+        userPack = readPackFile(File(context.filesDir, USER_FILE))
+
+        rebuildAndPublish()
+    }
+
+    /** Pure in-memory loader for JVM unit tests (no Android Context required). */
+    fun loadForTesting(json: String): Result<RuleEngineStatus> {
+        val parsed = parseRulePackJson(json)
+        return parsed.map { pack ->
+            builtInPack = pack
+            remotePack = null
+            userPack = null
+            rebuildAndPublish()
+        }
+    }
+
+    fun resetForTesting() {
+        builtInPack = CaptureRulePack()
+        remotePack = null
+        userPack = null
+        activePack = CaptureRulePack()
+        _status.value = RuleEngineStatus()
+    }
+
+    suspend fun hotUpdateFromUrl(context: Context, url: String): Result<RuleEngineStatus> =
+        withContext(Dispatchers.IO) {
+            val trimmed = url.trim().ifBlank { DEFAULT_RULE_FEED_URL }
+            if (!trimmed.startsWith("https://", ignoreCase = true)) {
+                return@withContext Result.failure(IllegalArgumentException("规则热更新地址必须使用 HTTPS 协议"))
+            }
+            val rawJson = runCatching {
+                val request = Request.Builder()
+                    .url(trimmed)
+                    .addHeader("Accept", "application/json")
+                    .get()
+                    .build()
+                httpClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("HTTP ${resp.code}")
+                    }
+                    val stream = resp.body?.byteStream() ?: throw IllegalStateException("规则响应为空")
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_JSON_BYTES) {
+                            throw IllegalStateException("规则文件过大（超过 512KB 上限）")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }
+            }.getOrElse { return@withContext Result.failure(it) }
+
+            importRemoteOrJson(context, rawJson, targetUserLayer = false)
+        }
+
+    suspend fun importCustomJson(
+        context: Context,
+        rawJson: String
+    ): Result<RuleEngineStatus> = withContext(Dispatchers.IO) {
+        importRemoteOrJson(context, rawJson, targetUserLayer = true)
+    }
+
+    private suspend fun importRemoteOrJson(
+        context: Context,
+        rawJson: String,
+        targetUserLayer: Boolean
+    ): Result<RuleEngineStatus> = ioMutex.withLock {
+        val bytes = rawJson.trim().toByteArray(Charsets.UTF_8)
+        if (bytes.isEmpty()) {
+            return@withLock Result.failure(IllegalArgumentException("规则 JSON 不能为空"))
+        }
+        if (bytes.size > MAX_JSON_BYTES) {
+            return@withLock Result.failure(IllegalArgumentException("规则 JSON 超过 512KB 上限"))
+        }
+        val parsed = parseRulePackJson(rawJson).getOrElse {
+            return@withLock Result.failure(it)
+        }
+        val targetFile = File(context.filesDir, if (targetUserLayer) USER_FILE else REMOTE_FILE)
+        writeAtomically(context.filesDir, targetFile, rawJson.trim()).onFailure {
+            return@withLock Result.failure(it)
+        }
+        if (targetUserLayer) {
+            userPack = parsed
+        } else {
+            remotePack = parsed
+        }
+        Result.success(rebuildAndPublish())
+    }
+
+    suspend fun addSimpleCustomRule(
+        context: Context,
+        name: String,
+        packagePattern: String,
+        triggerKeyword: String,
+        channel: PaymentChannel,
+        type: TransactionType,
+        isScreenRule: Boolean
+    ): Result<RuleEngineStatus> = withContext(Dispatchers.IO) {
+        val cleanName = name.trim()
+        val cleanPkg = packagePattern.trim()
+        val cleanTrigger = triggerKeyword.trim()
+        if (cleanName.isBlank() || cleanPkg.isBlank() || cleanTrigger.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("规则名称、包名关键词和触发词不能为空"))
+        }
+
+        ioMutex.withLock {
+            val userFile = File(context.filesDir, USER_FILE)
+            val root = if (userFile.exists()) {
+                runCatching { JSONObject(userFile.readText(Charsets.UTF_8)) }.getOrNull()
+            } else null
+            val json = root ?: JSONObject().apply {
+                put("version", maxOf(builtInPack.version, remotePack?.version ?: 1, 2))
+                put("updatedAt", "自定义")
+                put("notificationRules", JSONArray())
+                put("screenRules", JSONArray())
+                put("extraEcommercePackages", JSONObject())
+            }
+
+            val id = "user_${System.currentTimeMillis()}"
+            if (isScreenRule) {
+                val arr = json.optJSONArray("screenRules") ?: JSONArray().also { json.put("screenRules", it) }
+                arr.put(
+                    JSONObject().apply {
+                        put("id", id)
+                        put("name", cleanName)
+                        put("packageNames", JSONArray().put(cleanPkg))
+                        put("triggerAny", JSONArray().put(cleanTrigger))
+                        put("guardNone", JSONArray(listOf("确认订单", "提交订单", "立即支付", "输入支付密码")))
+                        put("cutoffMarkers", JSONArray(listOf("猜你喜欢", "为你推荐", "订单详情", "查看订单")))
+                        put("amountHints", JSONArray(listOf("实付", "实付款", "已支付", "支付金额", "付款金额")))
+                        put("channel", channel.name)
+                        put("defaultMerchant", cleanName)
+                        put("defaultMethod", channel.label)
+                        put("enabled", true)
+                    }
+                )
+                val pkgMap = json.optJSONObject("extraEcommercePackages")
+                    ?: JSONObject().also { json.put("extraEcommercePackages", it) }
+                if (cleanPkg.contains('.')) {
+                    pkgMap.put(cleanPkg, channel.name)
+                }
+            } else {
+                val arr = json.optJSONArray("notificationRules") ?: JSONArray().also { json.put("notificationRules", it) }
+                arr.put(
+                    JSONObject().apply {
+                        put("id", id)
+                        put("name", cleanName)
+                        put("packagePatterns", JSONArray().put(cleanPkg))
+                        put("titleKeywords", JSONArray())
+                        put("mustContainAny", JSONArray().put(cleanTrigger))
+                        put("mustContainActionAny", JSONArray(listOf("支付", "付款", "消费", "支出", "扣款", "入账", "收款", "退款", "成功")))
+                        put("excludeAny", JSONArray(listOf("验证码", "校验码", "登录", "失败", "待支付")))
+                        put("type", type.name)
+                        put("channel", channel.name)
+                        put("defaultMerchant", cleanName)
+                        put("defaultMethod", "")
+                        put("enabled", true)
+                    }
+                )
+            }
+
+            val serialized = json.toString(2)
+            if (serialized.toByteArray(Charsets.UTF_8).size > MAX_JSON_BYTES) {
+                return@withLock Result.failure(IllegalStateException("本地自定义规则文件已达 512KB 上限"))
+            }
+            val parsed = parseRulePackJson(serialized).getOrElse {
+                return@withLock Result.failure(it)
+            }
+            writeAtomically(context.filesDir, userFile, serialized).onFailure {
+                return@withLock Result.failure(it)
+            }
+            userPack = parsed
+            Result.success(rebuildAndPublish())
+        }
+    }
+
+    suspend fun resetToBuiltIn(context: Context): Result<RuleEngineStatus> = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val fRemote = File(context.filesDir, REMOTE_FILE)
+            val fUser = File(context.filesDir, USER_FILE)
+            val remoteCleared = !fRemote.exists() || fRemote.delete()
+            val userCleared = !fUser.exists() || fUser.delete()
+            // Always synchronize memory with actual disk state so partial failure never causes memory/disk drift
+            remotePack = readPackFile(fRemote)
+            userPack = readPackFile(fUser)
+            val status = rebuildAndPublish()
+            if (!remoteCleared || !userCleared) {
+                return@withLock Result.failure(IllegalStateException("部分本地规则文件删除失败"))
+            }
+            Result.success(status)
+        }
+    }
+
+    suspend fun exportActiveJson(context: Context): String = withContext(Dispatchers.IO) {
+        ioMutex.withLock {
+            val fUser = File(context.filesDir, USER_FILE)
+            if (fUser.exists()) {
+                runCatching { return@withLock fUser.readText(Charsets.UTF_8) }
+            }
+            val fRemote = File(context.filesDir, REMOTE_FILE)
+            if (fRemote.exists()) {
+                runCatching { return@withLock fRemote.readText(Charsets.UTF_8) }
+            }
+            runCatching {
+                context.assets.open(ASSET_FILE).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }.getOrDefault("{}")
+        }
+    }
+
+    /**
+     * Evaluate dynamic notification rules against an incoming notification.
+     * Strict validation: rules without packagePatterns or positive keywords are skipped;
+     * WeChat notifications strictly verify official sender title (never body-only friend chat).
+     */
+    fun matchNotification(
+        packageName: String,
+        title: String,
+        text: String,
+        bigText: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ): BillCandidate? {
+        val pack = activePack
+        if (pack.notificationRules.isEmpty()) return null
+
+        val body = listOf(title, bigText.ifBlank { text })
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+            .take(MAX_MATCH_BODY_CHARS)
+        if (body.length < 4) return null
+
+        val pkgLower = packageName.lowercase()
+        // For WeChat notifications, verify the notification TITLE itself comes from an official financial sender
+        if (pkgLower == WeChatScreenParser.PACKAGE_NAME) {
+            val isOfficialTitle = WECHAT_OFFICIAL_TITLE_KEYWORDS.any { title.contains(it) }
+            if (!isOfficialTitle) return null
+        }
+
+        val sanitizedBody = body
+            .replace(BALANCE_STRIP_REGEX, "")
+            .replace(RMB_NORMALIZE_REGEX, "¥$1")
+
+        for (rule in pack.notificationRules) {
+            if (!rule.enabled) continue
+            // Reject under-constrained rules so malformed JSON can never turn into a match-all wildcard
+            if (rule.packagePatterns.isEmpty() || rule.mustContainAny.isEmpty()) continue
+            if (rule.packagePatterns.none { pat -> pkgLower == pat || pkgLower.contains(pat) }) continue
+            if (rule.titleKeywords.isNotEmpty() &&
+                rule.titleKeywords.none { kw -> title.contains(kw, ignoreCase = true) }
+            ) continue
+            if (rule.mustContainAny.none { kw -> body.contains(kw, ignoreCase = true) }) continue
+            if (rule.mustContainActionAny.isNotEmpty() &&
+                rule.mustContainActionAny.none { kw -> body.contains(kw, ignoreCase = true) }
+            ) continue
+            if (rule.excludeAny.any { ex -> body.contains(ex, ignoreCase = true) }) continue
+
+            // If rule specifies an explicit amountRegex, require it to compile & match (never silently relax)
+            val amountCents = if (rule.rawAmountPattern.isNotBlank()) {
+                val regex = rule.amountRegex ?: continue
+                regex.find(sanitizedBody)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
+                    ?: continue
+            } else {
+                ParserUtils.extractAmountCentsFromLine(sanitizedBody) ?: continue
+            }
+
+            val merchant = rule.merchantRegex?.find(body)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { it.length in 2..30 }
+                ?.trimEnd('(', '（', '[')
+                ?: rule.defaultMerchant.ifBlank { rule.name }
+
+            val method = rule.methodRegex?.find(body)?.groupValues?.getOrNull(1)?.trim()
+                ?.takeIf { it.length in 2..28 }
+                ?: rule.defaultMethod
+
+            return BillCandidate(
+                amountCents = amountCents,
+                type = rule.type,
+                merchant = merchant,
+                channel = rule.channel,
+                paymentMethod = method,
+                timestamp = nowMs,
+                source = CaptureSource.NOTIFICATION,
+                rawSummary = body.take(200),
+                confidence = 86
+            )
+        }
+        return null
+    }
+
+    /**
+     * Evaluate dynamic screen rules against visible accessibility texts.
+     */
+    fun matchScreen(
+        packageName: String,
+        rawTexts: List<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): BillCandidate? {
+        val pack = activePack
+        if (pack.screenRules.isEmpty()) return null
+
+        val cleaned = ParserUtils.cleanTexts(rawTexts)
+        if (cleaned.size < 2) return null
+
+        for (rule in pack.screenRules) {
+            if (!rule.enabled) continue
+            // Require explicit package scope and positive trigger words
+            if (rule.packageNames.isEmpty() || rule.triggerAny.isEmpty()) continue
+            if (packageName !in rule.packageNames) continue
+
+            val cutoffIdx = if (rule.cutoffMarkers.isNotEmpty()) {
+                cleaned.indexOfFirst { line -> rule.cutoffMarkers.any { m -> line == m || line.contains(m) } }
+            } else -1
+            if (cutoffIdx == 0) continue
+            val header = if (cutoffIdx > 0) cleaned.subList(0, cutoffIdx) else cleaned.take(32)
+
+            if (rule.triggerAny.none { trig -> header.any { it == trig || it.contains(trig) } }) continue
+            if (rule.guardNone.any { g -> header.any { it == g || it.contains(g) } }) continue
+
+            var amountCents: Long? = null
+            for (i in header.indices) {
+                val line = header[i]
+                if (rule.amountHints.any { line.contains(it) } && !ParserUtils.isDiscountLine(line)) {
+                    amountCents = ParserUtils.extractAmountCentsFromLine(line)
+                        ?: header.getOrNull(i + 1)?.let { next ->
+                            if ((next == "¥" || next == "￥") && i + 2 < header.size) {
+                                ParserUtils.parsePlainDecimal(header[i + 2])
+                            } else {
+                                ParserUtils.extractAmountCentsFromLine(next)
+                            }
+                        }
+                    if (amountCents != null) break
+                }
+            }
+            if (amountCents == null) {
+                amountCents = ParserUtils.extractPrimaryAmountCents(header)?.first
+            }
+            if (amountCents == null) continue
+
+            val bankMethod = header.firstNotNullOfOrNull { BANK_METHOD_REGEX.find(it)?.value }
+            val labeledMethod = run {
+                val idx = header.indexOfFirst { it == "支付方式" || it == "付款方式" }
+                if (idx >= 0) header.getOrNull(idx + 1)?.takeIf { it.length in 2..26 } else null
+            }
+            val method = bankMethod ?: labeledMethod ?: rule.defaultMethod
+
+            val labeledMerchant = run {
+                val keys = listOf("收款方", "商家", "商户", "店铺", "门店")
+                var found: String? = null
+                for (i in header.indices) {
+                    val line = header[i]
+                    for (k in keys) {
+                        if (line == k || line == "$k:" || line == "$k：") {
+                            val cand = header.getOrNull(i + 1)?.trim().orEmpty()
+                            if (cand.length in 2..32 && cand != method && ParserUtils.extractAmountCentsFromLine(cand) == null) {
+                                found = cand
+                                break
+                            }
+                        } else if (line.startsWith("$k:") || line.startsWith("$k：")) {
+                            val cand = line.substringAfter(':').substringAfter('：').trim()
+                            if (cand.length in 2..32 && cand != method && ParserUtils.extractAmountCentsFromLine(cand) == null) {
+                                found = cand
+                                break
+                            }
+                        }
+                    }
+                    if (found != null) break
+                }
+                found
+            }
+
+            return BillCandidate(
+                amountCents = amountCents,
+                type = TransactionType.EXPENSE,
+                merchant = labeledMerchant ?: rule.defaultMerchant.ifBlank { rule.channel.label },
+                channel = rule.channel,
+                paymentMethod = method,
+                timestamp = nowMs,
+                source = CaptureSource.ACCESSIBILITY,
+                rawSummary = header.take(10).joinToString(" | "),
+                confidence = 88
+            )
+        }
+        return null
+    }
+
+    private fun readPackFile(file: File): CaptureRulePack? {
+        if (!file.exists() || file.length() > MAX_JSON_BYTES) return null
+        return runCatching { file.readText(Charsets.UTF_8) }
+            .getOrNull()
+            ?.let { parseRulePackJson(it).getOrNull() }
+    }
+
+    private fun writeAtomically(dir: File, target: File, content: String): Result<Unit> = runCatching {
+        val tmp = File.createTempFile("rules_", ".tmp", dir)
+        try {
+            tmp.writeText(content, Charsets.UTF_8)
+            if (target.exists() && !tmp.renameTo(target)) {
+                // On some Android filesystems renameTo fails when target exists; replace via backup
+                val bak = File(dir, "${target.name}.bak")
+                if (bak.exists()) bak.delete()
+                if (!target.renameTo(bak)) {
+                    throw IllegalStateException("无法替换本地规则文件")
+                }
+                if (!tmp.renameTo(target)) {
+                    bak.renameTo(target)
+                    throw IllegalStateException("无法提交新规则文件")
+                }
+                bak.delete()
+            } else if (!target.exists() && !tmp.renameTo(target)) {
+                throw IllegalStateException("无法写入本地规则文件")
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    private fun rebuildAndPublish(): RuleEngineStatus {
+        val base = builtInPack
+        val remote = remotePack
+        val user = userPack
+
+        val layers = listOfNotNull(user, remote, base) // priority: user > remote > built-in
+        val notifById = LinkedHashMap<String, DynamicNotificationRule>()
+        val screenById = LinkedHashMap<String, DynamicScreenRule>()
+        for (layer in layers) {
+            layer.notificationRules.forEach { if (!notifById.containsKey(it.id)) notifById[it.id] = it }
+            layer.screenRules.forEach { if (!screenById.containsKey(it.id)) screenById[it.id] = it }
+        }
+
+        val ecom = LinkedHashMap<String, PaymentChannel>()
+        val sms = LinkedHashSet<String>()
+        val bank = LinkedHashSet<String>()
+        val allowCls = LinkedHashSet<String>()
+        val generic = LinkedHashSet<String>()
+        // Merge additive maps from lowest -> highest priority so user overrides remote overrides base
+        for (layer in listOfNotNull(base, remote, user)) {
+            ecom.putAll(layer.extraEcommercePackages)
+            sms.addAll(layer.extraSmsPackages)
+            bank.addAll(layer.extraBankPackages)
+            allowCls.addAll(layer.extraScreenAllowClasses)
+            generic.addAll(layer.genericMerchantNames)
+        }
+
+        val merged = CaptureRulePack(
+            version = maxOf(base.version, remote?.version ?: 1, user?.version ?: 1),
+            updatedAt = user?.updatedAt?.ifBlank { null }
+                ?: remote?.updatedAt?.ifBlank { null }
+                ?: base.updatedAt,
+            description = remote?.description?.ifBlank { null } ?: base.description,
+            extraEcommercePackages = ecom,
+            extraSmsPackages = sms,
+            extraBankPackages = bank,
+            extraScreenAllowClasses = allowCls.toList(),
+            genericMerchantNames = generic,
+            notificationRules = notifById.values.toList(),
+            screenRules = screenById.values.toList()
+        )
+        activePack = merged
+        val sourceLabel = when {
+            user != null && remote != null -> "云端热更新 + 本地自定义"
+            user != null -> "内置 + 本地自定义"
+            remote != null -> "云端热更新规则"
+            else -> "内置规则库"
+        }
+        val newStatus = RuleEngineStatus(
+            version = merged.version,
+            updatedAt = merged.updatedAt.ifBlank { "内置默认" },
+            sourceLabel = sourceLabel,
+            notificationRuleCount = merged.notificationRules.count { it.enabled },
+            screenRuleCount = merged.screenRules.count { it.enabled },
+            extraPackageCount = merged.extraEcommercePackages.size + merged.extraBankPackages.size,
+            hasCustomOverlay = user != null || remote != null,
+            generation = genCounter.incrementAndGet()
+        )
+        _status.value = newStatus
+        return newStatus
+    }
+
+    fun parseRulePackJson(rawJson: String): Result<CaptureRulePack> = runCatching {
+        val obj = JSONObject(rawJson.trim())
+        val version = obj.optInt("version", 1).coerceAtLeast(1)
+        val updatedAt = obj.optString("updatedAt", "").trim()
+        val description = obj.optString("description", "").trim()
+
+        val ecomMap = LinkedHashMap<String, PaymentChannel>()
+        obj.optJSONObject("extraEcommercePackages")?.let { mapObj ->
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val pkg = keys.next().trim()
+                if (pkg.isNotBlank()) {
+                    ecomMap[pkg] = PaymentChannel.fromName(mapObj.optString(pkg, "OTHER"))
+                }
+            }
+        }
+
+        val smsPkgs = obj.optJSONArray("extraSmsPackages").toStringList().toSet()
+        val bankPkgs = obj.optJSONArray("extraBankPackages").toStringList().toSet()
+        val allowClasses = obj.optJSONArray("extraScreenAllowClasses").toStringList()
+        val genericMerchants = obj.optJSONArray("genericMerchantNames").toStringList().toSet()
+
+        val notifRules = buildList {
+            val arr = obj.optJSONArray("notificationRules") ?: JSONArray()
+            for (i in 0 until minOf(arr.length(), 200)) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id", "notif_$i").trim().ifBlank { "notif_$i" }
+                val name = item.optString("name", id).trim()
+                val rawAmt = item.optString("amountRegex", "").trim()
+                val rawMer = item.optString("merchantRegex", "").trim()
+                val rawMet = item.optString("methodRegex", "").trim()
+                val pkgPatterns = item.optJSONArray("packagePatterns").toStringList().map { it.lowercase() }
+                val mustAny = item.optJSONArray("mustContainAny").toStringList()
+                // Skip under-constrained rules at parse time so malformed rules never inflate enabled counts or shadow lower layers
+                if (pkgPatterns.isEmpty() || mustAny.isEmpty()) continue
+                // Validate that non-empty explicit regex actually compiles safely
+                val compiledAmt = if (rawAmt.isNotBlank()) {
+                    safeCompileRegex(rawAmt) ?: throw IllegalArgumentException("规则「$name」金额正则无效或过长")
+                } else null
+                add(
+                    DynamicNotificationRule(
+                        id = id,
+                        name = name,
+                        packagePatterns = pkgPatterns,
+                        titleKeywords = item.optJSONArray("titleKeywords").toStringList(),
+                        mustContainAny = mustAny,
+                        mustContainActionAny = item.optJSONArray("mustContainActionAny").toStringList(),
+                        excludeAny = item.optJSONArray("excludeAny").toStringList(),
+                        type = TransactionType.fromName(item.optString("type", "EXPENSE")),
+                        channel = PaymentChannel.fromName(item.optString("channel", "OTHER")),
+                        amountRegex = compiledAmt,
+                        merchantRegex = safeCompileRegex(rawMer),
+                        methodRegex = safeCompileRegex(rawMet),
+                        defaultMerchant = item.optString("defaultMerchant", "").trim(),
+                        defaultMethod = item.optString("defaultMethod", "").trim(),
+                        enabled = item.optBoolean("enabled", true),
+                        rawAmountPattern = rawAmt,
+                        rawMerchantPattern = rawMer,
+                        rawMethodPattern = rawMet
+                    )
+                )
+            }
+        }
+
+        val screenRules = buildList {
+            val arr = obj.optJSONArray("screenRules") ?: JSONArray()
+            for (i in 0 until minOf(arr.length(), 100)) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id", "screen_$i").trim().ifBlank { "screen_$i" }
+                val name = item.optString("name", id).trim()
+                val pkgs = item.optJSONArray("packageNames").toStringList().toSet()
+                val triggers = item.optJSONArray("triggerAny").toStringList()
+                if (pkgs.isEmpty() || triggers.isEmpty()) continue
+                add(
+                    DynamicScreenRule(
+                        id = id,
+                        name = name,
+                        packageNames = pkgs,
+                        triggerAny = triggers,
+                        guardNone = item.optJSONArray("guardNone").toStringList(),
+                        cutoffMarkers = item.optJSONArray("cutoffMarkers").toStringList(),
+                        amountHints = item.optJSONArray("amountHints").toStringList(),
+                        channel = PaymentChannel.fromName(item.optString("channel", "OTHER")),
+                        defaultMerchant = item.optString("defaultMerchant", "").trim(),
+                        defaultMethod = item.optString("defaultMethod", "").trim(),
+                        enabled = item.optBoolean("enabled", true)
+                    )
+                )
+            }
+        }
+
+        CaptureRulePack(
+            version = version,
+            updatedAt = updatedAt,
+            description = description,
+            extraEcommercePackages = ecomMap,
+            extraSmsPackages = smsPkgs,
+            extraBankPackages = bankPkgs,
+            extraScreenAllowClasses = allowClasses,
+            genericMerchantNames = genericMerchants,
+            notificationRules = notifRules,
+            screenRules = screenRules
+        )
+    }
+
+    private fun safeCompileRegex(pattern: String): Regex? {
+        if (pattern.isBlank() || pattern.length > MAX_REGEX_LENGTH) return null
+        // Reject catastrophic nested-quantifier patterns like (a+)+
+        if (NESTED_QUANTIFIER_REGEX.containsMatchIn(pattern)) return null
+        return runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()
+    }
+
+    private fun JSONArray?.toStringList(): List<String> {
+        if (this == null) return emptyList()
+        return buildList {
+            for (i in 0 until length()) {
+                val v = optString(i, "").trim()
+                if (v.isNotEmpty()) add(v)
+            }
+        }
+    }
+
+    private val NESTED_QUANTIFIER_REGEX = Regex("""\([^)]*[+*][^)]*\)[+*]""")
+
+    private val WECHAT_OFFICIAL_TITLE_KEYWORDS = listOf(
+        "微信支付", "微信收款", "服务通知", "银行", "微银行", "掌上生活", "云闪付", "银联", "信用卡", "农信", "买单吧", "动卡空间"
+    )
+
+    private val BALANCE_STRIP_REGEX = Regex(
+        """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""
+    )
+
+    private val RMB_NORMALIZE_REGEX = Regex(
+        """(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"""
+    )
+
+    private val BANK_METHOD_REGEX = Regex(
+        """(?:[\u4e00-\u9fa5]{2,8}银行|(?:工行|农行|中行|建行|交行|招行|邮储|广发|浦发|兴业|中信|光大|民生|华夏|平安|银联)|银行卡)(?:储蓄卡|信用卡|借记卡|贷记卡)?(?:\s*[（(][0-9]{4}[)）]|\s*尾号[0-9]{4})?"""
+    )
+}

@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Error
@@ -34,23 +35,26 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,9 +66,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pocket.autoledger.data.db.CaptureLogEntity
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.RecordMode
+import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.parser.DynamicRuleEngine
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.GlassBrandLogo
 import com.pocket.autoledger.ui.theme.ExpenseRed
@@ -86,12 +93,15 @@ import java.util.Locale
 @Composable
 fun AutoCenterScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
-    val health by viewModel.permissionHealth.collectAsState()
-    val settings by viewModel.settings.collectAsState()
-    val logs by viewModel.captureLogs.collectAsState()
+    val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val logs by viewModel.captureLogs.collectAsStateWithLifecycle()
+    val ruleStatus by viewModel.ruleEngineStatus.collectAsStateWithLifecycle()
+    val ruleUpdating by viewModel.ruleUpdating.collectAsStateWithLifecycle()
 
     var hyperOsExpanded by remember { mutableStateOf(true) }
     var showLogsDialog by remember { mutableStateOf(false) }
+    var showRuleManagerDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -264,10 +274,78 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
                     SettingSwitchRow("监听京东/淘宝/美团/抖音/拼多多/小红书/滴滴等", "识别白条、月付、先用后付、数字人民币与 App 内银行卡快捷支付", settings.listenEcommerce) { v -> viewModel.updateSettings { it.copy(listenEcommerce = v) } }
                     SettingSwitchRow("通知栏 & 银行动账短信兜底", "捕获免密代扣、银行 App 推送与小米短信银行扣款通知并跨渠道合并去重", settings.listenNotifications) { v -> viewModel.updateSettings { it.copy(listenNotifications = v) } }
                     SettingSwitchRow("离线轻量 OCR 自动兜底", "遇到小程序/WebView/加密页读不到文字时，本地自动截屏离线识别", settings.autoOcrFallbackEnabled) { v -> viewModel.updateSettings { it.copy(autoOcrFallbackEnabled = v) } }
+                    SettingSwitchRow(
+                        "未知账单 AI 语义兜底",
+                        if (settings.aiEnabled && settings.aiApiKey.isNotBlank()) {
+                            "本地规则未命中且疑似交易通知/页面时，脱敏交由已配置的 AI 补全提取（带冷却防发热）"
+                        } else {
+                            "需先在「设置 → AI 智能分类」中开启并填写 API Key 后生效"
+                        },
+                        settings.aiFallbackBillParseEnabled
+                    ) { v -> viewModel.updateSettings { it.copy(aiFallbackBillParseEnabled = v) } }
                     SettingSwitchRow("摇一摇立即 OCR 识屏补记", "在任意冷门 App/停车缴费/小程序付款后轻摇手机触发识屏记账", settings.shakeToOcrEnabled) { v -> viewModel.updateSettings { it.copy(shakeToOcrEnabled = v) } }
                     SettingSwitchRow("记录内部转账类账单", "关闭则忽略提现/还款类内部划转", settings.recordTransfers) { v -> viewModel.updateSettings { it.copy(recordTransfers = v) } }
                     SettingSwitchRow("账单详情页补录（按需开启）", "查看历史账单详情页时触发识别，用于补记漏单", settings.recordBillDetailPage) { v -> viewModel.updateSettings { it.copy(recordBillDetailPage = v) } }
                     SettingSwitchRow("常驻静音守护通知（HyperOS 推荐）", "降低系统回收后台进程概率，可在通知栏折叠", settings.keepAliveNotification) { v -> viewModel.updateSettings { it.copy(keepAliveNotification = v) } }
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+                border = BorderStroke(1.dp, GlassCardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("动态规则引擎（免发版热更新）", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
+                            Text(
+                                "${ruleStatus.sourceLabel} · v${ruleStatus.version}（通知 ${ruleStatus.notificationRuleCount} 条 · 识屏 ${ruleStatus.screenRuleCount} 条）",
+                                fontSize = 12.sp,
+                                color = InkSecondary
+                            )
+                        }
+                    }
+                    Text(
+                        "将第三方 App 支付页和银行通知规则外置为 JSON，App 改版或新增小众银行时可直接热更新或自定义规则，无需重新安装。",
+                        fontSize = 12.sp,
+                        color = InkSecondary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { viewModel.hotUpdateCaptureRules() },
+                            enabled = !ruleUpdating,
+                            colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (ruleUpdating) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                            } else {
+                                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(17.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (ruleUpdating) "更新中…" else "检查热更新", fontSize = 13.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { showRuleManagerDialog = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("新增 / 管理规则", fontSize = 13.sp)
+                        }
+                    }
                 }
             }
         }
@@ -336,6 +414,205 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
             onDismiss = { showLogsDialog = false }
         )
     }
+
+    if (showRuleManagerDialog) {
+        DynamicRuleManagerDialog(
+            currentFeedUrl = settings.customRuleFeedUrl,
+            busy = ruleUpdating,
+            onExportJson = {
+                viewModel.exportCaptureRulesJsonAsync { raw ->
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("HarvestBillRules", raw))
+                    viewModel.postToast("已复制当前规则 JSON 到剪贴板")
+                }
+            },
+            onAddSimpleRule = { name, pkg, trigger, channel, type, isScreen ->
+                viewModel.addSimpleCaptureRule(name, pkg, trigger, channel, type, isScreen) { ok ->
+                    if (ok) showRuleManagerDialog = false
+                }
+            },
+            onHotUpdateFromUrl = { url ->
+                viewModel.hotUpdateCaptureRules(url) { ok ->
+                    if (ok) showRuleManagerDialog = false
+                }
+            },
+            onImportJson = { raw ->
+                viewModel.importCaptureRulesJson(raw) { ok ->
+                    if (ok) showRuleManagerDialog = false
+                }
+            },
+            onReset = {
+                viewModel.resetCaptureRules { ok ->
+                    if (ok) showRuleManagerDialog = false
+                }
+            },
+            onDismiss = { if (!ruleUpdating) showRuleManagerDialog = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DynamicRuleManagerDialog(
+    currentFeedUrl: String,
+    busy: Boolean,
+    onExportJson: () -> Unit,
+    onAddSimpleRule: (String, String, String, PaymentChannel, TransactionType, Boolean) -> Unit,
+    onHotUpdateFromUrl: (String) -> Unit,
+    onImportJson: (String) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var modeTab by remember { mutableIntStateOf(0) } // 0 = 快捷新增规则, 1 = JSON/远程源管理
+    var ruleName by remember { mutableStateOf("") }
+    var pkgPattern by remember { mutableStateOf("") }
+    var triggerKeyword by remember { mutableStateOf("") }
+    var isScreenRule by remember { mutableStateOf(false) }
+    var selectedType by remember { mutableStateOf(TransactionType.EXPENSE) }
+    var selectedChannel by remember { mutableStateOf(PaymentChannel.BANK) }
+
+    var feedUrl by remember { mutableStateOf(currentFeedUrl.ifBlank { DynamicRuleEngine.DEFAULT_RULE_FEED_URL }) }
+    var jsonInput by remember { mutableStateOf("") }
+    val canSaveSimple = ruleName.isNotBlank() && pkgPattern.isNotBlank() && triggerKeyword.isNotBlank()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("动态规则管理", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = modeTab == 0,
+                        onClick = { modeTab = 0 },
+                        label = { Text("快捷新增", fontSize = 12.sp) }
+                    )
+                    FilterChip(
+                        selected = modeTab == 1,
+                        onClick = { modeTab = 1 },
+                        label = { Text("热更新源 / JSON", fontSize = 12.sp) }
+                    )
+                }
+
+                if (modeTab == 0) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !isScreenRule,
+                            onClick = { isScreenRule = false },
+                            label = { Text("通知/短信规则", fontSize = 12.sp) }
+                        )
+                        FilterChip(
+                            selected = isScreenRule,
+                            onClick = { isScreenRule = true },
+                            label = { Text("页面识屏规则", fontSize = 12.sp) }
+                        )
+                    }
+                    OutlinedTextField(
+                        value = ruleName,
+                        onValueChange = { ruleName = it },
+                        label = { Text("规则名称（如：XX农商行消费）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = pkgPattern,
+                        onValueChange = { pkgPattern = it },
+                        label = { Text(if (isScreenRule) "应用包名（如 com.xx.app）" else "包名或关键词（如 mms / bank）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = triggerKeyword,
+                        onValueChange = { triggerKeyword = it },
+                        label = { Text(if (isScreenRule) "页面触发词（如：购买成功）" else "通知关键词（如：XX银行）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            PaymentChannel.BANK,
+                            PaymentChannel.DOUYIN,
+                            PaymentChannel.WECHAT,
+                            PaymentChannel.ALIPAY,
+                            PaymentChannel.OTHER
+                        ).forEach { ch ->
+                            FilterChip(
+                                selected = selectedChannel == ch,
+                                onClick = { selectedChannel = ch },
+                                label = { Text(ch.shortLabel, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    if (!isScreenRule) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(TransactionType.EXPENSE, TransactionType.INCOME).forEach { tp ->
+                                FilterChip(
+                                    selected = selectedType == tp,
+                                    onClick = { selectedType = tp },
+                                    label = { Text(tp.label, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = feedUrl,
+                        onValueChange = { feedUrl = it },
+                        label = { Text("HTTPS 规则库热更新地址") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = jsonInput,
+                        onValueChange = { jsonInput = it },
+                        label = { Text("粘贴自定义规则 JSON（可选）") },
+                        minLines = 4,
+                        maxLines = 6,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onExportJson,
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("导出复制 JSON", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onReset,
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("恢复内置默认", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (modeTab == 0) {
+                TextButton(
+                    enabled = !busy && canSaveSimple,
+                    onClick = {
+                        onAddSimpleRule(ruleName, pkgPattern, triggerKeyword, selectedChannel, selectedType, isScreenRule)
+                    }
+                ) { Text(if (busy) "保存中…" else "保存生效") }
+            } else {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        if (jsonInput.isNotBlank()) {
+                            onImportJson(jsonInput)
+                        } else {
+                            onHotUpdateFromUrl(feedUrl)
+                        }
+                    }
+                ) { Text(if (busy) "处理中…" else if (jsonInput.isNotBlank()) "导入 JSON" else "拉取热更新") }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
 @Composable

@@ -4,6 +4,8 @@ import android.app.Notification
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.pocket.autoledger.AutoLedgerApp
+import com.pocket.autoledger.data.model.CaptureSource
+import com.pocket.autoledger.parser.DynamicRuleEngine
 import com.pocket.autoledger.parser.NotificationBillParser
 
 class PaymentNotificationService : NotificationListenerService() {
@@ -33,15 +35,35 @@ class PaymentNotificationService : NotificationListenerService() {
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
 
-        val candidate = NotificationBillParser.parse(
+        val app = applicationContext as? AutoLedgerApp ?: return
+        val candidate = DynamicRuleEngine.matchNotification(
             packageName = pkg,
             title = title,
             text = text,
             bigText = bigText
-        ) ?: return
+        ) ?: NotificationBillParser.parse(
+            packageName = pkg,
+            title = title,
+            text = text,
+            bigText = bigText
+        )
 
-        val app = applicationContext as? AutoLedgerApp ?: return
-        app.coordinator.onCandidateCaptured(candidate, pkg)
+        if (candidate != null) {
+            app.coordinator.onCandidateCaptured(candidate, pkg)
+        } else {
+            val rawBody = listOf(title, bigText.ifBlank { text })
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+            if (rawBody.length >= 6) {
+                app.coordinator.onUnmatchedTextCandidate(
+                    source = CaptureSource.NOTIFICATION,
+                    sourcePackage = pkg,
+                    rawText = rawBody,
+                    notificationTitle = title
+                )
+            }
+        }
     }
 
     companion object {

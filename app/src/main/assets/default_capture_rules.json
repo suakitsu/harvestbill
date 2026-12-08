@@ -1,0 +1,111 @@
+{
+  "version": 2,
+  "updatedAt": "2026-12-08",
+  "description": "HarvestBill 内置可热更新自动记账规则包（支持无发版热更新与本地自定义扩展）",
+  "extraEcommercePackages": {
+    "com.ss.android.ugc.lifeservices": "DOUYIN",
+    "com.ss.android.ugc.aweme": "DOUYIN",
+    "com.ss.android.ugc.aweme.lite": "DOUYIN",
+    "com.lucky.luckyclient": "OTHER",
+    "com.dianping.v1": "MEITUAN",
+    "com.cainiao.wireless": "TAOBAO"
+  },
+  "extraSmsPackages": [
+    "com.android.mms",
+    "com.miui.mms",
+    "com.huawei.mms",
+    "com.hihonor.mms",
+    "com.oplus.mms",
+    "com.coloros.mms",
+    "com.samsung.android.messaging",
+    "com.google.android.apps.messaging"
+  ],
+  "extraBankPackages": [
+    "com.hxb.mobile.client",
+    "com.rytong.bankbj",
+    "cn.com.shbank.mper",
+    "com.czbank.mbank",
+    "com.nanjingbank.mobile",
+    "cn.jsb.china",
+    "com.nbbank",
+    "com.mybank.android.phone",
+    "com.webank.wemoney"
+  ],
+  "extraScreenAllowClasses": [
+    "Lynx",
+    "Annie",
+    "Spark",
+    "Container",
+    "CJ",
+    "Caijing",
+    "Finance",
+    "Bank",
+    "Card",
+    "Verify",
+    "Sheet",
+    "LocalLife",
+    "LifeService",
+    "GroupBuy",
+    "Coupon",
+    "Deal"
+  ],
+  "genericMerchantNames": [
+    "合众易宝",
+    "武汉合众易宝",
+    "武汉合众易宝科技有限公司",
+    "网联",
+    "银联商务",
+    "抖音支付",
+    "抖省省"
+  ],
+  "notificationRules": [
+    {
+      "id": "builtin_douyin_bank_clearing",
+      "name": "抖音支付/抖省省银行卡快捷扣款",
+      "packagePatterns": ["mms", "messaging", "bank", "cmb", "icbc", "ccb", "boc", "abc", "psbc", "spdb", "cib", "cmbc", "cebb", "cgb", "unionpay", "com.tencent.mm"],
+      "titleKeywords": [],
+      "mustContainAny": ["合众易宝", "抖音支付", "抖省省"],
+      "mustContainActionAny": ["支付", "扣款", "支出", "消费", "快捷支付", "交易提醒", "动账"],
+      "excludeAny": ["验证码", "校验码", "登录", "失败", "待支付", "还款提醒", "额度"],
+      "type": "EXPENSE",
+      "channel": "DOUYIN",
+      "amountRegex": "(?:人民币|RMB|CNY|[¥￥]|支出|消费|扣款|支付)[:：为]?\\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)",
+      "merchantRegex": "(?:商户|收款方|在|于)[:：\\s]*([^\\s,，。；;]{2,24}?)(?:消费|付款|支付|扣款|快捷支付|$)",
+      "methodRegex": "([\\u4e00-\\u9fa5]{2,8}银行(?:储蓄卡|信用卡|借记卡|贷记卡)?(?:\\s*[（(][0-9]{4}[)）]|\\s*尾号[0-9]{4})?)",
+      "defaultMerchant": "抖音支付",
+      "enabled": true
+    },
+    {
+      "id": "builtin_dcep_digital_rmb",
+      "name": "数字人民币消费通知",
+      "packagePatterns": ["cn.gov.pbc.dcep"],
+      "titleKeywords": [],
+      "mustContainAny": ["数字人民币", "子钱包", "支付", "扣款", "消费"],
+      "mustContainActionAny": ["支付", "付款", "消费", "支出", "扣款", "成功"],
+      "excludeAny": ["验证码", "登录", "失败", "活动", "红包领取"],
+      "type": "EXPENSE",
+      "channel": "BANK",
+      "amountRegex": "(?:人民币|RMB|[¥￥]|支付|消费|扣款)[:：]?\\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元?",
+      "merchantRegex": "(?:收款方|商户|向)[:：\\s]*([^\\s,，。；;]{2,24})",
+      "methodRegex": "",
+      "defaultMerchant": "数字人民币消费",
+      "defaultMethod": "数字人民币",
+      "enabled": true
+    }
+  ],
+  "screenRules": [
+    {
+      "id": "builtin_doushengsheng_groupbuy_success",
+      "name": "抖省省团购与银行卡支付完成页",
+      "packageNames": ["com.ss.android.ugc.lifeservices", "com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite"],
+      "triggerAny": ["购买成功", "团购成功", "购券成功", "抢购成功", "支付成功", "付款成功"],
+      "guardNone": ["确认订单", "提交订单", "立即支付", "去结算", "输入支付密码", "指纹支付"],
+      "cutoffMarkers": ["猜你喜欢", "为你推荐", "附近好店", "去使用", "查看券码", "查看订单", "订单详情"],
+      "amountHints": ["团购实付", "实付", "实付款", "已支付", "支付金额", "付款金额"],
+      "channel": "DOUYIN",
+      "defaultMerchant": "抖省省团购",
+      "defaultMethod": "抖音快捷支付",
+      "enabled": true
+    }
+  ]
+}

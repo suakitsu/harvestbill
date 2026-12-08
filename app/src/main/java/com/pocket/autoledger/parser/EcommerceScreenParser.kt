@@ -103,14 +103,18 @@ object EcommerceScreenParser {
         "收货人", "地址", "送达", "好评", "客服", "售后", "满减", "抵扣", "202"
     )
 
-    fun isSupportedPackage(packageName: String): Boolean = SUPPORTED_PACKAGES.containsKey(packageName)
+    fun isSupportedPackage(packageName: String): Boolean =
+        SUPPORTED_PACKAGES.containsKey(packageName) || packageName in DynamicRuleEngine.allScreenRulePackages()
+
+    fun resolveChannelForPackage(packageName: String): PaymentChannel? =
+        DynamicRuleEngine.extraEcommercePackages()[packageName] ?: SUPPORTED_PACKAGES[packageName]
 
     fun parse(
         packageName: String,
         rawTexts: List<String>,
         nowMs: Long = System.currentTimeMillis()
     ): BillCandidate? {
-        val channel = SUPPORTED_PACKAGES[packageName] ?: return null
+        val channel = resolveChannelForPackage(packageName) ?: return null
         val cleaned = ParserUtils.cleanTexts(rawTexts)
         if (cleaned.size < 2) return null
 

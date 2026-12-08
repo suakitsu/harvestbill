@@ -467,6 +467,9 @@ class BillDeduplicator(
             if (trimmed.length < 2 || LedgerRepository.isGenericMerchant(trimmed)) return true
             val norm = LedgerRepository.normalizeMerchant(trimmed).lowercase()
             if (norm in PLATFORM_GENERIC_MERCHANTS) return true
+            if (DynamicRuleEngine.genericMerchantNames().any { it.equals(trimmed, ignoreCase = true) || it.equals(norm, ignoreCase = true) }) {
+                return true
+            }
             // Cross-channel notification often shows only the bank name or platform name
             if (channelA != channelB) {
                 if (norm.endsWith("银行") || norm.endsWith("支付") || norm.endsWith("钱包")) return true

@@ -1,8 +1,11 @@
 package com.pocket.autoledger.classifier
 
+import com.pocket.autoledger.data.model.CaptureSource
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.export.ExportFormat
+import com.pocket.autoledger.parser.BillCandidate
+import com.pocket.autoledger.parser.UnmatchedBillAiFallback
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -216,6 +219,93 @@ class AiCategoryClient {
             }.getOrNull()
 
             if (matched != null) return@withContext matched
+        }
+        null
+    }
+
+    /**
+     * Lightweight structured bill extraction fallback for rare (<1%) suspected payment texts
+     * that did not match local dynamic or built-in rules.
+     * Receives ONLY the privacy-sanitized text — unmasked raw text never enters this client.
+     */
+    suspend fun extractStructuredBill(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        source: CaptureSource,
+        packageName: String,
+        sanitizedText: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): BillCandidate? = withContext(Dispatchers.IO) {
+        val normalized = normalizeBaseUrl(baseUrl)
+        if (apiKey.isBlank() || normalized.isBlank() || sanitizedText.isBlank()) return@withContext null
+
+        val modelId = model.trim().ifBlank { DEFAULT_MODEL }
+        val systemPrompt = """
+            你是严谨的手机自动记账解析器。判断给定通知或页面文本是否代表一笔已经真实完成的支付/扣款/消费/收款/退款交易。
+            严格规则：
+            1. 验证码、广告促销、待付款/确认订单页、还款提醒、失败通知、普通朋友聊天必须返回 {"isBill":false}。
+            2. 提取真实成交金额（严禁提取余额、原价、立减优惠金额或卡尾号）。
+            3. 仅输出单行合法 JSON，不要 markdown 代码块或任何解释：
+            {"isBill":true,"amountYuan":19.90,"type":"EXPENSE","merchant":"商户名","channel":"DOUYIN","paymentMethod":"招商银行储蓄卡(1234)","confidence":90}
+            type 仅限 EXPENSE/INCOME/TRANSFER；channel 仅限 WECHAT/ALIPAY/QQ/JD/TAOBAO/MEITUAN/DOUYIN/PDD/UNIONPAY/BANK/OTHER。
+        """.trimIndent()
+        val userPrompt = "来源=${source.label}\n应用包名=$packageName\n文本=$sanitizedText"
+
+        val isReasoningModel = modelId.contains("reasoner", ignoreCase = true) ||
+            modelId.startsWith("o1", ignoreCase = true) ||
+            modelId.startsWith("o3", ignoreCase = true) ||
+            modelId.startsWith("o4", ignoreCase = true)
+        val payload = JSONObject().apply {
+            put("model", modelId)
+            if (!isReasoningModel) {
+                put("temperature", 0.0)
+                put("max_tokens", 220)
+            }
+            put(
+                "messages",
+                JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", systemPrompt))
+                    .put(JSONObject().put("role", "user").put("content", userPrompt))
+            )
+        }
+
+        val endpoints = buildList {
+            add("$normalized/chat/completions")
+            if (!normalized.endsWith("/v1")) {
+                add("$normalized/v1/chat/completions")
+            }
+        }
+
+        for (endpoint in endpoints) {
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("Authorization", "Bearer ${apiKey.trim()}")
+                .addHeader("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            val parsed = runCatching {
+                client.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string().orEmpty()
+                    val content = JSONObject(body)
+                        .optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content")
+                        .orEmpty()
+                    if (content.isBlank()) return@use null
+                    UnmatchedBillAiFallback.parseAiBillJson(
+                        rawModelOutput = content,
+                        source = source,
+                        sanitizedText = sanitizedText,
+                        nowMs = nowMs
+                    )
+                }
+            }.getOrNull()
+
+            if (parsed != null) return@withContext parsed
         }
         null
     }

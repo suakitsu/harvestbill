@@ -15,6 +15,7 @@ import com.pocket.autoledger.data.model.CaptureStatus
 import com.pocket.autoledger.data.prefs.AppSettings
 import com.pocket.autoledger.ocr.UniversalOcrBillParser
 import com.pocket.autoledger.parser.AlipayScreenParser
+import com.pocket.autoledger.parser.DynamicRuleEngine
 import com.pocket.autoledger.parser.EcommerceScreenParser
 import com.pocket.autoledger.parser.QQScreenParser
 import com.pocket.autoledger.parser.WeChatScreenParser
@@ -25,6 +26,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
@@ -72,13 +74,14 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         val app = applicationContext as? AutoLedgerApp ?: return
         serviceScope.launch {
-            app.settingsStore.settingsFlow.collectLatest { settings ->
-                cachedSettings = settings
-                mainHandler.post {
-                    shakeTrigger?.setEnabled(settings.autoLedgerEnabled && settings.shakeToOcrEnabled)
-                    syncServiceInfo(settings)
+            combine(app.settingsStore.settingsFlow, DynamicRuleEngine.status) { settings, _ -> settings }
+                .collectLatest { settings ->
+                    cachedSettings = settings
+                    mainHandler.post {
+                        shakeTrigger?.setEnabled(settings.autoLedgerEnabled && settings.shakeToOcrEnabled)
+                        syncServiceInfo(settings)
+                    }
                 }
-            }
         }
     }
 
@@ -113,19 +116,23 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                             "com.sdu.didi.psnger"
                         )
                     )
+                    addAll(DynamicRuleEngine.allScreenRulePackages())
                 }
             }
         }
         val effectivePackages = if (packages.isEmpty()) arrayOf("com.pocket.autoledger.idle") else packages.distinct().toTypedArray()
         val key = effectivePackages.joinToString(",")
         if (key == lastAppliedPackagesKey) return
-        lastAppliedPackagesKey = key
 
-        runCatching {
-            val info = serviceInfo ?: return
+        val applied = runCatching {
+            val info = serviceInfo ?: return@runCatching false
             info.packageNames = effectivePackages
             info.notificationTimeout = 500L
             serviceInfo = info
+            true
+        }.getOrDefault(false)
+        if (applied) {
+            lastAppliedPackagesKey = key
         }
     }
 
@@ -225,10 +232,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         val texts = ArrayList<String>(40)
         collectVisibleTexts(root, texts, depth = 0, maxDepth = MAX_DEPTH, maxNodes = MAX_NODES)
 
-        // Skip redundant re-parsing when the active window text tree hasn't changed,
+        // Skip redundant re-parsing when the active window text tree & rule generation haven't changed,
         // EXCEPT when allowAutoOcr is true on the final shot (so sparse WebView/Lynx payment results can still trigger OCR!)
         val now = System.currentTimeMillis()
-        val windowSig = (pkg.hashCode() * 31) + texts.hashCode()
+        val ruleGen = DynamicRuleEngine.currentGeneration()
+        val windowSig = ((pkg.hashCode() * 31) + texts.hashCode()) * 31 + ruleGen.hashCode()
         val isDuplicateTree = windowSig == lastInspectedSignature && now - lastInspectedAtMs < 20_000L
         if (isDuplicateTree && !allowAutoOcr) {
             return if (texts.size >= 8 && looksLikeNonPaymentScreen(texts)) {
@@ -242,28 +250,30 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         val app = applicationContext as? AutoLedgerApp ?: return InspectOutcome.DEFINITELY_NON_PAYMENT
 
-        val candidate = if (isDuplicateTree) null else when {
-            pkg == WeChatScreenParser.PACKAGE_NAME -> {
-                if (!settings.listenWechat) null
-                else WeChatScreenParser.parse(texts, allowBillDetail = settings.recordBillDetailPage)
-            }
+        val candidate = if (isDuplicateTree) null else (
+            DynamicRuleEngine.matchScreen(pkg, texts) ?: when {
+                pkg == WeChatScreenParser.PACKAGE_NAME -> {
+                    if (!settings.listenWechat) null
+                    else WeChatScreenParser.parse(texts, allowBillDetail = settings.recordBillDetailPage)
+                }
 
-            pkg == AlipayScreenParser.PACKAGE_NAME -> {
-                if (!settings.listenAlipay) null
-                else AlipayScreenParser.parse(texts, allowBillDetail = settings.recordBillDetailPage)
-            }
+                pkg == AlipayScreenParser.PACKAGE_NAME -> {
+                    if (!settings.listenAlipay) null
+                    else AlipayScreenParser.parse(texts, allowBillDetail = settings.recordBillDetailPage)
+                }
 
-            QQScreenParser.isSupportedPackage(pkg) -> {
-                QQScreenParser.parse(texts)
-            }
+                QQScreenParser.isSupportedPackage(pkg) -> {
+                    QQScreenParser.parse(texts)
+                }
 
-            EcommerceScreenParser.isSupportedPackage(pkg) -> {
-                if (!settings.listenEcommerce) null
-                else EcommerceScreenParser.parse(pkg, texts)
-            }
+                EcommerceScreenParser.isSupportedPackage(pkg) -> {
+                    if (!settings.listenEcommerce) null
+                    else EcommerceScreenParser.parse(pkg, texts)
+                }
 
-            else -> null
-        }
+                else -> null
+            }
+        )
 
         if (candidate != null) {
             app.coordinator.onCandidateCaptured(candidate, pkg)
@@ -274,6 +284,16 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         // so Shot 2 & 3 wakeups ONLY run when actually waiting for a payment/transfer result!
         if (looksLikeNonPaymentScreen(texts) || !shouldContinueWaitingForPayment(texts, lastWindowClassName)) {
             return InspectOutcome.DEFINITELY_NON_PAYMENT
+        }
+
+        // Low-power AI semantic fallback on final shot when screen has readable text but missed all local rules
+        if (allowAutoOcr && texts.size >= 3) {
+            app.coordinator.onUnmatchedTextCandidate(
+                source = CaptureSource.ACCESSIBILITY,
+                sourcePackage = pkg,
+                rawText = texts.take(28).joinToString(" | "),
+                nowMs = now
+            )
         }
 
         // Opt-in silent offline OCR fallback (Android 11+):
@@ -362,7 +382,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 } else if (ECOMMERCE_SKIP_CLASSES.any { c.contains(it, ignoreCase = true) }) {
                     false
                 } else {
-                    ECOMMERCE_ALLOW_CLASSES.any { c.contains(it, ignoreCase = true) }
+                    ECOMMERCE_ALLOW_CLASSES.any { c.contains(it, ignoreCase = true) } ||
+                        DynamicRuleEngine.extraScreenAllowClasses().any { c.contains(it, ignoreCase = true) }
                 }
             }
 
@@ -416,7 +437,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             if (root != null && pkg != packageName) {
                 val texts = ArrayList<String>(48)
                 collectVisibleTexts(root, texts, depth = 0, maxDepth = 18, maxNodes = 160)
-                val a11yCandidate = when {
+                val a11yCandidate = DynamicRuleEngine.matchScreen(pkg, texts) ?: when {
                     pkg == WeChatScreenParser.PACKAGE_NAME ->
                         WeChatScreenParser.parse(texts, allowBillDetail = true)
                     pkg == AlipayScreenParser.PACKAGE_NAME ->
@@ -696,6 +717,13 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
 
         fun refreshShakeSetting() {
             instanceRef?.get()?.syncShakeSetting()
+        }
+
+        fun refreshPackages() {
+            val svc = instanceRef?.get() ?: return
+            svc.mainHandler.post {
+                svc.syncServiceInfo(svc.cachedSettings)
+            }
         }
     }
 }

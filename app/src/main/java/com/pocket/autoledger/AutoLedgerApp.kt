@@ -9,6 +9,7 @@ import com.pocket.autoledger.data.repository.LedgerRepository
 import com.pocket.autoledger.farm.engine.FarmEngine
 import com.pocket.autoledger.ocr.OfflineOcrEngine
 import com.pocket.autoledger.overlay.DebugDumpOverlayManager
+import com.pocket.autoledger.parser.DynamicRuleEngine
 import com.pocket.autoledger.service.BillCaptureCoordinator
 import com.pocket.autoledger.service.KeepAliveForegroundService
 import com.pocket.autoledger.util.NotificationHelper
@@ -52,7 +53,8 @@ class AutoLedgerApp : Application() {
         ocrEngine = OfflineOcrEngine()
         aiClient = AiCategoryClient()
         classifier = BillClassifier(repository, aiClient)
-        coordinator = BillCaptureCoordinator(this, repository, settingsStore, classifier)
+        DynamicRuleEngine.initialize(this)
+        coordinator = BillCaptureCoordinator(this, repository, settingsStore, classifier, aiClient)
         debugOverlayManager = DebugDumpOverlayManager(this)
 
         appScope.launch {

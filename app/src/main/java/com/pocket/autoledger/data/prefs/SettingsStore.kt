@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.pocket.autoledger.classifier.AiCategoryClient
 import com.pocket.autoledger.data.model.RecordMode
+import com.pocket.autoledger.parser.DynamicRuleEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -32,6 +33,8 @@ data class AppSettings(
     val keepAliveNotification: Boolean = true,
     val debugDumpOverlayEnabled: Boolean = false,
     val aiEnabled: Boolean = false,
+    val aiFallbackBillParseEnabled: Boolean = true,
+    val customRuleFeedUrl: String = DynamicRuleEngine.DEFAULT_RULE_FEED_URL,
     val aiUseCustomProvider: Boolean = false,
     val aiBaseUrl: String = AiCategoryClient.DEFAULT_BASE_URL,
     val aiApiKey: String = "",
@@ -59,6 +62,8 @@ class SettingsStore(private val context: Context) {
         val KEEP_ALIVE_NOTIFICATION = booleanPreferencesKey("keep_alive_notification")
         val DEBUG_DUMP_OVERLAY = booleanPreferencesKey("debug_dump_overlay")
         val AI_ENABLED = booleanPreferencesKey("ai_enabled")
+        val AI_FALLBACK_BILL_PARSE = booleanPreferencesKey("ai_fallback_bill_parse")
+        val CUSTOM_RULE_FEED_URL = stringPreferencesKey("custom_rule_feed_url")
         val AI_USE_CUSTOM = booleanPreferencesKey("ai_use_custom")
         val AI_BASE_URL = stringPreferencesKey("ai_base_url")
         val AI_API_KEY = stringPreferencesKey("ai_api_key")
@@ -84,6 +89,9 @@ class SettingsStore(private val context: Context) {
         keepAliveNotification = prefs[Keys.KEEP_ALIVE_NOTIFICATION] ?: true,
         debugDumpOverlayEnabled = prefs[Keys.DEBUG_DUMP_OVERLAY] ?: false,
         aiEnabled = prefs[Keys.AI_ENABLED] ?: false,
+        aiFallbackBillParseEnabled = prefs[Keys.AI_FALLBACK_BILL_PARSE] ?: true,
+        customRuleFeedUrl = prefs[Keys.CUSTOM_RULE_FEED_URL]?.takeIf { it.isNotBlank() }
+            ?: DynamicRuleEngine.DEFAULT_RULE_FEED_URL,
         aiUseCustomProvider = prefs[Keys.AI_USE_CUSTOM] ?: false,
         aiBaseUrl = prefs[Keys.AI_BASE_URL] ?: AiCategoryClient.DEFAULT_BASE_URL,
         aiApiKey = prefs[Keys.AI_API_KEY] ?: "",
@@ -123,6 +131,9 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.KEEP_ALIVE_NOTIFICATION] = updated.keepAliveNotification
             prefs[Keys.DEBUG_DUMP_OVERLAY] = updated.debugDumpOverlayEnabled
             prefs[Keys.AI_ENABLED] = updated.aiEnabled
+            prefs[Keys.AI_FALLBACK_BILL_PARSE] = updated.aiFallbackBillParseEnabled
+            prefs[Keys.CUSTOM_RULE_FEED_URL] = updated.customRuleFeedUrl.trim()
+                .ifBlank { DynamicRuleEngine.DEFAULT_RULE_FEED_URL }
             prefs[Keys.AI_USE_CUSTOM] = updated.aiUseCustomProvider
             prefs[Keys.AI_BASE_URL] = updated.aiBaseUrl.trim()
             prefs[Keys.AI_API_KEY] = updated.aiApiKey.trim()

@@ -1746,4 +1746,167 @@ class BillParserAndDedupTest {
         assertTrue("Expected MergeIntoExisting, got $mergeDecision", mergeDecision is DedupDecision.MergeIntoExisting)
         assertEquals("霸王茶姬(高新店)", (mergeDecision as DedupDecision.MergeIntoExisting).betterMerchant)
     }
+
+    @Test
+    fun dynamicRuleEngineAndUnmatchedAiFallback_closedLoopVerification() {
+        val t0 = 1_765_000_000_000L
+        try {
+            // 1. Load custom hot-updated JSON rule pack for a brand-new regional bank & brand-new niche app
+            val customJson = """
+                {
+                  "version": 3,
+                  "updatedAt": "2026-12-08",
+                  "extraEcommercePackages": { "com.niche.coffee.app": "OTHER" },
+                  "genericMerchantNames": ["某清算机构"],
+                  "notificationRules": [
+                    {
+                      "id": "custom_rural_bank",
+                      "name": "江南农商行扣款",
+                      "packagePatterns": ["mms", "com.jnrcb.bank"],
+                      "mustContainAny": ["江南农商行"],
+                      "mustContainActionAny": ["支出", "消费", "扣款"],
+                      "excludeAny": ["验证码", "失败"],
+                      "type": "EXPENSE",
+                      "channel": "BANK",
+                      "defaultMerchant": "江南农商行消费",
+                      "defaultMethod": "江南农商行储蓄卡",
+                      "enabled": true
+                    }
+                  ],
+                  "screenRules": [
+                    {
+                      "id": "custom_niche_coffee",
+                      "name": "小众咖啡下单大成功",
+                      "packageNames": ["com.niche.coffee.app"],
+                      "triggerAny": ["下单大成功"],
+                      "guardNone": ["确认订单", "立即支付"],
+                      "cutoffMarkers": ["猜你喜欢", "查看订单"],
+                      "amountHints": ["实付"],
+                      "channel": "OTHER",
+                      "defaultMerchant": "小众手冲咖啡",
+                      "defaultMethod": "快捷银行卡",
+                      "enabled": true
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val loadRes = DynamicRuleEngine.loadForTesting(customJson)
+            assertTrue("Rule pack JSON should load cleanly", loadRes.isSuccess)
+            assertEquals(3, loadRes.getOrThrow().version)
+            assertTrue(EcommerceScreenParser.isSupportedPackage("com.niche.coffee.app"))
+            assertTrue(com.pocket.autoledger.data.repository.LedgerRepository.isGenericMerchant("某清算机构"))
+
+            // 1a. Dynamic notification rule matches brand-new regional bank without touching Kotlin code
+            val bankBill = DynamicRuleEngine.matchNotification(
+                packageName = "com.android.mms",
+                title = "江南农商行",
+                text = "您尾号9988卡12月08日快捷支出人民币32.50元，余额1000.00元",
+                nowMs = t0
+            )
+            assertNotNull(bankBill)
+            assertEquals(3250L, bankBill!!.amountCents)
+            assertEquals(PaymentChannel.BANK, bankBill.channel)
+
+            // 1b. Dynamic screen rule matches brand-new app & custom trigger phrase
+            val nicheScreenBill = DynamicRuleEngine.matchScreen(
+                packageName = "com.niche.coffee.app",
+                rawTexts = listOf("下单大成功", "实付", "¥28.00", "收款方", "山野手冲馆", "招商银行储蓄卡(4321)", "查看订单", "¥99.00"),
+                nowMs = t0
+            )
+            assertNotNull(nicheScreenBill)
+            assertEquals(2800L, nicheScreenBill!!.amountCents)
+            assertEquals("山野手冲馆", nicheScreenBill.merchant)
+            assertEquals("招商银行储蓄卡(4321)", nicheScreenBill.paymentMethod)
+
+            // 2. UnmatchedBillAiFallback pre-filter, privacy masking, rate limit, and JSON parsing
+            val fallback = UnmatchedBillAiFallback(minCooldownMs = 10_000L, hashTtlMs = 300_000L)
+
+            val goodPre = fallback.evaluatePreFilter(
+                packageName = "com.unknown.wallet",
+                rawText = "扣款提醒：您手机号138 1234 5678绑定的6222 0212 3456 7890储蓄卡在星尘烘焙坊快捷支付36.80元，余额500.00元",
+                source = CaptureSource.NOTIFICATION
+            )
+            assertTrue("Real unmatched debit notification must qualify", goodPre.qualified)
+            assertTrue("Score should be >= 75, got ${goodPre.score}", goodPre.score >= 75)
+            assertFalse("Spaced phone must be masked", goodPre.sanitizedText.contains("138 1234 5678"))
+            assertFalse("Spaced card number must be masked", goodPre.sanitizedText.contains("6222 0212 3456 7890"))
+            assertTrue("Last 4 digits preserved", goodPre.sanitizedText.contains("7890"))
+
+            // Reject OTP, promo, friend chat (even if friend mentions 尾号/抖音支付/快捷支付!), and checkout screen
+            assertFalse(fallback.evaluatePreFilter("com.android.mms", "您的验证码884210，付款36.80元请勿泄露", CaptureSource.NOTIFICATION).qualified)
+            assertFalse(
+                fallback.evaluatePreFilter(
+                    WeChatScreenParser.PACKAGE_NAME,
+                    "老王 我刚用尾号1234在抖音支付快捷支付了36.80元",
+                    CaptureSource.NOTIFICATION,
+                    notificationTitle = "老王"
+                ).qualified
+            )
+            assertNull(
+                "WeChat friend chat mentioning 抖音支付/快捷支付 must NOT match dynamic rule",
+                DynamicRuleEngine.matchNotification(
+                    packageName = WeChatScreenParser.PACKAGE_NAME,
+                    title = "老王",
+                    text = "我刚用尾号1234在抖音支付快捷支付36.80元"
+                )
+            )
+            assertFalse(fallback.evaluatePreFilter("com.ss.android.ugc.lifeservices", "确认订单 实付 ¥36.80 立即支付", CaptureSource.ACCESSIBILITY).qualified)
+
+            // Rate limiter: atomic single-flight + cooldown + hash dedup
+            assertTrue(fallback.tryAcquireSlot("com.unknown.wallet", goodPre.sanitizedText, monotonicNowMs = t0))
+            assertFalse("Single-flight must block concurrent call", fallback.tryAcquireSlot("com.other.app", "消费12.00元", monotonicNowMs = t0 + 100L))
+            fallback.releaseSlot()
+            assertFalse("Same hash within TTL must block", fallback.tryAcquireSlot("com.unknown.wallet", goodPre.sanitizedText, monotonicNowMs = t0 + 15_000L))
+            assertFalse("Different text within 10s cooldown must block", fallback.tryAcquireSlot("com.other.app", "扣款15.00元", monotonicNowMs = t0 + 5_000L))
+            assertTrue("Different text after 10s cooldown must succeed", fallback.tryAcquireSlot("com.other.app", "扣款15.00元", monotonicNowMs = t0 + 11_000L))
+            fallback.releaseSlot()
+
+            // Strict AI JSON response parsing + amount grounding
+            val parsedAi = UnmatchedBillAiFallback.parseAiBillJson(
+                rawModelOutput = """```json
+                    {"isBill":true,"amountYuan":36.80,"type":"EXPENSE","merchant":"星尘烘焙坊","channel":"BANK","paymentMethod":"储蓄卡(7890)","confidence":92}
+                ```""",
+                source = CaptureSource.NOTIFICATION,
+                sanitizedText = goodPre.sanitizedText,
+                nowMs = t0
+            )
+            assertNotNull(parsedAi)
+            assertEquals(3680L, parsedAi!!.amountCents)
+            assertEquals("星尘烘焙坊", parsedAi.merchant)
+            assertEquals(PaymentChannel.BANK, parsedAi.channel)
+            assertEquals("储蓄卡(7890)", parsedAi.paymentMethod)
+
+            // Reject hallucinated amount (incl. card tail 7890 mistaken as amount!), blank WeChat title, non-bill, and low confidence
+            assertNull(
+                "Hallucinated amount not in text must be rejected",
+                UnmatchedBillAiFallback.parseAiBillJson(
+                    """{"isBill":true,"amountYuan":999.00,"type":"EXPENSE","merchant":"星尘烘焙坊","channel":"BANK","confidence":95}""",
+                    CaptureSource.NOTIFICATION,
+                    goodPre.sanitizedText
+                )
+            )
+            assertNull(
+                "Card tail digits (7890) must NOT ground a hallucinated amount",
+                UnmatchedBillAiFallback.parseAiBillJson(
+                    """{"isBill":true,"amountYuan":7890.00,"type":"EXPENSE","merchant":"星尘烘焙坊","channel":"BANK","confidence":95}""",
+                    CaptureSource.NOTIFICATION,
+                    "扣款提醒：您尾号7890储蓄卡在星尘烘焙坊快捷支付36.80元，余额500.00元"
+                )
+            )
+            assertFalse(
+                "WeChat notification with blank title must not trigger AI fallback",
+                fallback.evaluatePreFilter(
+                    WeChatScreenParser.PACKAGE_NAME,
+                    "招商银行 快捷支付36.80元 尾号1234",
+                    CaptureSource.NOTIFICATION,
+                    notificationTitle = ""
+                ).qualified
+            )
+            assertNull(UnmatchedBillAiFallback.parseAiBillJson("""{"isBill":false,"amountYuan":10.0,"confidence":99}""", CaptureSource.NOTIFICATION, "消费10.00元"))
+            assertNull(UnmatchedBillAiFallback.parseAiBillJson("""{"isBill":true,"amountYuan":10.0,"confidence":45}""", CaptureSource.NOTIFICATION, "消费10.00元"))
+        } finally {
+            DynamicRuleEngine.resetForTesting()
+        }
+    }
 }

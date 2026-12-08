@@ -515,7 +515,9 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                 "拼多多购物", "云闪付", "云闪付消费", "银联商务", "网联", "银行卡交易",
                 "收款方", "商户", "未知商户", "消费", "转账", "红包", "付款", "收款"
             )
-            return merchant.isBlank() || generic.contains(merchant)
+            return merchant.isBlank() ||
+                generic.contains(merchant) ||
+                com.pocket.autoledger.parser.DynamicRuleEngine.genericMerchantNames().contains(merchant)
         }
     }
 }

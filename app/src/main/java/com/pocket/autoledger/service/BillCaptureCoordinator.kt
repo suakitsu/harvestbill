@@ -1,7 +1,9 @@
 package com.pocket.autoledger.service
 
 import android.content.Context
+import android.os.SystemClock
 import android.provider.Settings
+import com.pocket.autoledger.classifier.AiCategoryClient
 import com.pocket.autoledger.classifier.BillClassifier
 import com.pocket.autoledger.classifier.ClassificationResult
 import com.pocket.autoledger.data.db.CategoryEntity
@@ -13,18 +15,25 @@ import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.RecordMode
 import com.pocket.autoledger.data.model.RuleSource
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.data.prefs.AppSettings
 import com.pocket.autoledger.data.prefs.SettingsStore
 import com.pocket.autoledger.data.repository.LedgerRepository
 import com.pocket.autoledger.overlay.ConfirmOverlayManager
+import com.pocket.autoledger.parser.AlipayScreenParser
 import com.pocket.autoledger.parser.BillCandidate
 import com.pocket.autoledger.parser.BillDeduplicator
 import com.pocket.autoledger.parser.DedupDecision
+import com.pocket.autoledger.parser.EcommerceScreenParser
+import com.pocket.autoledger.parser.QQScreenParser
+import com.pocket.autoledger.parser.UnmatchedBillAiFallback
+import com.pocket.autoledger.parser.WeChatScreenParser
 import com.pocket.autoledger.util.NotificationHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -35,7 +44,8 @@ class BillCaptureCoordinator(
     private val context: Context,
     private val repository: LedgerRepository,
     private val settingsStore: SettingsStore,
-    private val classifier: BillClassifier
+    private val classifier: BillClassifier,
+    private val aiClient: AiCategoryClient? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val captureMutex = Mutex()
@@ -44,6 +54,15 @@ class BillCaptureCoordinator(
         repeatScreenWindowMs = 120_000L
     )
     private val overlayManager = ConfirmOverlayManager(context)
+    private val unmatchedAiFallback = UnmatchedBillAiFallback()
+    @Volatile
+    private var cachedSettings: AppSettings = AppSettings()
+
+    init {
+        scope.launch {
+            settingsStore.settingsFlow.collectLatest { cachedSettings = it }
+        }
+    }
     private val inFlightLock = Any()
     private val inFlightCandidates = ArrayList<BillCandidate>()
 
@@ -80,6 +99,92 @@ class BillCaptureCoordinator(
         }
     }
 
+    /**
+     * Low-power closed-loop AI fallback for rare (<1%) suspected financial texts that did not match
+     * either DynamicRuleEngine or built-in parsers.
+     * Fast-exits in ~1ns via RAM-cached settings when disabled; enforces source-package authorization,
+     * privacy masking (only sanitizedText leaves device), atomic single-flight cooldown, and amount grounding.
+     */
+    fun onUnmatchedTextCandidate(
+        source: CaptureSource,
+        sourcePackage: String,
+        rawText: String,
+        notificationTitle: String = "",
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val client = aiClient ?: return
+        val fastSettings = cachedSettings
+        if (!fastSettings.autoLedgerEnabled ||
+            !fastSettings.aiEnabled ||
+            !fastSettings.aiFallbackBillParseEnabled ||
+            fastSettings.aiApiKey.isBlank()
+        ) return
+        if (!isSourcePackageAuthorized(fastSettings, source, sourcePackage)) return
+
+        val pre = unmatchedAiFallback.evaluatePreFilter(
+            packageName = sourcePackage,
+            rawText = rawText,
+            source = source,
+            notificationTitle = notificationTitle
+        )
+        if (!pre.qualified) return
+
+        scope.launch {
+            val settings = settingsStore.current()
+            if (!settings.autoLedgerEnabled ||
+                !settings.aiEnabled ||
+                !settings.aiFallbackBillParseEnabled ||
+                settings.aiApiKey.isBlank()
+            ) return@launch
+            if (!isSourcePackageAuthorized(settings, source, sourcePackage)) return@launch
+
+            val monoNow = SystemClock.elapsedRealtime()
+            if (!unmatchedAiFallback.tryAcquireSlot(sourcePackage, pre.sanitizedText, monoNow)) {
+                return@launch
+            }
+            try {
+                val extracted = client.extractStructuredBill(
+                    baseUrl = settings.aiBaseUrl,
+                    apiKey = settings.aiApiKey,
+                    model = settings.aiModel,
+                    source = source,
+                    packageName = sourcePackage,
+                    sanitizedText = pre.sanitizedText,
+                    nowMs = nowMs
+                )
+                if (extracted != null) {
+                    // Re-verify live settings before feeding back into coordinator
+                    val liveSettings = settingsStore.current()
+                    if (!liveSettings.autoLedgerEnabled || !liveSettings.aiFallbackBillParseEnabled) return@launch
+                    if (!isSourcePackageAuthorized(liveSettings, source, sourcePackage)) return@launch
+                    processCandidate(
+                        candidate = extracted,
+                        sourcePackage = sourcePackage,
+                        bypassEnabledCheck = false,
+                        bypassDedup = false
+                    )
+                }
+            } finally {
+                unmatchedAiFallback.releaseSlot()
+            }
+        }
+    }
+
+    private fun isSourcePackageAuthorized(
+        settings: AppSettings,
+        source: CaptureSource,
+        sourcePackage: String
+    ): Boolean {
+        if (source == CaptureSource.NOTIFICATION && !settings.listenNotifications) return false
+        return when {
+            sourcePackage == WeChatScreenParser.PACKAGE_NAME -> settings.listenWechat
+            sourcePackage == AlipayScreenParser.PACKAGE_NAME -> settings.listenAlipay
+            QQScreenParser.isSupportedPackage(sourcePackage) -> settings.listenWechat || settings.listenEcommerce
+            EcommerceScreenParser.isSupportedPackage(sourcePackage) && source == CaptureSource.ACCESSIBILITY -> settings.listenEcommerce
+            else -> true
+        }
+    }
+
     suspend fun processCandidate(
         candidate: BillCandidate,
         sourcePackage: String,
@@ -101,6 +206,7 @@ class BillCaptureCoordinator(
         val settings = settingsStore.current()
         if (!bypassEnabledCheck) {
             if (!settings.autoLedgerEnabled) return
+            if (!isSourcePackageAuthorized(settings, candidate.source, sourcePackage)) return
             if (candidate.channel == PaymentChannel.WECHAT && !settings.listenWechat) return
             if (candidate.channel == PaymentChannel.ALIPAY && !settings.listenAlipay) return
             if (candidate.channel in setOf(

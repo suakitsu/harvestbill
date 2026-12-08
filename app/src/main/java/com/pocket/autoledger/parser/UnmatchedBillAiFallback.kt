@@ -1,0 +1,271 @@
+package com.pocket.autoledger.parser
+
+import com.pocket.autoledger.data.model.CaptureSource
+import com.pocket.autoledger.data.model.PaymentChannel
+import com.pocket.autoledger.data.model.TransactionType
+import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.roundToLong
+
+data class PreFilterResult(
+    val qualified: Boolean,
+    val score: Int,
+    val reason: String,
+    val sanitizedText: String
+)
+
+/**
+ * Low-power local pre-filter + privacy sanitizer + atomic single-flight rate limiter
+ * for AI fallback bill parsing.
+ *
+ * Security & thermal invariants:
+ * 1. Runs ONLY when user has explicitly enabled AI + AI fallback + configured an API key.
+ * 2. Requires strong financial evidence (valid amount + completed transaction verb + financial
+ *    anchor OR known financial/ecommerce package; score >= 75). Strictly rejects OTPs, promos,
+ *    login alerts, pre-payment checkout screens, and normal WeChat/QQ friend chats (checked by title).
+ * 3. Masks continuous AND spaced/hyphenated phone & card numbers BEFORE any text leaves the device;
+ *    only the sanitized text is passed to the AI client and stored in rawSummary.
+ * 4. Checks cooldown, content-hash dedup, and single-flight occupancy inside ONE atomic synchronized block.
+ * 5. Grounds AI-extracted amounts back against the sanitized text to reject hallucinated numbers.
+ */
+class UnmatchedBillAiFallback(
+    private val minCooldownMs: Long = 10_000L,
+    private val hashTtlMs: Long = 5 * 60 * 1000L
+) {
+    private val lock = Any()
+    private val recentHashes = LinkedHashMap<Int, Long>()
+    private var lastDispatchedAtMs = 0L
+    private var inFlight = false
+
+    fun evaluatePreFilter(
+        packageName: String,
+        rawText: String,
+        source: CaptureSource,
+        notificationTitle: String = ""
+    ): PreFilterResult {
+        val compact = rawText.replace(Regex("""\s+"""), " ").trim().take(600)
+        if (compact.length < 6) {
+            return PreFilterResult(false, 0, "文本过短", "")
+        }
+
+        if (HARD_REJECT_HINTS.any { compact.contains(it, ignoreCase = true) }) {
+            return PreFilterResult(false, 0, "命中验证码/营销/未完成支付拦截词", "")
+        }
+        if (source == CaptureSource.ACCESSIBILITY &&
+            PRE_PAYMENT_SCREEN_GUARDS.any { compact.contains(it) }
+        ) {
+            return PreFilterResult(false, 0, "处于待付款/输密页而非完成页", "")
+        }
+
+        val pkgLower = packageName.lowercase()
+        val isChatApp = pkgLower == WeChatScreenParser.PACKAGE_NAME ||
+            pkgLower == "com.tencent.mobileqq" || pkgLower == "com.tencent.tim"
+        if (isChatApp && source == CaptureSource.NOTIFICATION) {
+            if (notificationTitle.isBlank()) {
+                return PreFilterResult(false, 0, "聊天应用空标题通知不触发AI兜底", "")
+            }
+            val hasOfficialTitle = OFFICIAL_CHAT_SENDER_TITLES.any { notificationTitle.contains(it) }
+            if (!hasOfficialTitle) {
+                return PreFilterResult(false, 0, "非官方金融发件人，拦截普通聊天消息", "")
+            }
+        }
+
+        val withoutBalance = compact.replace(BALANCE_STRIP_REGEX, "")
+        val hasAmount = ParserUtils.extractAmountCentsFromLine(withoutBalance) != null ||
+            ACTION_DECIMAL_REGEX.containsMatchIn(withoutBalance)
+        if (!hasAmount) {
+            return PreFilterResult(false, 10, "未检测到有效交易金额", "")
+        }
+
+        val hasCompletedVerb = COMPLETED_TX_VERBS.any { compact.contains(it) }
+        if (!hasCompletedVerb) {
+            return PreFilterResult(false, 35, "缺少已完成的交易动作词", "")
+        }
+
+        var score = 60 // valid amount (+30) + completed transaction verb (+30)
+        if (FINANCIAL_ANCHORS.any { compact.contains(it) }) {
+            score += 25
+        }
+        if (isFinancialOrEcommercePackage(pkgLower)) {
+            score += 15
+        }
+
+        val sanitized = sanitizeForAi(compact)
+        return PreFilterResult(
+            qualified = score >= 75,
+            score = score.coerceAtMost(100),
+            reason = if (score >= 75) "命中疑似未识别账单(score=$score)" else "金融特征不足(score=$score)",
+            sanitizedText = sanitized
+        )
+    }
+
+    /**
+     * Atomically checks cooldown, content-hash dedup, and single-flight occupancy inside a single
+     * synchronized critical section so concurrent threads can never slip past cooldown.
+     */
+    fun tryAcquireSlot(packageName: String, sanitizedText: String, monotonicNowMs: Long): Boolean {
+        val sig = (packageName.hashCode() * 31) + sanitizedText.hashCode()
+        return synchronized(lock) {
+            if (inFlight) return@synchronized false
+            recentHashes.entries.removeIf { monotonicNowMs - it.value > hashTtlMs }
+            if (recentHashes.containsKey(sig)) return@synchronized false
+            if (lastDispatchedAtMs != 0L && monotonicNowMs - lastDispatchedAtMs < minCooldownMs) {
+                return@synchronized false
+            }
+            inFlight = true
+            recentHashes.remove(sig)
+            recentHashes[sig] = monotonicNowMs
+            while (recentHashes.size > MAX_HASH_CACHE) {
+                val oldest = recentHashes.keys.firstOrNull() ?: break
+                recentHashes.remove(oldest)
+            }
+            lastDispatchedAtMs = monotonicNowMs
+            true
+        }
+    }
+
+    fun releaseSlot() {
+        synchronized(lock) {
+            inFlight = false
+        }
+    }
+
+    companion object {
+        private const val MAX_HASH_CACHE = 80
+        private const val MAX_AI_TEXT_CHARS = 360
+
+        private val BALANCE_STRIP_REGEX = Regex(
+            """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""
+        )
+
+        private val ACTION_DECIMAL_REGEX = Regex(
+            """(?:支出|消费|扣款|扣除|支付|付款|快捷支付|网上支付|交易金额|实付|入账|收入|退款)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9]{1,7}(?:,[0-9]{3})*\.[0-9]{1,2}""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val PHONE_MASK_REGEX = Regex("""(?<!\d)(1[3-9]\d)[\s-]?\d{4}[\s-]?(\d{4})(?!\d)""")
+        private val LONG_CARD_MASK_REGEX = Regex("""(?<!\d)(?:\d[\s-]?){8,15}(\d{4})(?!\d)""")
+        private val CARD_TAIL_STRIP_REGEX = Regex("""(?:尾号|卡号后四位|末四位|[（(])\s*[0-9]{4}\s*[)）]?""")
+        private val ORDER_TOKEN_STRIP_REGEX = Regex("""(?:订单号|订单编号|交易单号|交易号|流水号|单号)\s*[:：#]?\s*[A-Za-z0-9_-]{4,64}""")
+        private val MONETARY_CANDIDATE_REGEX = Regex(
+            """(?:[¥￥]\s*|人民币\s*|RMB\s*|CNY\s*|(?:实付|实付款|已支付|支付|付款|支出|消费|扣款|扣除|入账|收入|退款|金额)[:：为]?\s*[¥￥]?\s*)([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)|([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val HARD_REJECT_HINTS = listOf(
+            "验证码", "校验码", "动态码", "登录提醒", "异地登录", "修改密码",
+            "优惠券", "免费领", "抽奖", "邀请好友", "签到领",
+            "还款提醒", "提醒还款", "账单已出", "最低还款", "提升额度", "临时额度",
+            "待支付", "支付失败", "扣款失败", "余额不足", "取消订单", "退款失败", "申请退款"
+        )
+
+        private val PRE_PAYMENT_SCREEN_GUARDS = listOf(
+            "确认订单", "提交订单", "立即支付", "去结算", "确认付款", "输入支付密码", "指纹支付", "面容支付"
+        )
+
+        private val COMPLETED_TX_VERBS = listOf(
+            "支付成功", "付款成功", "购买成功", "团购成功", "购券成功", "下单成功", "交易成功",
+            "扣款成功", "支付完成", "付款完成", "扣款", "扣除", "消费", "支出", "快捷支付",
+            "网上支付", "代扣", "自动扣费", "入账", "收款到账", "退款", "原路退回", "动账", "交易提醒"
+        )
+
+        private val FINANCIAL_ANCHORS = listOf(
+            "尾号", "银行", "储蓄卡", "信用卡", "借记卡", "收款方", "商户", "商家",
+            "支付方式", "付款方式", "实付", "单号", "流水号", "银联", "云闪付", "网联",
+            "合众易宝", "抖音支付", "微信支付", "支付宝", "花呗", "白条", "月付"
+        )
+
+        private val OFFICIAL_CHAT_SENDER_TITLES = listOf(
+            "微信支付", "微信收款", "服务通知", "银行", "微银行", "掌上生活", "云闪付", "银联", "信用卡", "农信", "买单吧", "动卡空间"
+        )
+
+        private fun isFinancialOrEcommercePackage(pkgLower: String): Boolean {
+            return pkgLower.contains("mms") || pkgLower.contains("messaging") ||
+                pkgLower.contains("bank") || pkgLower.contains("pay") ||
+                pkgLower.contains("cmb") || pkgLower.contains("icbc") ||
+                pkgLower.contains("ccb") || pkgLower.contains("boc") ||
+                pkgLower.contains("abc") || pkgLower.contains("psbc") ||
+                pkgLower.contains("lifeservices") || pkgLower.contains("aweme") ||
+                pkgLower.contains("meituan") || pkgLower.contains("taobao") ||
+                pkgLower.contains("jingdong") || pkgLower.contains("pinduoduo")
+        }
+
+        fun sanitizeForAi(text: String): String {
+            return text
+                .replace(PHONE_MASK_REGEX, "$1****$2")
+                .replace(LONG_CARD_MASK_REGEX, "****$1")
+                .take(MAX_AI_TEXT_CHARS)
+                .trim()
+        }
+
+        /**
+         * Verifies that the AI-reported amount actually matches a real monetary candidate in the sanitized text
+         * (explicitly stripping balances, card tails like 尾号1234, and order IDs to prevent LLM hallucinations).
+         */
+        fun isAmountGroundedInText(amountCents: Long, sanitizedText: String): Boolean {
+            val cleaned = sanitizedText
+                .replace(BALANCE_STRIP_REGEX, "")
+                .replace(CARD_TAIL_STRIP_REGEX, "")
+                .replace(ORDER_TOKEN_STRIP_REGEX, "")
+            for (match in MONETARY_CANDIDATE_REGEX.findAll(cleaned)) {
+                val rawNum = match.groupValues[1].ifBlank { match.groupValues[2] }
+                val parsed = ParserUtils.parsePlainDecimal(rawNum) ?: continue
+                if (abs(parsed - amountCents) == 0L) return true
+            }
+            return false
+        }
+
+        /**
+         * Parses strict structured JSON returned by an OpenAI-compatible model into a BillCandidate,
+         * grounding the extracted amount against [sanitizedText] and keeping only sanitized summary.
+         */
+        fun parseAiBillJson(
+            rawModelOutput: String,
+            source: CaptureSource,
+            sanitizedText: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): BillCandidate? {
+            val cleaned = rawModelOutput.trim()
+                .removePrefix("```json")
+                .removePrefix("```JSON")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val start = cleaned.indexOf('{')
+            val end = cleaned.lastIndexOf('}')
+            if (start < 0 || end <= start) return null
+
+            val obj = runCatching { JSONObject(cleaned.substring(start, end + 1)) }.getOrNull() ?: return null
+            if (!obj.optBoolean("isBill", false)) return null
+
+            val confidence = obj.optInt("confidence", 0)
+            if (confidence < 70) return null
+
+            val amountYuan = obj.optDouble("amountYuan", -1.0)
+            if (amountYuan.isNaN() || amountYuan <= 0.0 || amountYuan > 10_000_000.0) return null
+            val amountCents = (amountYuan * 100.0).roundToLong()
+            if (amountCents <= 0L) return null
+
+            if (sanitizedText.isNotBlank() && !isAmountGroundedInText(amountCents, sanitizedText)) {
+                return null
+            }
+
+            val type = TransactionType.fromName(obj.optString("type", "EXPENSE").trim().uppercase())
+            val channel = PaymentChannel.fromName(obj.optString("channel", "OTHER").trim().uppercase())
+            val merchant = obj.optString("merchant", "").trim().ifBlank { channel.label }.take(32)
+            val paymentMethod = obj.optString("paymentMethod", "").trim().take(28)
+
+            return BillCandidate(
+                amountCents = amountCents,
+                type = type,
+                merchant = merchant,
+                channel = channel,
+                paymentMethod = paymentMethod,
+                timestamp = nowMs,
+                source = source,
+                rawSummary = sanitizedText.take(200),
+                confidence = confidence.coerceIn(70, 95)
+            )
+        }
+    }
+}
