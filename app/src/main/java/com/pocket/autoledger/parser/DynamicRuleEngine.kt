@@ -378,18 +378,42 @@ object DynamicRuleEngine {
         val pack = activePack
         if (pack.notificationRules.isEmpty()) return null
 
-        val body = listOf(title, bigText.ifBlank { text })
+        val candidateTexts = buildList {
+            if (bigText.isNotBlank()) add(bigText.trim())
+            val t = text.trim()
+            if (t.isNotBlank() && (bigText.isBlank() || !bigText.contains(t))) add(t)
+        }
+        if (candidateTexts.isEmpty()) return null
+
+        for (rawText in candidateTexts) {
+            matchNotificationSingle(pack, packageName, title, rawText, nowMs)?.let { return it }
+        }
+        return null
+    }
+
+    private fun matchNotificationSingle(
+        pack: CaptureRulePack,
+        packageName: String,
+        title: String,
+        primaryText: String,
+        nowMs: Long
+    ): BillCandidate? {
+        val body = listOf(title, primaryText)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString(" ")
             .take(MAX_MATCH_BODY_CHARS)
         if (body.length < 4) return null
 
+        // Globally block conditional promo thresholds ("单笔消费100元返20元") and pre-auth/freeze/failed/pending notices
+        if (PROMO_CONDITIONAL_REGEX.containsMatchIn(body) ||
+            GLOBAL_NON_TX_HINTS.any { body.contains(it) }
+        ) return null
+
         val pkgLower = packageName.lowercase()
-        // For WeChat notifications, verify the notification TITLE itself comes from an official financial sender
+        // For WeChat notifications, verify the notification TITLE itself is an official financial sender (reject group chats!)
         if (pkgLower == WeChatScreenParser.PACKAGE_NAME) {
-            val isOfficialTitle = WECHAT_OFFICIAL_TITLE_KEYWORDS.any { title.contains(it) }
-            if (!isOfficialTitle) return null
+            if (!isWechatOfficialFinanceTitle(title)) return null
         }
 
         val sanitizedBody = body
@@ -398,7 +422,6 @@ object DynamicRuleEngine {
 
         for (rule in pack.notificationRules) {
             if (!rule.enabled) continue
-            // Reject under-constrained rules so malformed JSON can never turn into a match-all wildcard
             if (rule.packagePatterns.isEmpty() || rule.mustContainAny.isEmpty()) continue
             if (rule.packagePatterns.none { pat -> pkgLower == pat || pkgLower.contains(pat) }) continue
             if (rule.titleKeywords.isNotEmpty() &&
@@ -410,8 +433,10 @@ object DynamicRuleEngine {
             ) continue
             if (rule.excludeAny.any { ex -> body.contains(ex, ignoreCase = true) }) continue
 
-            // If rule specifies an explicit amountRegex, require it to compile & match (never silently relax)
-            val amountCents = if (rule.rawAmountPattern.isNotBlank()) {
+            // Prefer explicit actual-paid / actual-debit amount when message lists both original price & actual debit
+            val explicitPaidCents = ACTUAL_PAID_NOTIF_REGEX.find(sanitizedBody)?.groupValues?.getOrNull(1)
+                ?.let { ParserUtils.parsePlainDecimal(it) }
+            val amountCents = explicitPaidCents ?: if (rule.rawAmountPattern.isNotBlank()) {
                 val regex = rule.amountRegex ?: continue
                 regex.find(sanitizedBody)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
                     ?: continue
@@ -419,10 +444,11 @@ object DynamicRuleEngine {
                 ParserUtils.extractAmountCentsFromLine(sanitizedBody) ?: continue
             }
 
-            val merchant = rule.merchantRegex?.find(body)?.groupValues?.getOrNull(1)?.trim()
-                ?.takeIf { it.length in 2..30 }
-                ?.trimEnd('(', '（', '[')
-                ?: rule.defaultMerchant.ifBlank { rule.name }
+            val merchant = rule.merchantRegex?.find(body)?.let { m ->
+                (1 until m.groupValues.size).firstNotNullOfOrNull { g ->
+                    m.groupValues[g].trim().takeIf { it.length in 2..30 }
+                }
+            }?.trimEnd('(', '（', '[') ?: rule.defaultMerchant.ifBlank { rule.name }
 
             val method = rule.methodRegex?.find(body)?.groupValues?.getOrNull(1)?.trim()
                 ?.takeIf { it.length in 2..28 }
@@ -441,6 +467,13 @@ object DynamicRuleEngine {
             )
         }
         return null
+    }
+
+    private fun isWechatOfficialFinanceTitle(title: String): Boolean {
+        val t = title.trim()
+        if (t.isEmpty() || t.contains("群") || t.contains("拼单")) return false
+        if (t in WECHAT_EXACT_OFFICIAL_TITLES) return true
+        return WECHAT_BANK_OFFICIAL_TITLE_SUFFIXES.any { t.contains(it) }
     }
 
     /**
@@ -469,21 +502,27 @@ object DynamicRuleEngine {
             if (cutoffIdx == 0) continue
             val header = if (cutoffIdx > 0) cleaned.subList(0, cutoffIdx) else cleaned.take(32)
 
-            if (rule.triggerAny.none { trig -> header.any { it == trig || it.contains(trig) } }) continue
+            if (rule.triggerAny.none { trig ->
+                    header.any { line ->
+                        line == trig || (
+                            line.contains(trig) &&
+                                line.length <= trig.length + 6 &&
+                                !line.contains("？") && !line.contains("?") &&
+                                !line.contains("如何") && !line.contains("指南") &&
+                                !line.contains("教程") && !line.contains("后")
+                            )
+                    }
+                }
+            ) continue
             if (rule.guardNone.any { g -> header.any { it == g || it.contains(g) } }) continue
+            if (SCREEN_NON_PAYMENT_STATUS_GUARDS.any { g -> header.any { it == g || it.contains(g) } }) continue
 
             var amountCents: Long? = null
             for (i in header.indices) {
                 val line = header[i]
                 if (rule.amountHints.any { line.contains(it) } && !ParserUtils.isDiscountLine(line)) {
                     amountCents = ParserUtils.extractAmountCentsFromLine(line)
-                        ?: header.getOrNull(i + 1)?.let { next ->
-                            if ((next == "¥" || next == "￥") && i + 2 < header.size) {
-                                ParserUtils.parsePlainDecimal(header[i + 2])
-                            } else {
-                                ParserUtils.extractAmountCentsFromLine(next)
-                            }
-                        }
+                        ?: ParserUtils.extractAmountAt(header, i + 1)?.first
                     if (amountCents != null) break
                 }
             }
@@ -756,12 +795,33 @@ object DynamicRuleEngine {
 
     private val NESTED_QUANTIFIER_REGEX = Regex("""\([^)]*[+*][^)]*\)[+*]""")
 
-    private val WECHAT_OFFICIAL_TITLE_KEYWORDS = listOf(
-        "微信支付", "微信收款", "服务通知", "银行", "微银行", "掌上生活", "云闪付", "银联", "信用卡", "农信", "买单吧", "动卡空间"
+    private val WECHAT_EXACT_OFFICIAL_TITLES = setOf(
+        "微信支付", "微信收款", "微信收款助手", "服务通知"
+    )
+
+    private val WECHAT_BANK_OFFICIAL_TITLE_SUFFIXES = listOf(
+        "银行", "微银行", "掌上生活", "云闪付", "银联", "信用卡中心", "农信", "买单吧", "动卡空间"
+    )
+
+    private val GLOBAL_NON_TX_HINTS = listOf(
+        "预授权", "冻结", "解冻", "转账失败", "退款申请", "退款处理中", "预计退回", "子钱包开通", "单笔限额"
+    )
+
+    private val SCREEN_NON_PAYMENT_STATUS_GUARDS = listOf(
+        "待付款", "去支付", "立即购买", "立即抢购", "加入购物车", "订单已取消", "退款中", "退款进度", "全部订单", "支付帮助"
+    )
+
+    private val PROMO_CONDITIONAL_REGEX = Regex(
+        """(?:单笔|累计)?(?:消费|支付|满)\s*[0-9,.]+\s*元?\s*(?:即可|即享|返|减|立减|享|赠)"""
+    )
+
+    private val ACTUAL_PAID_NOTIF_REGEX = Regex(
+        """(?:实际扣款|实际支付|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)""",
+        RegexOption.IGNORE_CASE
     )
 
     private val BALANCE_STRIP_REGEX = Regex(
-        """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""
+        """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)(?:\s*为)?\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""
     )
 
     private val RMB_NORMALIZE_REGEX = Regex(

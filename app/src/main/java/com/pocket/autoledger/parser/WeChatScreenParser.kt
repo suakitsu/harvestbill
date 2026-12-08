@@ -23,7 +23,7 @@ object WeChatScreenParser {
     )
 
     private val NOISE_EXACT = setOf(
-        "完成", "返回", "关闭", "支付成功", "付款成功", "支付完成", "已支付", "交易成功",
+        "完成", "返回", "返回首页", "再来一单", "再买一单", "关闭", "支付成功", "付款成功", "支付完成", "已支付", "交易成功",
         "返回商家", "查看详情", "开发票", "申请开发票", "支付有优惠", "微信支付有优惠",
         "摇一摇", "摇一摇有优惠", "点击领取优惠", "立即领取", "去领取", "领取",
         "已存入零钱", "零钱", "支付方式", "收款方", "订单状态", "订单尾号", "支付总额",
@@ -59,18 +59,26 @@ object WeChatScreenParser {
         }
         if (isChatWindow) return null
 
-        // 1. Bill detail page (opt-in to prevent duplicate records while browsing history)
-        val isBillDetail = lines.any { it == "当前状态" || it == "交易单号" || it == "商户单号" }
+        // Reject tutorial / article pages ("公众号" / "教程" / "操作指南")
+        if (lines.any { it == "公众号" || it.contains("教程") || it.contains("操作指南") }) return null
+
+        val hasStandalonePaySuccess = lines.any {
+            it == "支付成功" || it == "付款成功" || it == "支付完成" ||
+                (it == "交易成功" && lines.contains("完成")) ||
+                (it.endsWith("支付成功") && it.length <= 10)
+        }
+
+        // 1. Bill detail page (opt-in to prevent duplicate records while browsing history).
+        //    Do NOT misclassify a live payment result page that merely displays a copyable "交易单号"!
+        val isBillDetail = lines.any { it == "账单详情" || it == "当前状态" } ||
+            (!hasStandalonePaySuccess && lines.any { it == "交易单号" || it == "商户单号" })
         if (isBillDetail) {
             if (!allowBillDetail) return null
             return parseBillDetail(lines, nowMs)
         }
 
         // 2. Payment success page: "支付成功" / "付款成功" / "支付完成" + amount + UI anchor
-        val hasPaySuccess = lines.any {
-            it == "支付成功" || it == "付款成功" || it == "支付完成" || it.endsWith("支付成功")
-        }
-        if (hasPaySuccess) {
+        if (hasStandalonePaySuccess) {
             return parsePaymentSuccess(lines, nowMs)
         }
 
@@ -115,9 +123,12 @@ object WeChatScreenParser {
             } else {
                 lines
             }
-            val amountPair = ParserUtils.extractPrimaryAmountCents(amountScope)
-                ?: ParserUtils.extractPrimaryAmountCents(lines)
-                ?: return null
+            val amountPair = if (isRedPacket) {
+                // Never fall back to full screen on group red packets ("已领取3/5个，共20.00元" is group total, not your share!)
+                ParserUtils.extractPrimaryAmountCents(amountScope) ?: return null
+            } else {
+                ParserUtils.extractPrimaryAmountCents(lines) ?: return null
+            }
             val merchant = if (isRedPacket) {
                 lines.firstOrNull { it.contains("的红包") } ?: "微信红包"
             } else {
@@ -176,10 +187,11 @@ object WeChatScreenParser {
             ?: extractMerchantNear(lines, amountPair.second)
             ?: "微信支付"
         val method = extractPaymentMethod(lines)
+        val isRepayment = lines.any { it == "信用卡还款" || it == "微粒贷还款" }
 
         return BillCandidate(
             amountCents = amountPair.first,
-            type = TransactionType.EXPENSE,
+            type = if (isRepayment) TransactionType.TRANSFER else TransactionType.EXPENSE,
             merchant = merchant,
             channel = PaymentChannel.WECHAT,
             paymentMethod = method,
@@ -191,10 +203,15 @@ object WeChatScreenParser {
     }
 
     private fun parseBillDetail(lines: List<String>, nowMs: Long): BillCandidate? {
-        val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
         val statusVal = extractLabeledValue(lines, listOf("当前状态")) ?: ""
+        // Never record pending/in-progress refunds as completed income
+        if (statusVal.contains("退款中") || statusVal.contains("退款申请") || statusVal.contains("处理中")) {
+            return null
+        }
+        val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
         val isIncome = statusVal.contains("存入零钱") || statusVal.contains("已收钱") ||
-            statusVal.contains("退款") || lines.any { it.startsWith("+") && ParserUtils.extractAmountCentsFromLine(it) == amountPair.first }
+            statusVal.contains("已全额退款") || statusVal.contains("退款成功") || statusVal.contains("已退款") ||
+            lines.any { it.startsWith("+") && ParserUtils.extractAmountCentsFromLine(it) == amountPair.first }
         val isInternal = lines.any { it.contains("提现") || it.contains("信用卡还款") } && !isIncome
 
         val type = when {

@@ -36,6 +36,9 @@ class PaymentNotificationService : NotificationListenerService() {
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
 
         val app = applicationContext as? AutoLedgerApp ?: return
+        // Explicitly rejected non-transaction notifications (OTPs, promos, failed/pre-auth/refund-pending) stop here — never fall through to AI!
+        if (NotificationBillParser.isExplicitlyRejected(title, text, bigText)) return
+
         val candidate = DynamicRuleEngine.matchNotification(
             packageName = pkg,
             title = title,

@@ -305,7 +305,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             isLikelyPaymentOrWebViewActivity(lastWindowClassName)
         ) {
             val windowKey = "$pkg|$lastWindowClassName"
-            if (now - lastAutoOcrMs > AUTO_OCR_COOLDOWN_MS && windowKey != lastAutoOcrWindowKey) {
+            val cooledDown = now - lastAutoOcrMs > AUTO_OCR_COOLDOWN_MS
+            if (cooledDown && (windowKey != lastAutoOcrWindowKey || now - lastAutoOcrMs > AUTO_OCR_COOLDOWN_MS * 2)) {
                 lastAutoOcrMs = now
                 lastAutoOcrWindowKey = windowKey
                 triggerOcrScreenCapture(

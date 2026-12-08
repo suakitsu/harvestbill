@@ -57,25 +57,33 @@ object EcommerceScreenParser {
 
     // Signals that a nearby price belongs to a group-buy/takeout/feed ad card rather than the user's paid order
     private val AD_PRICE_CONTEXT_MARKERS = listOf(
-        "折", "月售", "半年售", "已售", "热销", "团购价", "团购优惠", "闪购", "回头客",
+        "月售", "半年售", "已售", "热销", "团购价", "团购优惠", "闪购", "回头客",
         "人气榜", "热卖榜", "点评收录", "起送", "福利红包", "领券", "免费领", "立即领", "去领取", "km"
     )
 
     private val SUCCESS_TRIGGERS = listOf(
-        "支付成功", "付款成功", "订单支付成功", "下单成功", "拼单成功",
+        "支付成功", "付款成功", "订单支付成功", "拼单成功",
         "购买成功", "团购成功", "购券成功", "抢购成功", "扣款成功",
-        "支付完成", "付款完成",
+        "支付完成", "付款完成", "支付已完成",
         "白条支付成功", "月付支付成功", "极速支付成功", "先用后付成功",
         "先用后付下单成功", "已先用后付", "交易成功"
     )
 
     private val NON_PAYMENT_PAGE_GUARDS = listOf(
-        "确认订单", "提交订单", "立即支付", "去结算", "确认付款", "输入支付密码", "指纹支付"
+        "确认订单", "提交订单", "立即支付", "去结算", "确认付款", "输入支付密码", "指纹支付",
+        "待付款", "待支付", "去支付", "立即购买", "立即抢购", "加入购物车",
+        "订单已取消", "退款中", "退款进度", "查看退款进度", "全部订单", "直播间", "支付帮助"
     )
 
-    private val PAID_AMOUNT_HINTS = listOf(
-        "实付", "实付款", "已支付", "支付金额", "付款金额", "消费金额", "订单金额", "合计实付"
+    private val EXPLICIT_PAID_HINTS = listOf(
+        "实付款", "实际支付", "实际扣款", "实付", "合计实付"
     )
+
+    private val SECONDARY_AMOUNT_HINTS = listOf(
+        "已支付", "支付金额", "付款金额", "消费金额", "订单金额"
+    )
+
+    private val AD_DISCOUNT_RATIO_REGEX = Regex("""[0-9](?:\.[0-9])?\s*折""")
 
     private val BANK_CARD_REGEX = Regex(
         """(?:[\u4e00-\u9fa5]{2,8}银行|(?:工行|农行|中行|建行|交行|招行|邮储|广发|浦发|兴业|中信|光大|民生|华夏|平安|银联)|银行卡)(?:储蓄卡|信用卡|借记卡|贷记卡)?(?:\s*[（(][0-9]{4}[)）]|\s*尾号[0-9]{4})?"""
@@ -118,20 +126,48 @@ object EcommerceScreenParser {
         val cleaned = ParserUtils.cleanTexts(rawTexts)
         if (cleaned.size < 2) return null
 
-        // Truncate right before "猜你喜欢 / 为你推荐" recommendation feeds
+        // Truncate right before "猜你喜欢 / 为你推荐" recommendation feeds (avoid matching labeled shop values like "店铺：附近好店便利店")
         val cutoffIndex = cleaned.indexOfFirst { line ->
-            FEED_CUTOFF_MARKERS.any { marker -> line.contains(marker) }
+            val isLabeledShop = line.startsWith("店铺：") || line.startsWith("店铺:") ||
+                line.startsWith("商家：") || line.startsWith("商家:") ||
+                line.startsWith("收款方：") || line.startsWith("收款方:")
+            !isLabeledShop && FEED_CUTOFF_MARKERS.any { marker -> line == marker || (line.contains(marker) && line.length <= marker.length + 6) }
         }
+        if (cutoffIndex == 0) return null
         val headerLines = if (cutoffIndex > 0) cleaned.subList(0, cutoffIndex) else cleaned.take(36)
 
-        // Ensure we are on a completed payment result screen, NOT checkout/confirm-order screen
-        val hasSuccessTrigger = headerLines.any { line ->
-            SUCCESS_TRIGGERS.any { trigger -> line == trigger || line.contains(trigger) }
-        }
-        if (!hasSuccessTrigger) return null
-        if (headerLines.any { line -> NON_PAYMENT_PAGE_GUARDS.any { guard -> line == guard } }) {
+        // Reject checkout, pending-payment, cancelled, refunding, order-list, and live-stream pages
+        if (headerLines.any { line ->
+                NON_PAYMENT_PAGE_GUARDS.any { guard ->
+                    line == guard || line.startsWith("$guard ") || line.startsWith("${guard}¥") || line.startsWith("${guard}￥")
+                }
+            }
+        ) {
             return null
         }
+
+        // Ensure we are on a completed payment result screen (standalone status line or split ["支付","成功"], never help/instruction sentences!)
+        val hasSplitPaySuccess = (0 until headerLines.size - 1).any { i ->
+            (headerLines[i] == "支付" || headerLines[i] == "付款") && headerLines[i + 1] == "成功"
+        }
+        val hasDirectTrigger = headerLines.any { line ->
+            SUCCESS_TRIGGERS.any { trigger ->
+                line == trigger || (
+                    line.contains(trigger) &&
+                        line.length <= trigger.length + 6 &&
+                        !line.contains("？") && !line.contains("?") &&
+                        !line.contains("如何") && !line.contains("指南") &&
+                        !line.contains("教程") && !line.contains("后")
+                    )
+            }
+        }
+        val hasPaidOrderPlaced = headerLines.any { it == "下单成功" } &&
+            headerLines.any { line ->
+                EXPLICIT_PAID_HINTS.any { line.contains(it) } ||
+                    CREDIT_METHODS.any { line.contains(it) } ||
+                    BANK_CARD_REGEX.containsMatchIn(line)
+            }
+        if (!hasDirectTrigger && !hasSplitPaySuccess && !hasPaidOrderPlaced) return null
 
         val amountCents = extractPaidAmount(headerLines) ?: return null
         val paymentMethod = extractPaymentMethod(headerLines, channel)
@@ -157,7 +193,17 @@ object EcommerceScreenParser {
         paymentMethod: String
     ): PaymentChannel {
         if (baseChannel != PaymentChannel.OTHER) return baseChannel
-        val joined = "$paymentMethod ${lines.joinToString(" ")}"
+        // Prioritize the explicitly resolved paymentMethod FIRST so bottom promo banners (e.g. "花呗分期可用" / "开通抖音支付享好礼") never override it!
+        val methodChannel = when {
+            paymentMethod.contains("抖音月付") || paymentMethod.contains("抖音支付") -> PaymentChannel.DOUYIN
+            paymentMethod.contains("微信") -> PaymentChannel.WECHAT
+            paymentMethod.contains("支付宝") || paymentMethod.contains("花呗") || paymentMethod.contains("余额宝") -> PaymentChannel.ALIPAY
+            paymentMethod.contains("云闪付") -> PaymentChannel.UNIONPAY
+            else -> null
+        }
+        if (methodChannel != null) return methodChannel
+
+        val joined = lines.joinToString(" ")
         return when {
             joined.contains("抖音月付") || joined.contains("抖音支付") -> PaymentChannel.DOUYIN
             joined.contains("支付宝") || joined.contains("花呗") -> PaymentChannel.ALIPAY
@@ -168,11 +214,16 @@ object EcommerceScreenParser {
     }
 
     private fun extractPaidAmount(lines: List<String>): Long? {
-        // Real paid order amount always appears BEFORE bottom navigation buttons like "订单详情" / "查看订单".
-        // Pages like Meituan's post-payment status page ("支付成功 -> 预计送达 -> 订单详情 -> 团购推荐流")
-        // contain NO paid amount above "订单详情", so cutting here prevents grabbing ad card prices below.
+        // 1. Always prioritize explicit paid-amount labels ("实付"/"实付款"/"实际支付") across the full pre-feed header
+        //    even if an accessibility traversal placed action buttons ("查看订单") ahead of the summary!
+        extractLabeledAmount(lines, EXPLICIT_PAID_HINTS)?.let { return it }
+
+        // 2. For secondary labels ("订单金额"/"付款金额") & unlabeled fallback, restrict strictly BEFORE action buttons
+        //    so ad cards below "订单详情" / "查看订单" can never leak in.
         val buttonEndIdx = lines.indexOfFirst { it in HEADER_END_BUTTONS }
         val amountScope = if (buttonEndIdx > 0) lines.subList(0, buttonEndIdx) else lines
+
+        extractLabeledAmount(amountScope, SECONDARY_AMOUNT_HINTS)?.let { return it }
 
         // Filter out any ad/promo listing price lines (e.g. "领22元福利红包", "¥89 7折 半年售1.4万+")
         val safeScope = amountScope.filterIndexed { idx, line ->
@@ -180,39 +231,48 @@ object EcommerceScreenParser {
         }
         if (safeScope.isEmpty()) return null
 
-        // 1. Prefer explicitly labeled paid amount ("实付 ¥89.00" or ["实付款", "¥89.00"])
-        for (i in safeScope.indices) {
-            val line = safeScope[i]
-            if (PAID_AMOUNT_HINTS.any { line.contains(it) } && !ParserUtils.isDiscountLine(line)) {
-                ParserUtils.extractAmountCentsFromLine(line)?.let { return it }
-                if (i + 1 < safeScope.size) {
-                    val next = safeScope[i + 1]
-                    if ((next == "¥" || next == "￥") && i + 2 < safeScope.size) {
-                        ParserUtils.parsePlainDecimal(safeScope[i + 2])?.let { return it }
-                    }
-                    ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
-                }
-            }
-        }
-        // 2. Fallback to primary non-discount currency amount in header section
+        // 3. Fallback to primary non-discount currency amount in header section
         return ParserUtils.extractPrimaryAmountCents(safeScope)?.first
     }
 
+    private fun extractLabeledAmount(lines: List<String>, hints: List<String>): Long? {
+        for (i in lines.indices) {
+            val line = lines[i]
+            if (line.startsWith("原支付")) continue
+            val matchedHint = hints.firstOrNull { line.contains(it) } ?: continue
+            // Handle mixed line like "实付¥28.00，已立减¥2.00": extract only the segment starting at the paid label!
+            val segment = line.substringAfter(matchedHint)
+                .substringBefore("，")
+                .substringBefore(",")
+                .substringBefore("已立减")
+                .substringBefore("已优惠")
+                .trim()
+            if (segment.isNotEmpty() && !ParserUtils.isDiscountLine(segment)) {
+                ParserUtils.extractAmountCentsFromLine(segment)?.let { return it }
+                val bareNum = segment.trimStart(':', '：', ' ')
+                if (bareNum.all { it.isDigit() || it == ',' } && bareNum.isNotEmpty() && bareNum.length <= 7) {
+                    ParserUtils.parsePlainDecimal(bareNum)?.let { return it }
+                }
+            }
+            if (i + 1 < lines.size) {
+                ParserUtils.extractAmountAt(lines, i + 1)?.let { return it.first }
+            }
+        }
+        return null
+    }
+
     private fun isAdOrPromoPriceContext(lines: List<String>, index: Int, line: String): Boolean {
-        if (AD_PRICE_CONTEXT_MARKERS.any { line.contains(it, ignoreCase = true) }) return true
+        if (EXPLICIT_PAID_HINTS.any { line.contains(it) }) return false
+        if (AD_PRICE_CONTEXT_MARKERS.any { line.contains(it, ignoreCase = true) } || AD_DISCOUNT_RATIO_REGEX.containsMatchIn(line)) return true
         val next = lines.getOrNull(index + 1).orEmpty()
-        if (next.contains("折") || next.contains("月售") || next.contains("半年售") || next.contains("已售")) {
+        if (AD_DISCOUNT_RATIO_REGEX.containsMatchIn(next) || next.contains("月售") || next.contains("半年售") || next.contains("已售")) {
             return true
         }
         return false
     }
 
     private fun extractPaymentMethod(lines: List<String>, channel: PaymentChannel): String {
-        // Prefer exact bank card match (e.g. 招商银行储蓄卡(1234))
-        for (line in lines) {
-            BANK_CARD_REGEX.find(line)?.value?.let { return it }
-        }
-        // Next check labeled "支付方式 / 付款方式"
+        // 1. Check explicitly labeled "支付方式 / 付款方式" FIRST so bottom bank promo banners never override it!
         for (i in lines.indices) {
             val line = lines[i]
             if (line == "支付方式" || line == "付款方式") {
@@ -225,7 +285,11 @@ object EcommerceScreenParser {
                 if (v.length in 2..26) return v
             }
         }
-        // Next check known built-in credit/wallet methods (白条/月付/先用后付)
+        // 2. Next check exact bank card match (e.g. 招商银行储蓄卡(1234))
+        for (line in lines) {
+            BANK_CARD_REGEX.find(line)?.value?.let { return it }
+        }
+        // 3. Next check known built-in credit/wallet methods (白条/月付/先用后付)
         for (line in lines) {
             CREDIT_METHODS.firstOrNull { line.contains(it) }?.let { return it }
         }

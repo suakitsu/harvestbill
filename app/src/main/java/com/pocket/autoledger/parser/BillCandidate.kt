@@ -31,6 +31,12 @@ internal object ParserUtils {
     private val SIGNED_AMOUNT_REGEX = Regex("""^[+-]\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*\.[0-9]{1,2})$""")
     private val YUAN_AMOUNT_REGEX = Regex("""([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""")
     private val PURE_DECIMAL_REGEX = Regex("""^([0-9]{1,7}(?:,[0-9]{3})*\.[0-9]{2})$""")
+    private val PROMO_THRESHOLD_REGEX = Regex("""满\s*[0-9,.]+\s*元?\s*减""")
+    private val PAID_PREFIX_AMOUNT_REGEX = Regex(
+        """(?:实付款|实际支付|实际扣款|实付)\s*[:：]?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?"""
+    )
+    private val PAID_ONLY_LABELS = setOf("实付", "实付款", "实际支付", "实际扣款")
+    private val NON_PRIMARY_AMOUNT_LABELS = setOf("运费", "配送费", "账户余额", "可用余额", "当前余额", "原价", "商品原价")
 
     fun extractAmountCentsFromLine(line: String): Long? {
         val trimmed = line.trim()
@@ -60,7 +66,20 @@ internal object ParserUtils {
      * (e.g. ["立减优惠", "-¥0.03"] in Douyin/Alipay/WeChat/Meituan payment success pages).
      */
     fun extractPrimaryAmountCents(lines: List<String>): Pair<Long, Int>? {
-        // Pass 1: Explicit currency-prefixed amounts (single or split across 2-4 nodes), skipping discount contexts
+        // Pass 0: Explicit paid-amount label ("实付¥28.00", "实付¥28.00，已立减¥2.00", or ["实付", "¥", "2", ".97"] / ["实付", "28.00"])
+        for (i in lines.indices) {
+            val line = lines[i].trim()
+            if (line.startsWith("原支付")) continue
+            PAID_PREFIX_AMOUNT_REGEX.find(line)?.groupValues?.getOrNull(1)?.let { num ->
+                parsePlainDecimal(num)?.let { return it to i }
+            }
+            val bareLabel = line.trimEnd(':', '：')
+            if (bareLabel in PAID_ONLY_LABELS && i + 1 < lines.size) {
+                extractAmountAt(lines, i + 1)?.let { return it }
+            }
+        }
+
+        // Pass 1: Explicit currency-prefixed amounts (single or split across 2-4 nodes), skipping discount/freight/balance contexts
         for (i in lines.indices) {
             val line = lines[i].trim()
             if (isDiscountContext(lines, i)) continue
@@ -91,6 +110,25 @@ internal object ParserUtils {
             if (lines.getOrNull(i + 1)?.trim() == "元") {
                 parsePlainDecimal(line)?.let { return it to i }
             }
+        }
+        return null
+    }
+
+    /**
+     * Parses a single or split amount starting strictly at [startIdx] (e.g. after a "实付" label),
+     * properly handling ["¥", "2", ".97"], ["¥", "2.97"], ["2", ".97"], ["28.00"], and integer ["12"].
+     */
+    fun extractAmountAt(lines: List<String>, startIdx: Int): Pair<Long, Int>? {
+        if (startIdx !in lines.indices) return null
+        val cur = lines[startIdx].trim()
+        if (isDiscountLine(cur)) return null
+        if (cur == "¥" || cur == "￥") {
+            return tryParseSplitNumberAfterCurrency(lines, startIdx + 1)
+        }
+        tryParseSplitIntegerDecimal(lines, startIdx)?.let { return it }
+        extractAmountCentsFromLine(cur)?.let { return it to startIdx }
+        if (cur.all { it.isDigit() || it == ',' } && cur.isNotEmpty() && cur.length <= 7) {
+            parsePlainDecimal(cur)?.let { return it to startIdx }
         }
         return null
     }
@@ -130,35 +168,52 @@ internal object ParserUtils {
 
     fun isDiscountContext(lines: List<String>, index: Int): Boolean {
         val cur = lines.getOrNull(index)?.trim().orEmpty()
+        // An explicit paid-amount line starts a new field and is never poisoned by a preceding discount row
+        if (PAID_PREFIX_AMOUNT_REGEX.containsMatchIn(cur) && !cur.startsWith("原支付")) return false
         if (isDiscountLine(cur)) return true
+
         val prev = lines.getOrNull(index - 1)?.trim().orEmpty()
-        if (prev.isNotEmpty() && isDiscountLine(prev)) return true
-        // Also handle ["立减优惠", "-", "¥", "0.03"] where discount label is 2 nodes before
+        // Only treat prev as a dangling label for `cur` if `prev` does NOT already contain its own self-contained amount!
+        if (prev.isNotEmpty() && isDiscountLine(prev) && extractAmountCentsFromLine(prev) == null) return true
+
+        // Handle 3-node ["立减优惠", "-", "¥0.03"] and 4-node ["立减优惠", "-", "¥", "0.03"] discount spans
+        val isTokenSign = { s: String -> s == "-" || s == "¥" || s == "￥" || s == "-¥" || s == "-￥" }
         val prev2 = lines.getOrNull(index - 2)?.trim().orEmpty()
-        if (prev2.isNotEmpty() && isDiscountLine(prev2) && (prev == "-" || prev == "¥" || prev == "￥" || prev == "-¥" || prev == "-￥")) {
+        if (prev2.isNotEmpty() && isDiscountLine(prev2) && extractAmountCentsFromLine(prev2) == null && isTokenSign(prev)) {
+            return true
+        }
+        val prev3 = lines.getOrNull(index - 3)?.trim().orEmpty()
+        if (prev3.isNotEmpty() && isDiscountLine(prev3) && extractAmountCentsFromLine(prev3) == null && isTokenSign(prev) && isTokenSign(prev2)) {
             return true
         }
         return false
     }
 
     fun isDiscountLine(text: String): Boolean {
-        return text.contains("优惠") ||
-            text.contains("立减") ||
-            text.contains("满减") ||
-            text.contains("抵扣") ||
-            text.contains("减免") ||
-            text.contains("折扣") ||
-            text.contains("补贴") ||
-            text.contains("返现") ||
-            text.contains("立省") ||
-            text.contains("已省") ||
-            text.contains("共省") ||
-            text.contains("代金券") ||
-            text.contains("红包抵") ||
-            text.contains("积分") ||
-            text.contains("原价") ||
-            text.contains("余额:") ||
-            text.contains("余额：")
+        val t = text.trim()
+        if (t.trimEnd(':', '：') in NON_PRIMARY_AMOUNT_LABELS) return true
+        if (PROMO_THRESHOLD_REGEX.containsMatchIn(t)) return true
+        return t.contains("优惠") ||
+            t.contains("立减") ||
+            t.contains("满减") ||
+            t.contains("抵扣") ||
+            t.contains("减免") ||
+            t.contains("折扣") ||
+            t.contains("补贴") ||
+            t.contains("返现") ||
+            t.contains("立省") ||
+            t.contains("已省") ||
+            t.contains("共省") ||
+            t.contains("代金券") ||
+            t.contains("红包抵") ||
+            t.contains("积分") ||
+            t.contains("原价") ||
+            t.contains("运费") ||
+            t.contains("配送费") ||
+            t.contains("账户余额") ||
+            t.contains("可用余额") ||
+            t.contains("余额:") ||
+            t.contains("余额：")
     }
 
     fun parsePlainDecimal(raw: String): Long? {

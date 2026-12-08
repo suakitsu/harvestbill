@@ -16,7 +16,7 @@ object AlipayScreenParser {
     const val PACKAGE_NAME = "com.eg.android.AlipayGphone"
 
     private val INTERNAL_TRANSFER_HINTS = listOf(
-        "提现", "转入余额宝", "余额宝转出到银行卡", "余额宝转出到余额",
+        "提现", "转入余额宝", "余额宝转入", "余额宝转出到银行卡", "余额宝转出到余额",
         "转出到银行卡", "信用卡还款", "花呗还款", "借呗还款", "充值到余额"
     )
 
@@ -49,26 +49,32 @@ object AlipayScreenParser {
         val lines = ParserUtils.cleanTexts(rawTexts)
         if (lines.size < 2) return null
 
-        // 1. Alipay Bill Detail page
-        val isBillDetail = lines.any { it == "账单详情" || it == "商品说明" || it == "订单号" }
+        // Reject historical transfer record list screen
+        if (lines.any { it == "转账记录" || it == "全部账单" }) return null
+
+        // Truncate bottom promo cards ("支付有礼" / "出行红包 0.1元" / "花呗立减红包 1.08元" / "话费券 0.5元")
+        // FIRST so promo buttons like "去信用卡还款" never flip an EXPENSE into a TRANSFER!
+        val promoCutoff = lines.indexOfFirst { l -> PROMO_CUTOFF_HINTS.any { l.contains(it) } }
+        val coreLines = if (promoCutoff > 1) lines.subList(0, promoCutoff) else lines
+
+        val hasLivePaySuccess = coreLines.any {
+            (it == "付款成功" || it == "支付成功" || (it.contains("付款成功") || it.contains("支付成功")) && it.length <= 12) &&
+                !it.contains("失败") && !it.contains("未成功")
+        }
+
+        // 1. Alipay Bill Detail page (do NOT misclassify a live payment result page that merely shows "订单号"!)
+        val isBillDetail = lines.any { it == "账单详情" || it == "商品说明" } ||
+            (!hasLivePaySuccess && lines.any { it == "订单号" })
         if (isBillDetail) {
             if (!allowBillDetail) return null
             return parseBillDetail(lines, nowMs)
         }
 
-        val joined = lines.joinToString(" ")
-        val isInternalTransfer = INTERNAL_TRANSFER_HINTS.any { joined.contains(it) }
-
-        // Truncate bottom promo cards ("支付有礼" / "出行红包 0.1元" / "花呗立减红包 1.08元" / "话费券 0.5元")
-        // so ad prices never interfere with the primary payment/transfer amount.
-        val promoCutoff = lines.indexOfFirst { l -> PROMO_CUTOFF_HINTS.any { l.contains(it) } }
-        val coreLines = if (promoCutoff > 1) lines.subList(0, promoCutoff) else lines
+        val coreJoined = coreLines.joinToString(" ")
+        val isInternalTransfer = INTERNAL_TRANSFER_HINTS.any { coreJoined.contains(it) }
 
         // 2. Payment Success page
-        val hasPaySuccess = coreLines.any {
-            (it.contains("付款成功") || it.contains("支付成功")) && !it.contains("失败") && !it.contains("未成功")
-        }
-        if (hasPaySuccess) {
+        if (hasLivePaySuccess) {
             val hasAnchor = lines.any {
                 it == "完成" || it == "回首页" || it == "付款方式" || it == "支付方式" || it == "查看账单" ||
                     it.startsWith("¥") || it.startsWith("￥") || it.endsWith("元")
@@ -93,9 +99,11 @@ object AlipayScreenParser {
             )
         }
 
-        // 3. Transfer Success (Personal QR code payment like street vendor / milk tea shop counts as EXPENSE!)
+        // 3. Transfer Success (Personal QR code payment like street vendor / milk tea shop counts as EXPENSE;
+        //    explicit self-account moves like "转入余额宝 + 转入成功" count as TRANSFER!)
         val hasTransfer = coreLines.any {
-            (it.contains("转账成功") || it.contains("已转入对方账户")) && !it.contains("失败") && !it.contains("未成功")
+            (it.contains("转账成功") || it.contains("已转入对方账户") || (isInternalTransfer && it.contains("转入成功"))) &&
+                !it.contains("失败") && !it.contains("未成功")
         }
         if (hasTransfer) {
             val amountPair = ParserUtils.extractPrimaryAmountCents(coreLines) ?: return null
@@ -117,6 +125,7 @@ object AlipayScreenParser {
         }
 
         // 4. Receive Success or Red Packet Received
+        val joined = lines.joinToString(" ")
         val hasIncome = lines.any {
             it == "收款成功" || it == "已收款" || it == "收钱成功" ||
                 (it.contains("已存入余额") && joined.contains("红包"))
@@ -130,9 +139,11 @@ object AlipayScreenParser {
             } else {
                 lines
             }
-            val amountPair = ParserUtils.extractPrimaryAmountCents(amountScope)
-                ?: ParserUtils.extractPrimaryAmountCents(lines)
-                ?: return null
+            val amountPair = if (isRedPacket) {
+                ParserUtils.extractPrimaryAmountCents(amountScope) ?: return null
+            } else {
+                ParserUtils.extractPrimaryAmountCents(lines) ?: return null
+            }
             val sender = if (isRedPacket) {
                 lines.firstOrNull { it.contains("的红包") } ?: "支付宝红包收款"
             } else {
@@ -184,13 +195,18 @@ object AlipayScreenParser {
     private fun parseBillDetail(lines: List<String>, nowMs: Long): BillCandidate? {
         val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
         val amountLine = lines.getOrNull(amountPair.second).orEmpty()
+        val prevLine = lines.getOrNull(amountPair.second - 1)?.trim().orEmpty()
         val joined = lines.joinToString(" ")
-        val isIncome = amountLine.startsWith("+") || lines.any { it.contains("退款成功") || it.contains("收益") }
-        val isInternalTransfer = INTERNAL_TRANSFER_HINTS.any { joined.contains(it) } && !isIncome
+        val isInternalTransfer = INTERNAL_TRANSFER_HINTS.any { joined.contains(it) }
+        val isIncome = !isInternalTransfer && (
+            amountLine.startsWith("+") ||
+                prevLine == "+" ||
+                lines.any { it.contains("退款成功") || it.contains("收款成功") || it.contains("收益") }
+            )
 
         val type = when {
-            isIncome -> TransactionType.INCOME
             isInternalTransfer -> TransactionType.TRANSFER
+            isIncome -> TransactionType.INCOME
             else -> TransactionType.EXPENSE
         }
         val merchant = extractLabeledValue(lines, listOf("商品说明", "收款方", "对方账户"))

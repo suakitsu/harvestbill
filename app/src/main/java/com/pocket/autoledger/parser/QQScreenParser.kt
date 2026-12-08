@@ -17,15 +17,19 @@ object QQScreenParser {
     )
 
     private val CHAT_WINDOW_EXACT_MARKERS = setOf(
-        "发送", "普通红包", "语音", "图片", "拍摄", "表情"
+        "发送", "语音", "图片", "拍摄", "表情"
     )
 
     private val CHAT_WINDOW_CONTAINS_MARKERS = listOf(
         "按住说话", "按住 说话", "在线 >", "语音通话", "视频通话"
     )
 
-    private val RED_PACKET_AMOUNT_REGEX = Regex(
-        """(?:剩余|共|总额|金额|¥|￥)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?"""
+    private val RED_PACKET_TOTAL_REGEX = Regex(
+        """(?:共|总额|金额|¥|￥)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?"""
+    )
+
+    private val RED_PACKET_REMAINING_REGEX = Regex(
+        """剩余\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?"""
     )
 
     private val MISSED_RED_PACKET_MARKERS = listOf(
@@ -33,8 +37,8 @@ object QQScreenParser {
     )
 
     private val NOISE_EXACT = setOf(
-        "完成", "返回", "关闭", "QQ红包", "红包记录", "恭喜发财", "恭喜发财，大吉大利",
-        "支付成功", "付款成功", "转账成功", "QQ钱包", "支付方式", "收款方", "¥", "￥"
+        "完成", "返回", "关闭", "QQ红包", "普通红包", "红包记录", "恭喜发财", "恭喜发财，大吉大利",
+        "支付成功", "付款成功", "转账成功", "QQ钱包支付成功", "QQ钱包", "支付方式", "收款方", "¥", "￥"
     )
 
     fun isSupportedPackage(packageName: String): Boolean = packageName in SUPPORTED_PACKAGES
@@ -74,7 +78,16 @@ object QQScreenParser {
                 return null
             }
 
-            // Critical: for GROUP red packets you received ("0.88元 / 已存入余额 / 已领取3/5个，共10.00元"),
+            // When NOT received, require explicit self-sent marker ("我发送的红包" / "发出" / "等待对方领取" / "剩余" / "红包总额")
+            // so viewing someone else's group red packet progress is NEVER recorded as my expense!
+            if (!isReceived) {
+                val hasSelfSentSignal = lines.any {
+                    it.contains("我发送的红包") || it.contains("我的红包") ||
+                        it.contains("发出") || it.contains("等待对方领取") ||
+                        it.contains("剩余") || it.contains("红包总额")
+                }
+                if (!hasSelfSentSignal) return null
+            }
             // extract YOUR received share BEFORE "已领取"/"已存入", NEVER the group total "共10.00元"!
             val amountCents = if (isReceived) {
                 extractReceivedRedPacketAmount(lines)
@@ -102,12 +115,11 @@ object QQScreenParser {
             )
         }
 
-        // 2. QQ Wallet receive / collection screen ("已收款" / "收款成功" + receipt anchor)
+        // 2. QQ Wallet receive / collection screen ("已收款" / "收款成功" + dedicated receipt anchor, never bare ¥ in chat!)
         val hasReceived = lines.any { it == "收款成功" || it == "已收款" || it.contains("已存入QQ钱包") }
         if (hasReceived) {
             val hasAnchor = lines.any {
-                it == "完成" || it.contains("QQ钱包") || it.contains("已存入") || it.contains("查看余额") ||
-                    it.startsWith("¥") || it.startsWith("￥")
+                it == "完成" || it.contains("QQ钱包") || it.contains("已存入") || it.contains("查看余额")
             }
             if (!hasAnchor) return null
             val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
@@ -126,11 +138,12 @@ object QQScreenParser {
         }
 
         // 3. QQ Wallet payment / transfer success screen
-        val hasPaySuccess = lines.any { it == "支付成功" || it == "付款成功" || it == "转账成功" }
+        val hasPaySuccess = lines.any {
+            it == "支付成功" || it == "付款成功" || it == "转账成功" || it == "QQ钱包支付成功"
+        }
         if (hasPaySuccess) {
             val hasAnchor = lines.any {
-                it == "完成" || it.contains("QQ钱包") || it == "收款方" || it == "支付方式" ||
-                    it.startsWith("¥") || it.startsWith("￥")
+                it == "完成" || it == "收款方" || it == "支付方式" || it == "QQ钱包支付成功"
             }
             if (!hasAnchor) return null
             val amountPair = ParserUtils.extractPrimaryAmountCents(lines) ?: return null
@@ -161,9 +174,14 @@ object QQScreenParser {
     }
 
     private fun extractSentRedPacketAmount(lines: List<String>): Long? {
-        // Check explicit red-packet summary lines like "已领取0/1个，剩余0.02元" or "已领取1/1个，共10.00元"
+        // Prioritize explicit TOTAL sent amount ("红包总额10.00元" / "共10.00元") BEFORE remaining balance ("剩余3.00元")!
         for (line in lines) {
-            RED_PACKET_AMOUNT_REGEX.find(line)?.groupValues?.get(1)?.let { num ->
+            RED_PACKET_TOTAL_REGEX.find(line)?.groupValues?.get(1)?.let { num ->
+                ParserUtils.parsePlainDecimal(num)?.let { return it }
+            }
+        }
+        for (line in lines) {
+            RED_PACKET_REMAINING_REGEX.find(line)?.groupValues?.get(1)?.let { num ->
                 ParserUtils.parsePlainDecimal(num)?.let { return it }
             }
         }
@@ -175,7 +193,10 @@ object QQScreenParser {
             val l = lines[i]
             if (l == "收款方" || l == "商户") {
                 val next = lines.getOrNull(i + 1)?.trim().orEmpty()
-                if (next.length in 2..32 && next !in NOISE_EXACT) return next
+                if (next.length in 2..32 &&
+                    next !in NOISE_EXACT &&
+                    ParserUtils.extractAmountCentsFromLine(next) == null
+                ) return next
             }
         }
         return lines.firstOrNull { line ->

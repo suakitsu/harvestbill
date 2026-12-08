@@ -83,9 +83,30 @@ object NotificationBillParser {
         "收款", "到账", "收入", "入账", "退款", "原路退回", "转入", "存入零钱", "存入余额", "收到一笔", "工资", "代发"
     )
     private val IGNORE_HINTS = listOf(
-        "验证码", "校验码", "动态码", "登录", "密码", "优惠券", "活动", "签到",
-        "提醒还款", "还款提醒", "账单已出", "最低还款", "提升额度", "临时额度", "额度调整", "抽奖", "邀请",
-        "直播", "待支付", "支付失败", "扣款失败", "余额不足", "取消订单", "退款失败", "申请退款", "退款中"
+        "验证码", "校验码", "动态码", "动态密码", "修改密码", "重置密码", "密码错误", "请输入密码", "请输入支付密码",
+        "登录提醒", "异地登录", "登录成功", "账号登录",
+        "领优惠券", "优惠券到期", "发放优惠券", "免费领", "周末活动", "本周活动", "参加活动", "活动邀请", "活动通知",
+        "签到", "提醒还款", "还款提醒", "账单已出", "最低还款", "提升额度", "临时额度", "额度调整", "抽奖", "邀请",
+        "直播", "待支付", "待付款", "支付失败", "扣款失败", "转账失败", "余额不足", "取消订单",
+        "退款失败", "申请退款", "退款申请", "退款中", "退款处理中", "预计退回",
+        "预授权", "冻结", "解冻", "子钱包开通", "单笔限额"
+    )
+
+    private val PROMO_CONDITIONAL_REGEX = Regex(
+        """(?:单笔|累计)?(?:消费|支付|满)\s*[0-9,.]+\s*元?\s*(?:即可|即享|返|减|立减|享|赠)"""
+    )
+
+    private val WECHAT_EXACT_OFFICIAL_TITLES = setOf(
+        "微信支付", "微信收款", "微信收款助手", "服务通知"
+    )
+
+    private val INTERNAL_TRANSFER_HINTS = listOf(
+        "提现", "转入余额宝", "转入零钱通", "信用卡还款", "花呗还款", "借呗还款", "余额宝转入"
+    )
+
+    private val ACTUAL_PAID_REGEX = Regex(
+        """(?:实际扣款|实际支付|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)""",
+        RegexOption.IGNORE_CASE
     )
 
     private val MERCHANT_PATTERNS = listOf(
@@ -101,6 +122,15 @@ object NotificationBillParser {
         RegexOption.IGNORE_CASE
     )
 
+    fun isExplicitlyRejected(title: String, text: String, bigText: String = ""): Boolean {
+        val body = listOf(title, bigText.ifBlank { text })
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        if (body.length < 4) return false
+        return IGNORE_HINTS.any { body.contains(it) } || PROMO_CONDITIONAL_REGEX.containsMatchIn(body)
+    }
+
     fun parse(
         packageName: String,
         title: String,
@@ -108,14 +138,33 @@ object NotificationBillParser {
         bigText: String = "",
         nowMs: Long = System.currentTimeMillis()
     ): BillCandidate? {
-        val body = listOf(title, bigText.ifBlank { text })
+        val primaryCandidates = buildList {
+            if (bigText.isNotBlank()) add(bigText.trim())
+            val t = text.trim()
+            if (t.isNotBlank() && (bigText.isBlank() || !bigText.contains(t))) add(t)
+        }
+        for (rawText in primaryCandidates) {
+            parseSingle(packageName, title, rawText, nowMs)?.let { return it }
+        }
+        return null
+    }
+
+    private fun parseSingle(
+        packageName: String,
+        title: String,
+        primaryText: String,
+        nowMs: Long
+    ): BillCandidate? {
+        val body = listOf(title, primaryText)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString(" ")
         if (body.length < 4) return null
 
-        // Strictly reject OTPs, promo pushes, failed payments, and bill statements
-        if (IGNORE_HINTS.any { body.contains(it) }) return null
+        // Strictly reject OTPs, promo thresholds, pre-auth/freeze, failed payments, pending refunds, and bill statements
+        if (IGNORE_HINTS.any { body.contains(it) } || PROMO_CONDITIONAL_REGEX.containsMatchIn(body)) {
+            return null
+        }
 
         val isSms = packageName in SMS_PACKAGES || packageName in DynamicRuleEngine.extraSmsPackages()
         var channel = when {
@@ -132,18 +181,13 @@ object NotificationBillParser {
             else -> return null
         }
 
-        // For WeChat, accept BOTH WeChat Pay alerts AND official bank-card debit alerts (e.g. 招商银行/建设银行公众号动账提醒),
-        // while still strictly rejecting normal friend chat messages!
+        // For WeChat, accept ONLY exact official WeChat Pay/Collection titles OR official Bank Account titles (never group/friend chats!)
         if (channel == PaymentChannel.WECHAT && !isSms) {
-            val isWechatPayNotif = title.contains("微信支付") ||
-                title.contains("微信收款") ||
-                body.contains("微信支付") ||
-                body.contains("付款金额") ||
-                body.contains("自动扣费") ||
-                body.contains("收款到账") ||
-                body.contains("二维码收款")
+            val cleanTitle = title.trim()
+            if (cleanTitle.isEmpty() || cleanTitle.contains("群") || cleanTitle.contains("拼单")) return null
+            val isWechatPayNotif = cleanTitle in WECHAT_EXACT_OFFICIAL_TITLES
             val isWechatBankOfficialAlert = !isWechatPayNotif &&
-                WECHAT_BANK_OFFICIAL_TITLE_HINTS.any { title.contains(it) } &&
+                WECHAT_BANK_OFFICIAL_TITLE_HINTS.any { cleanTitle.contains(it) } &&
                 WECHAT_BANK_OFFICIAL_BODY_HINTS.any { body.contains(it) }
             if (!isWechatPayNotif && !isWechatBankOfficialAlert) return null
             if (isWechatBankOfficialAlert) {
@@ -156,38 +200,41 @@ object NotificationBillParser {
             channel = resolveBankBodyChannel(body)
         }
 
-        // For QQ, only accept QQ Wallet / Tenpay payment notifications, never normal friend chats
+        // For QQ, only accept QQ Wallet / Tenpay payment notifications, never normal friend/group chats
         if (channel == PaymentChannel.QQ && !isSms) {
-            val isQqPayNotif = title.contains("QQ钱包") ||
-                title.contains("财付通") ||
-                body.contains("QQ钱包") ||
-                body.contains("QQ红包") ||
-                body.contains("财付通")
+            val cleanTitle = title.trim()
+            if (cleanTitle.contains("群") || cleanTitle.contains("拼单")) return null
+            val isQqPayNotif = cleanTitle == "QQ钱包" ||
+                cleanTitle == "财付通" ||
+                cleanTitle.contains("QQ钱包") ||
+                cleanTitle.contains("财付通")
             if (!isQqPayNotif) return null
         }
 
         val isIncome = INCOME_HINTS.any { body.contains(it) }
         val isExpense = EXPENSE_HINTS.any { body.contains(it) }
-        if (!isIncome && !isExpense) return null
+        val isInternalTransfer = INTERNAL_TRANSFER_HINTS.any { body.contains(it) } &&
+            (body.contains("成功") || body.contains("到账") || body.contains("入账") || body.contains("完成") || body.contains("转入") || isExpense)
+        if (!isIncome && !isExpense && !isInternalTransfer) return null
 
-        // Strip balance mentions like "可用余额5200.00元" or "余额为1234.56元"
+        // Strip balance mentions like "可用余额为：人民币5200.00元" or "余额为1234.56元"
         val sanitized = body
-            .replace(Regex("""(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""), "")
+            .replace(Regex("""(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)(?:\s*为)?\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""), "")
             .replace(Regex("""(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"""), "¥$1")
 
-        val amountCents = ParserUtils.extractAmountCentsFromLine(sanitized)
+        val amountCents = ACTUAL_PAID_REGEX.find(sanitized)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
+            ?: ParserUtils.extractAmountCentsFromLine(sanitized)
             ?: ACTION_AMOUNT_REGEX.find(sanitized)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
             ?: return null
 
-        val isRefund = body.contains("退款") || body.contains("原路退回") || body.contains("退货")
-        val isInternalTransfer = body.contains("提现") || body.contains("转入余额宝") ||
-            body.contains("转入零钱通") || body.contains("信用卡还款") || body.contains("花呗还款")
+        val isRefund = (body.contains("退款") || body.contains("原路退回") || body.contains("退货")) &&
+            (body.contains("到账") || body.contains("成功") || body.contains("退回") || body.contains("入账"))
 
         val type = when {
             isRefund -> TransactionType.INCOME
+            isInternalTransfer -> TransactionType.TRANSFER
             isIncome && !body.contains("扣款") && !body.contains("消费") && !body.contains("支付成功") ->
                 TransactionType.INCOME
-            isInternalTransfer && !isIncome -> TransactionType.TRANSFER
             else -> TransactionType.EXPENSE
         }
 

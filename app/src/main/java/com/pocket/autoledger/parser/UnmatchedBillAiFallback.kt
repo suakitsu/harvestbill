@@ -48,7 +48,9 @@ class UnmatchedBillAiFallback(
             return PreFilterResult(false, 0, "文本过短", "")
         }
 
-        if (HARD_REJECT_HINTS.any { compact.contains(it, ignoreCase = true) }) {
+        if (HARD_REJECT_HINTS.any { compact.contains(it, ignoreCase = true) } ||
+            PROMO_CONDITIONAL_REGEX.containsMatchIn(compact)
+        ) {
             return PreFilterResult(false, 0, "命中验证码/营销/未完成支付拦截词", "")
         }
         if (source == CaptureSource.ACCESSIBILITY &&
@@ -61,10 +63,12 @@ class UnmatchedBillAiFallback(
         val isChatApp = pkgLower == WeChatScreenParser.PACKAGE_NAME ||
             pkgLower == "com.tencent.mobileqq" || pkgLower == "com.tencent.tim"
         if (isChatApp && source == CaptureSource.NOTIFICATION) {
-            if (notificationTitle.isBlank()) {
-                return PreFilterResult(false, 0, "聊天应用空标题通知不触发AI兜底", "")
+            val cleanTitle = notificationTitle.trim()
+            if (cleanTitle.isBlank() || cleanTitle.contains("群") || cleanTitle.contains("拼单")) {
+                return PreFilterResult(false, 0, "聊天应用群聊或空标题通知不触发AI兜底", "")
             }
-            val hasOfficialTitle = OFFICIAL_CHAT_SENDER_TITLES.any { notificationTitle.contains(it) }
+            val hasOfficialTitle = cleanTitle in WECHAT_EXACT_OFFICIAL_TITLES ||
+                OFFICIAL_CHAT_SENDER_TITLES.any { cleanTitle.contains(it) }
             if (!hasOfficialTitle) {
                 return PreFilterResult(false, 0, "非官方金融发件人，拦截普通聊天消息", "")
             }
@@ -135,7 +139,15 @@ class UnmatchedBillAiFallback(
         private const val MAX_AI_TEXT_CHARS = 360
 
         private val BALANCE_STRIP_REGEX = Regex(
-            """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""
+            """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)(?:\s*为)?\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""
+        )
+
+        private val PROMO_CONDITIONAL_REGEX = Regex(
+            """(?:单笔|累计)?(?:消费|支付|满)\s*[0-9,.]+\s*元?\s*(?:即可|即享|返|减|立减|享|赠)"""
+        )
+
+        private val WECHAT_EXACT_OFFICIAL_TITLES = setOf(
+            "微信支付", "微信收款", "微信收款助手", "服务通知", "QQ钱包", "财付通"
         )
 
         private val ACTION_DECIMAL_REGEX = Regex(
@@ -153,10 +165,12 @@ class UnmatchedBillAiFallback(
         )
 
         private val HARD_REJECT_HINTS = listOf(
-            "验证码", "校验码", "动态码", "登录提醒", "异地登录", "修改密码",
-            "优惠券", "免费领", "抽奖", "邀请好友", "签到领",
+            "验证码", "校验码", "动态码", "动态密码", "登录提醒", "异地登录", "修改密码", "重置密码", "密码错误",
+            "领优惠券", "优惠券到期", "免费领", "抽奖", "邀请好友", "签到领", "周末活动", "本周活动", "参加活动",
             "还款提醒", "提醒还款", "账单已出", "最低还款", "提升额度", "临时额度",
-            "待支付", "支付失败", "扣款失败", "余额不足", "取消订单", "退款失败", "申请退款"
+            "待支付", "待付款", "支付失败", "扣款失败", "转账失败", "余额不足", "取消订单",
+            "退款失败", "申请退款", "退款申请", "退款中", "退款处理中", "预计退回",
+            "预授权", "冻结", "解冻", "子钱包开通", "单笔限额"
         )
 
         private val PRE_PAYMENT_SCREEN_GUARDS = listOf(

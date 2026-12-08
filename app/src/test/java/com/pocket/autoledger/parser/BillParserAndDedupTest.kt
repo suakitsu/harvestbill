@@ -1909,4 +1909,121 @@ class BillParserAndDedupTest {
             DynamicRuleEngine.resetForTesting()
         }
     }
+
+    @Test
+    fun adversarialRedTeam_blocksPhantomBillsFixesWrongAmountsAndCatchesMissedPayments() {
+        val assetFile = java.io.File("src/main/assets/default_capture_rules.json")
+        val assetJson = assetFile.readText(Charsets.UTF_8)
+        try {
+            DynamicRuleEngine.loadForTesting(assetJson).getOrThrow()
+            val aiFallback = UnmatchedBillAiFallback()
+
+            // === A. 非支付场景绝不误记（假阳性防护）===
+            // 1. 微信公众号付款教程
+            assertNull(WeChatScreenParser.parse(listOf("公众号", "扫码付款教程", "看到以下提示即为支付成功", "¥18.00")))
+            // 2. QQ 群聊收起输入栏 / 围观他人红包
+            assertNull(QQScreenParser.parse(listOf("周末拼饭群", "已收款", "¥32.00")))
+            assertNull(QQScreenParser.parse(listOf("QQ红包", "小林发送的红包", "已领取1/5个，共10.00元")))
+            // 3. 电商待付款 / 历史订单列表 / 取消订单 / 退款中 / 购券须知 / 猜你喜欢首行 / 直播间 / 支付帮助
+            assertNull(EcommerceScreenParser.parse("com.jingdong.app.mall", listOf("下单成功", "待付款", "订单金额 ¥129.00", "立即支付 ¥129.00")))
+            assertNull(EcommerceScreenParser.parse("com.taobao.taobao", listOf("全部订单", "交易成功", "南街茶店", "实付款 ¥28.00", "再买一单")))
+            assertNull(EcommerceScreenParser.parse("com.xunmeng.pinduoduo", listOf("订单已取消", "订单进度", "下单成功", "订单金额 ¥39.90")))
+            assertNull(EcommerceScreenParser.parse("com.sankuai.meituan", listOf("退款中", "退款进度", "支付成功", "原支付金额 ¥48.00")))
+            assertNull(EcommerceScreenParser.parse("com.ss.android.ugc.lifeservices", listOf("团购券", "购券成功后可在订单中查看", "¥19.90", "立即购买")))
+            assertNull(EcommerceScreenParser.parse("com.ss.android.ugc.aweme", listOf("猜你喜欢", "购买成功后自动发货", "¥9.90", "加入购物车")))
+            assertNull(EcommerceScreenParser.parse("com.ss.android.ugc.aweme", listOf("直播间", "付款成功后请核对收货地址", "¥29.90", "立即购买")))
+            assertNull(DynamicRuleEngine.matchScreen("com.ss.android.ugc.lifeservices", listOf("支付帮助", "如何确认支付成功？", "示例", "实付", "￥", "19.90")))
+            assertNull(AlipayScreenParser.parse(listOf("转账记录", "转账成功", "¥88.00", "转账给：小林")))
+            assertNull(WeChatScreenParser.parse(listOf("账单详情", "-¥68.00", "当前状态", "退款中", "商户全称", "便利店"), allowBillDetail = true))
+            // 4. 通知栏营销返现 / 预授权冻结 / 转账失败 / 退款申请 / 数字人民币开通限额 / 微信群名仿冒
+            val promoSms = Triple("com.android.mms", "95555", "【招商银行】抖音支付专享：单笔消费100.00元返20元。")
+            assertTrue(NotificationBillParser.isExplicitlyRejected(promoSms.second, promoSms.third))
+            assertNull(DynamicRuleEngine.matchNotification(promoSms.first, promoSms.second, promoSms.third))
+            assertNull(NotificationBillParser.parse(promoSms.first, promoSms.second, promoSms.third))
+            assertFalse(aiFallback.evaluatePreFilter(promoSms.first, "${promoSms.second} ${promoSms.third}", CaptureSource.NOTIFICATION, promoSms.second).qualified)
+
+            assertNull(DynamicRuleEngine.matchNotification("cmb.pb", "预授权通知", "您尾号1234的信用卡通过抖音支付完成预授权，冻结人民币 100.00元。"))
+            assertNull(DynamicRuleEngine.matchNotification("cn.gov.pbc.dcep", "数字人民币", "子钱包开通成功，单笔限额人民币 500.00元。"))
+            assertNull(DynamicRuleEngine.matchNotification("cn.gov.pbc.dcep", "数字人民币", "预授权冻结成功，冻结金额人民币 200.00 元。"))
+            assertNull(NotificationBillParser.parse("cmb.pb", "转账结果", "转账失败，交易金额19.90元。"))
+            assertNull(NotificationBillParser.parse("cmb.pb", "退款申请已受理", "退款金额19.90元，款项将在3个工作日内退回。"))
+            assertNull(NotificationBillParser.parse(WeChatScreenParser.PACKAGE_NAME, "微信支付拼单群", "小林：付款金额19.90元，大家先别付。"))
+            assertFalse(aiFallback.evaluatePreFilter(WeChatScreenParser.PACKAGE_NAME, "银行拼单群 小林：今天消费19.90元，谁要一起拼单？", CaptureSource.NOTIFICATION, "银行拼单群").qualified)
+
+            // === B. 金额、方向、商户、渠道零记错 ===
+            // 1. 抖音支付退款 -> 必须判 INCOME（不能被动态支出规则抢走！）
+            val dyRefund = DynamicRuleEngine.matchNotification("com.android.mms", "95555", "【招商银行】抖音支付退款成功，退款人民币 19.90元，已原路退回。")
+                ?: NotificationBillParser.parse("com.android.mms", "95555", "【招商银行】抖音支付退款成功，退款人民币 19.90元，已原路退回。")
+            assertNotNull(dyRefund)
+            assertEquals(TransactionType.INCOME, dyRefund!!.type)
+            assertEquals(1990L, dyRefund.amountCents)
+
+            // 2. 抖音支付12月8日扣款 -> 必须取 19.90 而非月份 "12"！
+            val dyDateDebit = DynamicRuleEngine.matchNotification("com.android.mms", "95555", "抖音支付12月8日交易提醒：您尾号1234的储蓄卡已扣款人民币 19.90元。")
+            assertNotNull(dyDateDebit)
+            assertEquals(1990L, dyDateDebit!!.amountCents)
+
+            // 3. 原价 vs 实际扣款 -> 必须取 19.90
+            val dyOrigVsActual = DynamicRuleEngine.matchNotification("com.android.mms", "95555", "抖音支付交易提醒：订单原价人民币 29.90 元，实际扣款人民币 19.90 元。")
+            assertNotNull(dyOrigVsActual)
+            assertEquals(1990L, dyOrigVsActual!!.amountCents)
+
+            // 4. 数字人民币“可用余额为：”与“向春风书店支付19.90元”
+            val dcepBal = DynamicRuleEngine.matchNotification("cn.gov.pbc.dcep", "交易提醒", "数字人民币支付成功。可用余额为：人民币 500.00元；实际扣款人民币 19.90元。")
+            assertNotNull(dcepBal)
+            assertEquals(1990L, dcepBal!!.amountCents)
+            val dcepMerchant = DynamicRuleEngine.matchNotification("cn.gov.pbc.dcep", "数字人民币", "您已向春风书店支付19.90元，支付成功。")
+            assertNotNull(dcepMerchant)
+            assertEquals("春风书店", dcepMerchant!!.merchant)
+
+            // 5. 提现到账 / 提现成功 / 余额宝转入 -> TRANSFER（不判反也不漏记）
+            val withdrawDone = NotificationBillParser.parse("com.icbc", "账户通知", "本人钱包提现到账，入账人民币 80.00 元。")
+            assertNotNull(withdrawDone)
+            assertEquals(TransactionType.TRANSFER, withdrawDone!!.type)
+            val withdrawSimple = NotificationBillParser.parse("com.icbc", "账户通知", "提现成功，金额人民币 80.00 元。")
+            assertNotNull(withdrawSimple)
+            assertEquals(TransactionType.TRANSFER, withdrawSimple!!.type)
+            assertEquals(8000L, withdrawSimple.amountCents)
+
+            // 6. 屏幕金额精度：实付拆分 / 实付优先订单总价 / 运费不抢实付 / 满100元减20元 / 4节点立减 / 红包不取群总额
+            assertEquals(297L, EcommerceScreenParser.parse("com.ss.android.ugc.lifeservices", listOf("支付成功", "实付", "¥", "2", ".97"))?.amountCents)
+            assertEquals(8000L, EcommerceScreenParser.parse("com.jingdong.app.mall", listOf("支付成功", "订单金额 ¥100.00", "立减 ¥20.00", "实付 ¥80.00"))?.amountCents)
+            assertEquals(2800L, WeChatScreenParser.parse(listOf("支付成功", "实付", "28.00", "运费 ¥3.00", "收款方", "南街茶店", "完成"))?.amountCents)
+            assertEquals(1800L, WeChatScreenParser.parse(listOf("支付成功", "满100元减20元", "18.00", "收款方：便利店", "完成"))?.amountCents)
+            assertEquals(1200L, WeChatScreenParser.parse(listOf("支付成功", "立减优惠", "-", "¥", "0.03", "12.00", "收款方", "便利店", "完成"))?.amountCents)
+            assertNull(WeChatScreenParser.parse(listOf("小陈的红包", "已存入零钱", "已领取3/5个，共20.00元")))
+            assertEquals(1000L, QQScreenParser.parse(listOf("QQ红包", "我发送的红包", "已领取2/5个，剩余3.00元", "红包总额10.00元"))?.amountCents)
+            assertEquals(TransactionType.EXPENSE, AlipayScreenParser.parse(listOf("支付成功", "¥18.00", "收款方", "南街茶店", "支付有礼", "去信用卡还款"))?.type)
+            assertEquals(TransactionType.TRANSFER, AlipayScreenParser.parse(listOf("转账成功", "余额宝转入", "¥500.00", "完成"))?.type)
+            assertEquals(TransactionType.INCOME, AlipayScreenParser.parse(listOf("账单详情", "+", "¥36.00", "收款成功", "对方账户", "小陈"), allowBillDetail = true)?.type)
+            assertEquals(TransactionType.TRANSFER, AlipayScreenParser.parse(listOf("账单详情", "转入余额宝", "+¥100.00"), allowBillDetail = true)?.type)
+            assertEquals(TransactionType.TRANSFER, WeChatScreenParser.parse(listOf("支付成功", "¥2000.00", "收款方", "招商银行", "信用卡还款", "完成"))?.type)
+            assertEquals(PaymentChannel.WECHAT, EcommerceScreenParser.parse("com.lucky.luckyclient", listOf("支付成功", "实付 ¥12.00", "付款方式", "微信支付", "开通抖音支付享好礼"))?.channel)
+            assertEquals("美团月付", EcommerceScreenParser.parse("com.sankuai.meituan", listOf("支付成功", "实付 ¥26.00", "支付方式", "美团月付", "招商银行", "绑卡享好礼"))?.paymentMethod)
+            assertEquals("QQ支付", QQScreenParser.parse(listOf("支付成功", "收款方", "¥19.90", "完成"))?.merchant)
+
+            // === C. 真实支付零漏记（假阴性修复）===
+            // 1. 通知附带优惠券已使用 / 无需输入支付密码 / 不参加积分活动 / bigText 仅为免责声明
+            assertEquals(1990L, NotificationBillParser.parse("com.android.mms", "95588", "尾号1234储蓄卡消费人民币 19.90 元，优惠券已使用。")?.amountCents)
+            assertEquals(1990L, NotificationBillParser.parse("com.eg.android.AlipayGphone", "支付宝自动扣款通知", "免密代扣成功，扣款19.90元。本次无需输入支付密码。")?.amountCents)
+            assertEquals(1990L, NotificationBillParser.parse("com.android.mms", "95555", "【招商银行】您尾号1234的储蓄卡消费19.90元，交易成功。本笔交易不参加积分活动。")?.amountCents)
+            assertEquals(1990L, NotificationBillParser.parse("com.android.mms", "95588", "尾号1234储蓄卡消费人民币 19.90 元。", bigText = "温馨提示：如对此笔业务有疑问，请致电客服。")?.amountCents)
+
+            // 2. 屏幕带单号 / 优惠后紧接实付 / 按钮在实付前 / 折扣明细 / 混合行 / 拆分“支付”+“成功” / 实付整数元 / 云闪付支付已完成 / QQ普通红包
+            assertEquals(1600L, WeChatScreenParser.parse(listOf("支付成功", "收款方", "南街茶店", "¥16.00", "交易单号", "420000123456", "完成"))?.amountCents)
+            assertEquals(1600L, AlipayScreenParser.parse(listOf("付款成功", "¥16.00", "收款方", "南街茶店", "订单号", "202505180123", "完成"))?.amountCents)
+            assertEquals(1800L, WeChatScreenParser.parse(listOf("支付成功", "已优惠¥2.00", "¥18.00", "完成"))?.amountCents)
+            assertEquals(2800L, EcommerceScreenParser.parse("com.sankuai.meituan", listOf("支付成功", "查看订单", "实付 ¥28.00", "支付方式", "美团月付"))?.amountCents)
+            assertEquals(8000L, EcommerceScreenParser.parse("com.taobao.taobao", listOf("支付成功", "实付 ¥80.00", "折扣明细", "完成"))?.amountCents)
+            assertEquals(1500L, EcommerceScreenParser.parse("com.ss.android.ugc.lifeservices", listOf("支付成功", "店铺：附近好店便利店", "实付 ¥15.00", "完成"))?.amountCents)
+            assertEquals(2800L, EcommerceScreenParser.parse("com.ss.android.ugc.aweme", listOf("支付成功", "实付¥28.00，已立减¥2.00", "完成"))?.amountCents)
+            assertEquals(3600L, EcommerceScreenParser.parse("com.unionpay", listOf("云闪付", "支付", "成功", "付款金额 ¥36.00", "付款方式", "招商银行储蓄卡(1234)", "完成"))?.amountCents)
+            assertEquals(1200L, EcommerceScreenParser.parse("com.xunmeng.pinduoduo", listOf("支付成功", "实付：12", "商家：文具店", "查看订单"))?.amountCents)
+            assertEquals(2680L, EcommerceScreenParser.parse("com.unionpay", listOf("支付已完成", "付款金额", "¥26.80", "付款方式", "招商银行储蓄卡(1234)", "收款方", "便利店", "完成"))?.amountCents)
+            assertEquals(128L, QQScreenParser.parse(listOf("QQ红包", "普通红包", "小陈发送的红包", "1.28元", "已存入QQ钱包"))?.amountCents)
+            assertEquals(1200L, QQScreenParser.parse(listOf("QQ钱包支付成功", "收款方", "南街茶店", "¥12.00", "完成"))?.amountCents)
+        } finally {
+            DynamicRuleEngine.resetForTesting()
+        }
+    }
 }
