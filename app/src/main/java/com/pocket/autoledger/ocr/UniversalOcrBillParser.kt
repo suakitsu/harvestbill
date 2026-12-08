@@ -29,20 +29,38 @@ object UniversalOcrBillParser {
     )
 
     private val DEDICATED_RECEIPT_ANCHORS = listOf(
-        "支付成功", "付款成功", "交易成功", "下单成功", "拼单成功",
+        "支付成功", "付款成功", "交易成功", "拼单成功", "收款成功", "退款成功",
         "缴费成功", "充值成功", "扣款成功", "已存入零钱", "查看零钱",
         "账单详情", "交易单号", "订单号", "支付方式", "付款方式",
         "转账时间", "收钱时间", "实付", "实付款"
     )
 
-    private val PAYMENT_CONTEXT_HINTS = listOf(
-        "支付成功", "付款成功", "交易成功", "下单成功", "拼单成功", "收款成功",
-        "已支付", "已付款", "实付", "实付款", "付款金额", "支付金额", "账单详情",
-        "已存入零钱", "转账成功", "扣款成功", "缴费成功", "充值成功", "已完成", "已收款", "已被接收"
+    private val STRICT_SETTLEMENT_ANCHORS = listOf(
+        "支付成功", "付款成功", "交易成功", "拼单成功", "收款成功", "退款成功",
+        "已支付", "已付款", "已存入零钱", "转账成功", "扣款成功", "缴费成功", "充值成功",
+        "提现成功", "购买成功", "团购成功", "购券成功", "支付已完成", "账单详情"
     )
 
-    private val PAID_AMOUNT_HINTS = listOf(
-        "实付", "实付款", "已支付", "支付金额", "付款金额", "交易金额", "订单金额", "消费金额", "合计"
+    private val STRICT_NON_PAYMENT_GUARDS = listOf(
+        "待付款", "待支付", "立即支付", "去支付", "去结算", "提交订单", "确认订单",
+        "加入购物车", "立即购买", "立即抢购", "订单已取消", "退款中", "退款进度",
+        "公众号", "公众号文章", "教程", "指南", "点赞", "在看", "关注作者", "阅读原文"
+    )
+
+    private val ACTUAL_PAID_LABELS = listOf(
+        "实际支付", "实际扣款", "实付金额", "实付款", "实付", "已支付", "已付款"
+    )
+
+    private val SECONDARY_AMOUNT_LABELS = listOf(
+        "支付金额", "付款金额", "交易金额", "订单金额", "消费金额", "合计"
+    )
+
+    private val NON_PAYMENT_NEXT_LINE_HINTS = listOf(
+        "余额", "原价", "优惠", "立减", "满减", "抵扣", "红包", "额度", "运费", "积分"
+    )
+
+    private val CHAT_TRANSFER_PROOF_MARKERS = listOf(
+        "微信转账", "转账", "已被接收", "已收款", "已收钱", "待确认收款", "微信红包", "已存入零钱"
     )
 
     private val BANK_CARD_REGEX = Regex(
@@ -127,18 +145,41 @@ object UniversalOcrBillParser {
 
         // 2. Universal OCR parser (including user-initiated gallery/manual OCR of chat transfer screenshots)
         val cutoff = rawCleaned.indexOfFirst { l -> FEED_CUTOFF.any { l.contains(it) } }
+        if (cutoff == 0) return null
         val header = if (cutoff > 0) rawCleaned.subList(0, cutoff) else rawCleaned.take(45)
+
+        if (strictPaymentContext) {
+            if (header.any { l -> STRICT_NON_PAYMENT_GUARDS.any { g -> l.contains(g) } }) {
+                return null
+            }
+            val hasStandaloneSettlement = header.any { line ->
+                STRICT_SETTLEMENT_ANCHORS.any { anchor ->
+                    line == anchor || (
+                        line.contains(anchor) &&
+                            line.length <= anchor.length + 6 &&
+                            !line.contains("？") && !line.contains("?") &&
+                            !line.contains("如何") && !line.contains("怎么") &&
+                            !line.contains("查看") && !line.contains("记录") &&
+                            !line.contains("教程")
+                        )
+                }
+            }
+            if (!hasStandaloneSettlement) return null
+        }
+
+        // Manual chat-screenshot OCR must still contain an actual transfer/red-packet marker (never plain chat price quotes!)
+        if (isChatScreenshot && header.none { l -> CHAT_TRANSFER_PROOF_MARKERS.any { l.contains(it) } }) {
+            return null
+        }
+
         val amountLines = if (strictPaymentContext && !isChatScreenshot) {
-            val btnEnd = header.indexOfFirst { it == "订单详情" || it == "查看订单" || it == "返回首页" }
+            val btnEnd = header.indexOfFirst { it == "查看订单" || it == "返回首页" || (it == "订单详情" && header.indexOf(it) > 2) }
             if (btnEnd > 0) header.subList(0, btnEnd) else header
         } else {
             header
         }
 
         val joined = header.joinToString(" ")
-        if (strictPaymentContext && PAYMENT_CONTEXT_HINTS.none { joined.contains(it) }) {
-            return null
-        }
 
         // For chat screenshots (e.g. multiple bubbles), prefer the BOTTOM-MOST (most recent) ¥ amount
         val amountCents = if (isChatScreenshot) {
@@ -191,13 +232,26 @@ object UniversalOcrBillParser {
     }
 
     private fun extractAmount(lines: List<String>): Long? {
-        // 1. Explicit paid-amount label ("实付", "实付款", "支付金额", etc.)
+        // 1a. Explicit actual-paid labels FIRST ("实付", "实付款", "实际支付", "实际扣款") — ALWAYS beat "订单金额" / "合计"
         for (i in lines.indices) {
             val l = lines[i]
-            if (PAID_AMOUNT_HINTS.any { l.contains(it) } && !ParserUtils.isDiscountLine(l)) {
+            if (ACTUAL_PAID_LABELS.any { l.contains(it) } && !ParserUtils.isDiscountLine(l)) {
                 ParserUtils.extractAmountCentsFromLine(l)?.let { return it }
                 val next = lines.getOrNull(i + 1).orEmpty()
-                ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
+                if (NON_PAYMENT_NEXT_LINE_HINTS.none { next.contains(it) }) {
+                    ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
+                }
+            }
+        }
+        // 1b. Secondary amount labels ("支付金额", "付款金额", "交易金额", "订单金额", "合计")
+        for (i in lines.indices) {
+            val l = lines[i]
+            if (SECONDARY_AMOUNT_LABELS.any { l.contains(it) } && !ParserUtils.isDiscountLine(l)) {
+                ParserUtils.extractAmountCentsFromLine(l)?.let { return it }
+                val next = lines.getOrNull(i + 1).orEmpty()
+                if (NON_PAYMENT_NEXT_LINE_HINTS.none { next.contains(it) }) {
+                    ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
+                }
             }
         }
 
@@ -247,16 +301,22 @@ object UniversalOcrBillParser {
     }
 
     private fun detectType(lines: List<String>, joined: String): TransactionType {
-        if (joined.contains("退款成功") || joined.contains("收款成功") ||
-            joined.contains("已收款") || joined.contains("已存入零钱") || joined.contains("已到账")
+        // Explicit internal transfers MUST be checked BEFORE generic "已到账" (e.g. "提现成功 已到账")
+        if (joined.contains("提现") || joined.contains("转入余额宝") || joined.contains("余额宝转入") ||
+            joined.contains("零钱通转入") || joined.contains("信用卡还款")
+        ) {
+            return TransactionType.TRANSFER
+        }
+        // Buyer-side payment receipts with "商家已收款" / "对方已收款" MUST stay EXPENSE
+        val isBuyerPaymentReceipt = joined.contains("支付成功") || joined.contains("付款成功") ||
+            joined.contains("实付") || joined.contains("购买成功") || joined.contains("扣款成功")
+        if (joined.contains("退款成功") || joined.contains("原路退回") || joined.contains("已存入零钱") ||
+            (!isBuyerPaymentReceipt && (joined.contains("收款成功") || joined.contains("已收款") || joined.contains("已到账")))
         ) {
             return TransactionType.INCOME
         }
         if (lines.any { it.startsWith("+") && ParserUtils.extractAmountCentsFromLine(it) != null }) {
             return TransactionType.INCOME
-        }
-        if (joined.contains("提现") || joined.contains("转入余额宝") || joined.contains("信用卡还款")) {
-            return TransactionType.TRANSFER
         }
         return TransactionType.EXPENSE
     }

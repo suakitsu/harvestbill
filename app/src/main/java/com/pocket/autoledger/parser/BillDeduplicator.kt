@@ -277,6 +277,14 @@ class BillDeduplicator(
             if (candidate.source != CaptureSource.NOTIFICATION) {
                 recentScreenSignatures.remove(removed.screenSignature)
             }
+        } else if (candidate.source != CaptureSource.NOTIFICATION) {
+            // Even if recentEntries evicted this pending item after repeatScreenWindowMs, still clear its screen signature
+            // unless a saved entry now holds that exact signature!
+            val sig = buildScreenSignature(candidate)
+            val heldBySaved = recentEntries.any { it.savedTransactionId != null && it.screenSignature == sig }
+            if (!heldBySaved) {
+                recentScreenSignatures.remove(sig)
+            }
         }
     }
 

@@ -393,6 +393,14 @@ object DynamicRuleEngine {
         }
         if (candidateTexts.isEmpty()) return null
 
+        // Global non-transaction veto MUST evaluate the combined notification evidence (title + text + bigText)
+        // so an expanded bigText revealing "预授权/冻结/退款处理中" cannot fall back to a shorter summary text!
+        val combinedEvidence = listOf(title, text, bigText)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        if (GLOBAL_NON_TX_HINTS.any { combinedEvidence.contains(it) }) return null
+
         for (rawText in candidateTexts) {
             matchNotificationSingle(pack, packageName, title, rawText, nowMs)?.let { return it }
         }
@@ -443,9 +451,12 @@ object DynamicRuleEngine {
             ) continue
             if (rule.excludeAny.any { ex -> body.contains(ex, ignoreCase = true) }) continue
 
-            // Prefer explicit actual-paid / actual-debit amount when message lists both original price & actual debit
-            val explicitPaidCents = ACTUAL_PAID_NOTIF_REGEX.find(sanitizedBody)?.groupValues?.getOrNull(1)
-                ?.let { ParserUtils.parsePlainDecimal(it) }
+            // For EXPENSE rules, prefer explicit actual-paid / actual-debit amount when message lists both original & actual;
+            // For INCOME/refund rules (e.g. "原订单实付100元，本次退款金额20元"), ALWAYS honor the rule's own amountRegex first!
+            val explicitPaidCents = if (rule.type == TransactionType.EXPENSE) {
+                ACTUAL_PAID_NOTIF_REGEX.find(sanitizedBody)?.groupValues?.getOrNull(1)
+                    ?.let { ParserUtils.parsePlainDecimal(it) }
+            } else null
             val amountCents = explicitPaidCents ?: if (rule.rawAmountPattern.isNotBlank()) {
                 val regex = rule.amountRegex ?: continue
                 regex.find(sanitizedBody)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
@@ -695,11 +706,11 @@ object DynamicRuleEngine {
             "extraBankPackages", "extraScreenAllowClasses", "genericMerchantNames"
         )
         for (k in arrayKeys) {
-            if (obj.has(k) && !obj.isNull(k) && obj.optJSONArray(k) == null) {
+            if (obj.has(k) && (obj.isNull(k) || obj.optJSONArray(k) == null)) {
                 throw IllegalArgumentException("规则包字段「$k」类型错误，应为 JSON 数组")
             }
         }
-        if (obj.has("extraEcommercePackages") && !obj.isNull("extraEcommercePackages") && obj.optJSONObject("extraEcommercePackages") == null) {
+        if (obj.has("extraEcommercePackages") && (obj.isNull("extraEcommercePackages") || obj.optJSONObject("extraEcommercePackages") == null)) {
             throw IllegalArgumentException("规则包字段「extraEcommercePackages」类型错误，应为 JSON 对象")
         }
         val version = obj.optInt("version", 1).coerceAtLeast(1)
@@ -840,7 +851,8 @@ object DynamicRuleEngine {
     )
 
     private val GLOBAL_NON_TX_HINTS = listOf(
-        "预授权", "冻结", "解冻", "转账失败", "退款申请", "退款处理中", "预计退回", "子钱包开通", "单笔限额"
+        "预授权", "冻结", "解冻", "待付款", "待支付", "支付失败", "扣款失败", "转账失败",
+        "退款申请", "退款处理中", "预计退回", "子钱包开通", "单笔限额"
     )
 
     private val SCREEN_NON_PAYMENT_STATUS_GUARDS = listOf(

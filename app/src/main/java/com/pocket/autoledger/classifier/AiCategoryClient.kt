@@ -1143,8 +1143,12 @@ class AiCategoryClient {
             val delimIdx = rawOutput.indexOf(ACTIONS_DELIMITER)
             if (delimIdx >= 0) {
                 val actionsRaw = stripOuterCodeFence(rawOutput.substring(delimIdx + ACTIONS_DELIMITER.length))
-                if (actionsRaw.isNotBlank() && parseStewardActionsJsonStrict(actionsRaw, nowMillis) == null) {
+                if (actionsRaw.isBlank() || parseStewardActionsJsonStrict(actionsRaw, nowMillis) == null) {
                     return Result.failure(IllegalStateException("小管家操作 JSON 截断或格式异常，请重试"))
+                }
+            } else if (rawOutput.contains(BILLS_DELIMITER)) {
+                parseStreamedBookkeepingOutputStrict(rawOutput, nowMillis).onFailure {
+                    return Result.failure(it)
                 }
             }
             return Result.success(parseStewardOutput(rawOutput, nowMillis))
@@ -1161,6 +1165,11 @@ class AiCategoryClient {
                 val end = billsRaw.lastIndexOf(']')
                 if (start < 0 || end <= start || runCatching { JSONArray(billsRaw.substring(start, end + 1)) }.isFailure) {
                     return Result.failure(IllegalStateException("AI 账单列表被截断或格式异常，请重试"))
+                }
+            } else if (rawOutput.trimStart().startsWith("{") && rawOutput.contains("\"bills\"")) {
+                val candidate = extractFirstJsonObject(stripOuterCodeFence(rawOutput))
+                if (candidate == null || runCatching { JSONObject(candidate) }.isFailure) {
+                    return Result.failure(IllegalStateException("AI 账单 JSON 截断，请重试"))
                 }
             }
             return Result.success(parseStreamedBookkeepingOutput(rawOutput, nowMillis))
@@ -1205,6 +1214,9 @@ class AiCategoryClient {
             return parseStewardActionsJsonStrict(raw, nowMillis) ?: emptyList()
         }
 
+        private fun JSONObject.optNonNullString(key: String): String =
+            (opt(key) as? String)?.trim().orEmpty()
+
         private fun parseStewardActionsFromArray(arr: JSONArray, nowMillis: Long): List<AiStewardActionProposal> {
             val validScopes = setOf("CURRENT_MONTH", "LAST_MONTH", "ALL")
             val validTypes = setOf("", "EXPENSE", "INCOME", "TRANSFER")
@@ -1212,25 +1224,39 @@ class AiCategoryClient {
                 val out = mutableListOf<AiStewardActionProposal>()
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val kind = StewardActionKind.fromName(obj.optString("action")) ?: continue
-                    val summary = obj.optString("summary").trim().ifBlank { kind.label }
+                    val kind = StewardActionKind.fromName(obj.optNonNullString("action")) ?: continue
+                    val summary = obj.optNonNullString("summary").ifBlank { kind.label }
                     val ids = mutableListOf<Long>()
                     val idsArr = obj.optJSONArray("targetIds") ?: obj.optJSONArray("ids")
+                    var hasMalformedId = false
                     if (idsArr != null) {
                         for (j in 0 until idsArr.length()) {
-                            val strictId = parseStrictPositiveLong(idsArr.opt(j)) ?: continue
+                            val rawId = idsArr.opt(j)
+                            // Allow filtering out non-positive integer sentinels (<=0),
+                            // while rejecting malformed non-integer floats (12.9) or non-numeric strings ("#15")!
+                            if (rawId is Int || rawId is Long) {
+                                val v = (rawId as Number).toLong()
+                                if (v > 0L) ids += v
+                                continue
+                            }
+                            val strictId = parseStrictPositiveLong(rawId)
+                            if (strictId == null) {
+                                hasMalformedId = true
+                                break
+                            }
                             ids += strictId
                         }
                     }
+                    if (hasMalformedId) continue
                     val bills = parseBillsFromJsonArray(obj.optJSONArray("bills"), nowMillis)
-                    val newTypeRaw = obj.optString("newType").ifBlank { obj.optString("type") }.trim()
+                    val newTypeRaw = obj.optNonNullString("newType").ifBlank { obj.optNonNullString("type") }
                     val newType = if (newTypeRaw.isNotEmpty()) TransactionType.fromName(newTypeRaw.uppercase()) else null
                     val newAmountCents = if (obj.has("newAmount") && !obj.isNull("newAmount")) {
                         parseStrictPositiveCents(obj.opt("newAmount"))
                     } else null
-                    val newCat = obj.optString("newCategory").ifBlank { obj.optString("category") }.trim()
-                    val newMerchant = obj.optString("newMerchant").ifBlank { obj.optString("merchant") }.trim()
-                    val newNote = obj.optString("newNote").ifBlank { obj.optString("note") }.trim()
+                    val newCat = obj.optNonNullString("newCategory").ifBlank { obj.optNonNullString("category") }
+                    val newMerchant = obj.optNonNullString("newMerchant").ifBlank { obj.optNonNullString("merchant") }
+                    val newNote = obj.optNonNullString("newNote").ifBlank { obj.optNonNullString("note") }
 
                     // Strict per-action validity checks
                     when (kind) {
@@ -1247,8 +1273,8 @@ class AiCategoryClient {
                         StewardActionKind.EXPORT_BILLS -> Unit
                     }
 
-                    val rawScope = obj.optString("scope", "CURRENT_MONTH").trim().uppercase().ifBlank { "CURRENT_MONTH" }
-                    val rawTypeFilter = obj.optString("typeFilter").trim().uppercase()
+                    val rawScope = obj.optNonNullString("scope").uppercase().ifBlank { "CURRENT_MONTH" }
+                    val rawTypeFilter = obj.optNonNullString("typeFilter").uppercase()
                     if (kind == StewardActionKind.EXPORT_BILLS && (rawScope !in validScopes || rawTypeFilter !in validTypes)) {
                         continue
                     }
@@ -1264,10 +1290,10 @@ class AiCategoryClient {
                         newType = newType,
                         newAmountCents = newAmountCents,
                         pinned = (obj.opt("pinned") as? Boolean) ?: true,
-                        exportFormat = ExportFormat.fromName(obj.optString("format", "EXCEL")),
+                        exportFormat = ExportFormat.fromName(obj.optNonNullString("format").ifBlank { "EXCEL" }),
                         exportScope = rawScope,
-                        exportTitle = obj.optString("title").trim(),
-                        exportCategoryFilter = obj.optString("categoryFilter").trim(),
+                        exportTitle = obj.optNonNullString("title"),
+                        exportCategoryFilter = obj.optNonNullString("categoryFilter"),
                         exportTypeFilter = rawTypeFilter
                     )
                 }

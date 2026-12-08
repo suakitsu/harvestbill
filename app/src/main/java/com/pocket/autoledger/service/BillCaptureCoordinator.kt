@@ -185,7 +185,8 @@ class BillCaptureCoordinator(
             sourcePackage == WeChatScreenParser.PACKAGE_NAME -> settings.listenWechat
             sourcePackage == AlipayScreenParser.PACKAGE_NAME -> settings.listenAlipay
             QQScreenParser.isSupportedPackage(sourcePackage) -> settings.listenWechat || settings.listenEcommerce
-            EcommerceScreenParser.isSupportedPackage(sourcePackage) && source == CaptureSource.ACCESSIBILITY -> settings.listenEcommerce
+            EcommerceScreenParser.isSupportedPackage(sourcePackage) &&
+                (source == CaptureSource.ACCESSIBILITY || source == CaptureSource.OCR) -> settings.listenEcommerce
             else -> true
         }
     }
@@ -217,7 +218,8 @@ class BillCaptureCoordinator(
             if (candidate.channel in setOf(
                     PaymentChannel.JD, PaymentChannel.TAOBAO, PaymentChannel.MEITUAN,
                     PaymentChannel.DOUYIN, PaymentChannel.PDD, PaymentChannel.UNIONPAY
-                ) && candidate.source == CaptureSource.ACCESSIBILITY && !settings.listenEcommerce
+                ) && (candidate.source == CaptureSource.ACCESSIBILITY || candidate.source == CaptureSource.OCR) &&
+                !settings.listenEcommerce
             ) return
             if (candidate.source == CaptureSource.NOTIFICATION && !settings.listenNotifications) return
             if (candidate.type == TransactionType.TRANSFER && !settings.recordTransfers) return

@@ -221,8 +221,8 @@ class ConfirmOverlayManager(private val context: Context) {
     }
 
     private fun fallbackAutoConfirm(req: OverlayRequest) {
-        val cats = req.allCategories.filter { it.type == req.candidate.type.name }.ifEmpty { req.allCategories }
-        val fallbackCat = cats.firstOrNull { it.id == req.initialClassification.categoryId } ?: cats.firstOrNull() ?: return
+        val cats = req.allCategories.filter { it.type == req.candidate.type.name }
+        val fallbackCat = cats.firstOrNull { it.id == req.initialClassification.categoryId } ?: cats.lastOrNull() ?: return
         req.onConfirm(
             req.candidate.type,
             fallbackCat,
@@ -256,8 +256,7 @@ class ConfirmOverlayManager(private val context: Context) {
         run {
             var selectedType = candidate.type
             fun categoriesFor(type: TransactionType): List<CategoryEntity> {
-                val matched = allCategories.filter { it.type == type.name }
-                return matched.ifEmpty { allCategories }
+                return allCategories.filter { it.type == type.name }
             }
 
             val initialCats = categoriesFor(selectedType)
@@ -715,11 +714,22 @@ class ConfirmOverlayManager(private val context: Context) {
                 }
             )
 
-            fun commitConfirm() {
+            fun commitConfirm(fromCountdown: Boolean = false) {
                 if (actionCommitted || isDismissing || activeRequest !== request || currentWrapper !== wrapper) return
+                val rawAmt = amountInput.text?.toString().orEmpty()
+                val parsedCents = MoneyFormat.parseYuanToCents(rawAmt)
+                if (parsedCents == null || parsedCents <= 0L) {
+                    if (fromCountdown) {
+                        // Countdown auto-confirm uses original candidate amount if user hasn't touched input
+                    } else {
+                        countdownPaused = true
+                        cancelTimers()
+                        amountInput.error = "请输入有效金额"
+                        return
+                    }
+                }
+                val finalCents = parsedCents?.takeIf { it > 0L } ?: candidate.amountCents
                 actionCommitted = true
-                val parsedCents = MoneyFormat.parseYuanToCents(amountInput.text?.toString().orEmpty())
-                    ?: candidate.amountCents
                 val finalMerchant = merchantInput.text?.toString()?.trim().orEmpty()
                     .ifBlank { candidate.merchant.ifBlank { candidate.channel.label } }
                 val note = noteInput.text?.toString()?.trim().orEmpty()
@@ -728,7 +738,7 @@ class ConfirmOverlayManager(private val context: Context) {
                     onConfirm(
                         selectedType,
                         selectedCategory,
-                        parsedCents,
+                        finalCents,
                         finalMerchant,
                         note,
                         userChangedCategory
@@ -770,7 +780,7 @@ class ConfirmOverlayManager(private val context: Context) {
                 // Absolute uptime deadline guarantees exact expiration even under busy Main thread or Robolectric looper jumps
                 val deadlineCommit = Runnable {
                     if (!countdownPaused && !touchSuspended && !isDismissing && !actionCommitted && currentWrapper === wrapper) {
-                        commitConfirm()
+                        commitConfirm(fromCountdown = true)
                     }
                 }
                 countdownDeadlineRunnable = deadlineCommit
@@ -781,7 +791,7 @@ class ConfirmOverlayManager(private val context: Context) {
                         if (countdownPaused || touchSuspended || isDismissing || actionCommitted || currentWrapper !== wrapper) return
                         val remainingMs = deadlineUptime - SystemClock.uptimeMillis()
                         if (remainingMs <= 0L) {
-                            commitConfirm()
+                            commitConfirm(fromCountdown = true)
                         } else {
                             val sec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
                             countdownLabel.text = "${sec}s 后自动入账"
@@ -828,6 +838,13 @@ class ConfirmOverlayManager(private val context: Context) {
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = dp(8) }
+                setOnTouchListener { _, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> suspendCountdownForTouch()
+                        MotionEvent.ACTION_CANCEL -> resumeCountdownAfterTouch()
+                    }
+                    false
+                }
                 setOnClickListener { commitIgnore() }
             }
 
@@ -842,7 +859,14 @@ class ConfirmOverlayManager(private val context: Context) {
                     setColor(Color.parseColor("#2563EB"))
                     cornerRadius = dp(14).toFloat()
                 }
-                setOnClickListener { commitConfirm() }
+                setOnTouchListener { _, ev ->
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> suspendCountdownForTouch()
+                        MotionEvent.ACTION_CANCEL -> resumeCountdownAfterTouch()
+                    }
+                    false
+                }
+                setOnClickListener { commitConfirm(fromCountdown = false) }
             }
 
             actionRow.addView(ignoreBtn)
@@ -1003,7 +1027,7 @@ class ConfirmOverlayManager(private val context: Context) {
     }
 
     fun dismiss() {
-        val target = synchronized(pendingLock) { activeRequest }
+        val target = synchronized(pendingLock) { activeRequest } ?: return
         mainHandler.post { dismissAnimated(target) }
     }
 

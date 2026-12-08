@@ -2143,4 +2143,89 @@ class BillParserAndDedupTest {
             DynamicRuleEngine.resetForTesting()
         }
     }
+
+    @Test
+    fun round2BlindSpotAudit_ocrExportDynamicRefundAndAiJsonNulls() = runTest {
+        // 1. UniversalOcrBillParser: pending orders, tutorial articles, actual-paid priority, buyer "商家已收款", withdraw transfer, plain chat quote
+        assertNull(com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("下单成功", "待付款", "支付金额", "¥89.00", "立即支付"), strictPaymentContext = true))
+        assertNull(com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("公众号文章", "教你如何查看支付成功记录", "点击账单即可看到¥128.00", "点赞", "在看"), strictPaymentContext = true))
+        assertNull(com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("小林", "这个耳机卖 ¥299.00", "按住 说话"), strictPaymentContext = false))
+        assertEquals(6800L, com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("支付成功", "订单金额", "¥100.00", "实付", "¥68.00"), strictPaymentContext = true)?.amountCents)
+        assertEquals(6800L, com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("支付成功", "支付金额", "账户余额 ¥900.00", "实付", "¥68.00"), strictPaymentContext = true)?.amountCents)
+        assertEquals(TransactionType.EXPENSE, com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("支付成功", "实付 ¥60.00", "收款方：青禾咖啡", "商家已收款"), strictPaymentContext = true)?.type)
+        assertEquals(TransactionType.TRANSFER, com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("提现成功", "已到账", "交易金额", "¥200.00", "已完成"), strictPaymentContext = true)?.type)
+        assertEquals(1800L, com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("退款成功", "¥18.00"), strictPaymentContext = true)?.amountCents)
+        assertEquals(2600L, com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("商家收款凭证", "订单详情", "支付成功", "实付", "¥26.00"), strictPaymentContext = true)?.amountCents)
+
+        // 2. LedgerExportEngine: CSV formula protection + OOXML _xHHHH_ escaping
+        assertEquals("'=1+1", com.pocket.autoledger.export.LedgerExportEngine.csvEscape("=1+1"))
+        assertEquals("'+8613800138000", com.pocket.autoledger.export.LedgerExportEngine.csvEscape("+8613800138000"))
+        val xlsxBytes = com.pocket.autoledger.export.LedgerExportEngine.buildXlsxBytes(
+            "测试",
+            listOf(
+                com.pocket.autoledger.data.db.TransactionEntity(
+                    id = 1L,
+                    amountCents = 1200L,
+                    type = TransactionType.EXPENSE.name,
+                    categoryId = 1L,
+                    categoryName = "餐饮美食",
+                    merchant = "青禾书店",
+                    paymentChannel = PaymentChannel.WECHAT.name,
+                    note = "批次_x0041_",
+                    timestamp = 1_765_200_000_000L,
+                    captureSource = CaptureSource.MANUAL.name
+                )
+            )
+        )
+        assertTrue(xlsxBytes.size > 100)
+        // Verify sheet1.xml escaped _x0041_ to _x005F_x0041_
+        var sheet1Xml = ""
+        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (entry.name == "xl/worksheets/sheet1.xml") {
+                    sheet1Xml = zis.readBytes().toString(Charsets.UTF_8)
+                    break
+                }
+                entry = zis.nextEntry
+            }
+        }
+        assertTrue("XLSX must escape _xHHHH_ literal sequence", sheet1Xml.contains("批次_x005F_x0041_"))
+
+        // 3. AiCategoryClient: explicit JSON null must NOT become literal "null", empty suffix after delimiter fails strict check, malformed targetIds batch rejected
+        val nullUpdate = AiCategoryClient.parseStewardOutput(
+            "改备注\n${AiCategoryClient.ACTIONS_DELIMITER}\n" +
+                """[{"action":"UPDATE_BILLS","targetIds":[12],"newCategory":null,"newMerchant":null,"newNote":"报销"}]"""
+        )
+        assertEquals(1, nullUpdate.actions.size)
+        assertEquals("", nullUpdate.actions[0].newCategoryName)
+        assertEquals("", nullUpdate.actions[0].newMerchant)
+        assertEquals("报销", nullUpdate.actions[0].newNote)
+        assertTrue(AiCategoryClient.parseStewardOutputStrict("已整理\n${AiCategoryClient.ACTIONS_DELIMITER}").isFailure)
+        val partialBadIds = AiCategoryClient.parseStewardOutput(
+            "删除两笔\n${AiCategoryClient.ACTIONS_DELIMITER}\n" +
+                """[{"action":"DELETE_BILLS","targetIds":[12,"#15"]}]"""
+        )
+        assertTrue("Partially malformed targetIds batch must be rejected", partialBadIds.actions.isEmpty())
+
+        // 4. UnmatchedBillAiFallback: reject COD "下单成功 货到付款", strip parenthesized balance, ground "支付金额"
+        val fb = UnmatchedBillAiFallback()
+        assertFalse(fb.evaluatePreFilter("com.shop", "下单成功，商户：某店，交易金额100.00元，货到付款", CaptureSource.NOTIFICATION, "订单通知").qualified)
+        assertFalse(UnmatchedBillAiFallback.isAmountGroundedInText(60000L, "支付成功，商户：某店，支付金额80.00元，原价100.00元，账户余额（人民币）：600.00元"))
+        assertFalse(UnmatchedBillAiFallback.isAmountGroundedInText(10000L, "支付成功，商户：某店，支付金额80.00元，原价100.00元，账户余额（人民币）：600.00元"))
+        assertTrue(UnmatchedBillAiFallback.isAmountGroundedInText(8000L, "支付成功，商户：某店，支付金额80.00元，原价100.00元，账户余额（人民币）：600.00元"))
+
+        // 5. DynamicRuleEngine: partial refund rule honors refund amount (not original 实付), bigText veto blocks text fallback, null section rejected
+        try {
+            DynamicRuleEngine.loadForTesting(
+                """{"version":2,"notificationRules":[{"id":"refund","packagePatterns":["com.shop"],"mustContainAny":["退款成功"],"type":"INCOME","channel":"OTHER","amountRegex":"退款金额([0-9.]+)元","enabled":true},{"id":"pay","packagePatterns":["com.bank"],"mustContainAny":["交易提醒"],"type":"EXPENSE","channel":"BANK","enabled":true}]}"""
+            ).getOrThrow()
+            val partialRefund = DynamicRuleEngine.matchNotification("com.shop", "", "退款成功，原订单实付100.00元，本次退款金额20.00元")
+            assertEquals(2000L, partialRefund?.amountCents)
+            assertNull(DynamicRuleEngine.matchNotification("com.bank", "交易提醒", "消费¥80.00", "本次为预授权，冻结金额¥80.00"))
+            assertTrue(DynamicRuleEngine.parseRulePackJson("""{"notificationRules":null}""", requireRulePackSchema = true).isFailure)
+        } finally {
+            DynamicRuleEngine.resetForTesting()
+        }
+    }
 }

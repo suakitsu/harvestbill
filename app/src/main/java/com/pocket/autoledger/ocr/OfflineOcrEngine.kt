@@ -8,6 +8,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
@@ -24,9 +25,9 @@ class OfflineOcrEngine {
 
     suspend fun recognizeBitmap(bitmap: Bitmap): List<String> = withContext(Dispatchers.Default) {
         val scaled = downscaleIfNeeded(bitmap, maxDimension = 1080)
+        val task = recognizer.process(InputImage.fromBitmap(scaled, 0))
         try {
-            val image = InputImage.fromBitmap(scaled, 0)
-            val result = recognizer.process(image).await()
+            val result = task.await()
             val orderedLines = result.textBlocks
                 .flatMap { it.lines }
                 .sortedWith(
@@ -39,6 +40,12 @@ class OfflineOcrEngine {
                 .filter { it.isNotEmpty() }
             orderedLines
         } finally {
+            // Wait for ML Kit's underlying Task to finish reading pixels before recycling our scaled bitmap
+            if (!task.isComplete) {
+                withContext(NonCancellable) {
+                    runCatching { task.await() }
+                }
+            }
             if (scaled !== bitmap && !scaled.isRecycled) {
                 scaled.recycle()
             }

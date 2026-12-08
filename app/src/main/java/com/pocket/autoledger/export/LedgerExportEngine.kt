@@ -91,11 +91,21 @@ object LedgerExportEngine {
         val fileName = "HarvestBill_${safeTitle}_${stampFmt.format(Date())}_${uniq}.${format.extension}"
         val outFile = File(exportDir, fileName)
 
-        when (format) {
-            ExportFormat.EXCEL -> outFile.writeBytes(buildXlsxBytes(title, transactions))
-            ExportFormat.CSV -> outFile.writeBytes(buildCsvBytes(transactions))
-            ExportFormat.PDF -> writePdfFile(outFile, title, transactions)
-            ExportFormat.IMAGE -> writeSummaryPngFile(outFile, title, transactions)
+        val tmpFile = File(exportDir, "$fileName.tmp")
+        try {
+            when (format) {
+                ExportFormat.EXCEL -> writeXlsxFile(tmpFile, title, transactions)
+                ExportFormat.CSV -> writeCsvFile(tmpFile, transactions)
+                ExportFormat.PDF -> writePdfFile(tmpFile, title, transactions)
+                ExportFormat.IMAGE -> writeSummaryPngFile(tmpFile, title, transactions)
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw t
         }
 
         return GeneratedExportFile(
@@ -159,25 +169,74 @@ object LedgerExportEngine {
         }.getOrDefault(false)
     }
 
-    fun buildCsvBytes(transactions: List<TransactionEntity>): ByteArray {
+    private fun writeCsvFile(outFile: File, transactions: List<TransactionEntity>) {
         val fmt = dateTimeFmt
-        val sb = StringBuilder("\uFEFF")
-        sb.appendLine("时间,类型,分类,商户,金额(元),渠道,付款方式,备注,来源")
-        transactions.forEach { tx ->
-            val type = TransactionType.fromName(tx.type)
-            val channel = PaymentChannel.fromName(tx.paymentChannel)
-            val source = CaptureSource.fromName(tx.captureSource)
-            sb.append(csvEscape(fmt.format(Date(tx.timestamp)))).append(',')
-            sb.append(csvEscape(type.label)).append(',')
-            sb.append(csvEscape(tx.categoryName)).append(',')
-            sb.append(csvEscape(tx.merchant)).append(',')
-            sb.append(MoneyFormat.centsToYuanString(tx.amountCents)).append(',')
-            sb.append(csvEscape(channel.label)).append(',')
-            sb.append(csvEscape(tx.paymentMethod)).append(',')
-            sb.append(csvEscape(tx.note)).append(',')
-            sb.appendLine(csvEscape(source.label))
+        outFile.bufferedWriter(Charsets.UTF_8).use { w ->
+            w.write("\uFEFF")
+            w.write("时间,类型,分类,商户,金额(元),渠道,付款方式,备注,来源\n")
+            transactions.forEach { tx ->
+                val type = TransactionType.fromName(tx.type)
+                val channel = PaymentChannel.fromName(tx.paymentChannel)
+                val source = CaptureSource.fromName(tx.captureSource)
+                w.write(csvEscape(fmt.format(Date(tx.timestamp))))
+                w.write(",")
+                w.write(csvEscape(type.label))
+                w.write(",")
+                w.write(csvEscape(tx.categoryName))
+                w.write(",")
+                w.write(csvEscape(tx.merchant))
+                w.write(",")
+                w.write(MoneyFormat.centsToYuanString(tx.amountCents))
+                w.write(",")
+                w.write(csvEscape(channel.label))
+                w.write(",")
+                w.write(csvEscape(tx.paymentMethod))
+                w.write(",")
+                w.write(csvEscape(tx.note))
+                w.write(",")
+                w.write(csvEscape(source.label))
+                w.write("\n")
+            }
         }
-        return sb.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    fun buildCsvBytes(transactions: List<TransactionEntity>): ByteArray {
+        val baos = ByteArrayOutputStream()
+        val fmt = dateTimeFmt
+        baos.bufferedWriter(Charsets.UTF_8).use { w ->
+            w.write("\uFEFF")
+            w.write("时间,类型,分类,商户,金额(元),渠道,付款方式,备注,来源\n")
+            transactions.forEach { tx ->
+                val type = TransactionType.fromName(tx.type)
+                val channel = PaymentChannel.fromName(tx.paymentChannel)
+                val source = CaptureSource.fromName(tx.captureSource)
+                w.write(csvEscape(fmt.format(Date(tx.timestamp))))
+                w.write(",")
+                w.write(csvEscape(type.label))
+                w.write(",")
+                w.write(csvEscape(tx.categoryName))
+                w.write(",")
+                w.write(csvEscape(tx.merchant))
+                w.write(",")
+                w.write(MoneyFormat.centsToYuanString(tx.amountCents))
+                w.write(",")
+                w.write(csvEscape(channel.label))
+                w.write(",")
+                w.write(csvEscape(tx.paymentMethod))
+                w.write(",")
+                w.write(csvEscape(tx.note))
+                w.write(",")
+                w.write(csvEscape(source.label))
+                w.write("\n")
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    private fun writeXlsxFile(outFile: File, title: String, transactions: List<TransactionEntity>) {
+        outFile.outputStream().buffered().use { fos ->
+            writeXlsxToStream(fos, title, transactions)
+        }
     }
 
     /**
@@ -187,7 +246,12 @@ object LedgerExportEngine {
      */
     fun buildXlsxBytes(title: String, transactions: List<TransactionEntity>): ByteArray {
         val baos = ByteArrayOutputStream()
-        ZipOutputStream(baos).use { zip ->
+        writeXlsxToStream(baos, title, transactions)
+        return baos.toByteArray()
+    }
+
+    private fun writeXlsxToStream(out: java.io.OutputStream, title: String, transactions: List<TransactionEntity>) {
+        ZipOutputStream(out).use { zip ->
             fun addEntry(path: String, xml: String) {
                 zip.putNextEntry(ZipEntry(path))
                 zip.write(xml.toByteArray(Charsets.UTF_8))
@@ -260,36 +324,37 @@ object LedgerExportEngine {
                 |</styleSheet>""".trimMargin()
             )
 
-            // Sheet 1: 账单明细
+            // Sheet 1: 账单明细 (streamed row-by-row directly into ZipOutputStream to avoid OOM on large ledgers!)
             val fmt = dateTimeFmt
-            val s1 = StringBuilder()
-            s1.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
-            s1.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
-            s1.append("""<cols>""")
+            zip.putNextEntry(ZipEntry("xl/worksheets/sheet1.xml"))
+            val s1Writer = java.io.OutputStreamWriter(zip, Charsets.UTF_8)
+            s1Writer.write("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            s1Writer.write("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>""")
             listOf(18, 8, 12, 22, 12, 11, 16, 26, 12).forEachIndexed { idx, w ->
-                s1.append("""<col min="${idx + 1}" max="${idx + 1}" width="$w" customWidth="1"/>""")
+                s1Writer.write("""<col min="${idx + 1}" max="${idx + 1}" width="$w" customWidth="1"/>""")
             }
-            s1.append("""</cols><sheetData>""")
-            s1.append(xlsxStringRow(1, listOf("时间", "类型", "分类", "商户", "金额(元)", "渠道", "付款方式", "备注", "来源"), styleId = 1))
+            s1Writer.write("""</cols><sheetData>""")
+            s1Writer.write(xlsxStringRow(1, listOf("时间", "类型", "分类", "商户", "金额(元)", "渠道", "付款方式", "备注", "来源"), styleId = 1))
             transactions.forEachIndexed { idx, tx ->
                 val r = idx + 2
                 val type = TransactionType.fromName(tx.type)
                 val channel = PaymentChannel.fromName(tx.paymentChannel)
                 val source = CaptureSource.fromName(tx.captureSource)
-                s1.append("""<row r="$r">""")
-                s1.append(xlsxStrCell("A$r", fmt.format(Date(tx.timestamp)), 0))
-                s1.append(xlsxStrCell("B$r", type.label, 0))
-                s1.append(xlsxStrCell("C$r", tx.categoryName, 0))
-                s1.append(xlsxStrCell("D$r", tx.merchant, 0))
-                s1.append(xlsxNumCell("E$r", MoneyFormat.centsToYuanString(tx.amountCents), 2))
-                s1.append(xlsxStrCell("F$r", channel.label, 0))
-                s1.append(xlsxStrCell("G$r", tx.paymentMethod, 0))
-                s1.append(xlsxStrCell("H$r", tx.note, 0))
-                s1.append(xlsxStrCell("I$r", source.label, 0))
-                s1.append("""</row>""")
+                s1Writer.write("""<row r="$r">""")
+                s1Writer.write(xlsxStrCell("A$r", fmt.format(Date(tx.timestamp)), 0))
+                s1Writer.write(xlsxStrCell("B$r", type.label, 0))
+                s1Writer.write(xlsxStrCell("C$r", tx.categoryName, 0))
+                s1Writer.write(xlsxStrCell("D$r", tx.merchant, 0))
+                s1Writer.write(xlsxNumCell("E$r", MoneyFormat.centsToYuanString(tx.amountCents), 2))
+                s1Writer.write(xlsxStrCell("F$r", channel.label, 0))
+                s1Writer.write(xlsxStrCell("G$r", tx.paymentMethod, 0))
+                s1Writer.write(xlsxStrCell("H$r", tx.note, 0))
+                s1Writer.write(xlsxStrCell("I$r", source.label, 0))
+                s1Writer.write("""</row>""")
             }
-            s1.append("""</sheetData></worksheet>""")
-            addEntry("xl/worksheets/sheet1.xml", s1.toString())
+            s1Writer.write("""</sheetData></worksheet>""")
+            s1Writer.flush()
+            zip.closeEntry()
 
             // Sheet 2: 分类汇总
             val expenseCents = transactions.filter { it.type == TransactionType.EXPENSE.name }.sumOf { it.amountCents }
@@ -315,7 +380,6 @@ object LedgerExportEngine {
             s2.append("""</sheetData></worksheet>""")
             addEntry("xl/worksheets/sheet2.xml", s2.toString())
         }
-        return baos.toByteArray()
     }
 
     private fun writePdfFile(outFile: File, title: String, transactions: List<TransactionEntity>) {
@@ -709,8 +773,13 @@ object LedgerExportEngine {
         append("""</row>""")
     }
 
-    private fun xlsxStrCell(ref: String, value: String, styleId: Int): String =
-        """<c r="$ref" t="inlineStr" s="$styleId"><is><t>${xmlEscape(value)}</t></is></c>"""
+    private val OOXML_HEX_ESCAPE_REGEX = Regex("""_x([0-9A-Fa-f]{4})_""")
+
+    private fun xlsxStrCell(ref: String, value: String, styleId: Int): String {
+        val safeLen = if (value.length > 32_767) value.take(32_767) else value
+        val ooxmlSafe = safeLen.replace(OOXML_HEX_ESCAPE_REGEX, "_x005F_x$1_")
+        return """<c r="$ref" t="inlineStr" s="$styleId"><is><t xml:space="preserve">${xmlEscape(ooxmlSafe)}</t></is></c>"""
+    }
 
     private fun xlsxNumCell(ref: String, value: String, styleId: Int): String =
         """<c r="$ref" s="$styleId"><v>$value</v></c>"""
@@ -736,9 +805,16 @@ object LedgerExportEngine {
         return sb.toString()
     }
 
-    private fun csvEscape(raw: String): String {
-        val needsQuotes = raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r')
-        val escaped = raw.replace("\"", "\"\"")
+    internal fun csvEscape(raw: String): String {
+        val trimmedStart = raw.trimStart()
+        val formulaSafe = if (trimmedStart.isNotEmpty() && trimmedStart[0] in charArrayOf('=', '+', '-', '@')) {
+            "'$raw"
+        } else {
+            raw
+        }
+        val needsQuotes = formulaSafe.contains(',') || formulaSafe.contains('"') ||
+            formulaSafe.contains('\n') || formulaSafe.contains('\r')
+        val escaped = formulaSafe.replace("\"", "\"\"")
         return if (needsQuotes) "\"$escaped\"" else escaped
     }
 }

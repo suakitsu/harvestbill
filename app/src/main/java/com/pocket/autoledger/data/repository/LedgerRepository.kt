@@ -115,6 +115,14 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                     if (markedDup[j]) continue
                     val normB = normalized[j]
                     if (normB.isBlank() || isGenericMerchant(normB)) continue
+                    // Do NOT flag two bills as duplicates if they have distinct explicit branch suffixes (e.g. 东门店 vs 西门店)
+                    // or distinct explicit order tokens (e.g. A10001 vs B20002)!
+                    val branchA = BRANCH_SUFFIX_REGEX.find(keep.merchant.trim())?.value?.lowercase()
+                    val branchB = BRANCH_SUFFIX_REGEX.find(dup.merchant.trim())?.value?.lowercase()
+                    if (!branchA.isNullOrBlank() && !branchB.isNullOrBlank() && branchA != branchB) continue
+                    val orderA = com.pocket.autoledger.parser.BillDeduplicator.extractOrderToken(keep.rawSummary)
+                    val orderB = com.pocket.autoledger.parser.BillDeduplicator.extractOrderToken(dup.rawSummary)
+                    if (orderA != null && orderB != null && orderA != orderB) continue
                     val similarMerchant = normA.equals(normB, ignoreCase = true) ||
                         (normA.length >= 2 && normB.contains(normA, ignoreCase = true)) ||
                         (normB.length >= 2 && normA.contains(normB, ignoreCase = true))
@@ -363,14 +371,22 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         return sb.toString()
     }
 
-    suspend fun exportBackupJson(): String {
+    suspend fun exportBackupJson(): String = withContext(Dispatchers.IO) {
         ensureInitialized()
+        // Capture categories, rules, and transactions inside ONE read transaction for a consistent snapshot
+        val (cats, rules, txs) = db.withTransaction {
+            Triple(
+                categoryDao.getAll(),
+                ruleDao.getAll().filter { it.source != RuleSource.BUILTIN.name },
+                transactionDao.getAll()
+            )
+        }
         val root = JSONObject()
         root.put("version", 1)
         root.put("exportedAt", System.currentTimeMillis())
 
         val catsArr = JSONArray()
-        categoryDao.getAll().forEach { c ->
+        cats.forEach { c ->
             catsArr.put(
                 JSONObject()
                     .put("name", c.name)
@@ -384,7 +400,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         root.put("categories", catsArr)
 
         val rulesArr = JSONArray()
-        ruleDao.getAll().filter { it.source != RuleSource.BUILTIN.name }.forEach { r ->
+        rules.forEach { r ->
             rulesArr.put(
                 JSONObject()
                     .put("keyword", r.keyword)
@@ -399,7 +415,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         root.put("rules", rulesArr)
 
         val txArr = JSONArray()
-        transactionDao.getAll().forEach { t ->
+        txs.forEach { t ->
             txArr.put(
                 JSONObject()
                     .put("amountCents", t.amountCents)
@@ -418,7 +434,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         }
         root.put("transactions", txArr)
 
-        return root.toString(2)
+        root.toString(2)
     }
 
     suspend fun importBackupJson(jsonStr: String): Pair<Int, Int> = withContext(Dispatchers.IO) {
@@ -508,7 +524,22 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                 if (!obj.has("amountCents") || obj.isNull("amountCents")) {
                     throw IllegalArgumentException("第 ${i + 1} 笔账单缺少金额字段")
                 }
-                val amountCents = obj.getLong("amountCents")
+                val rawAmt = obj.opt("amountCents")
+                val amountCents = when (rawAmt) {
+                    is Int -> rawAmt.toLong()
+                    is Long -> rawAmt
+                    is Number -> {
+                        val bd = runCatching { java.math.BigDecimal(rawAmt.toString()) }.getOrNull()
+                            ?: throw IllegalArgumentException("第 ${i + 1} 笔账单金额格式无效")
+                        if (bd.stripTrailingZeros().scale() > 0) {
+                            throw IllegalArgumentException("第 ${i + 1} 笔账单金额分值必须为整数")
+                        }
+                        runCatching { bd.longValueExact() }.getOrElse {
+                            throw IllegalArgumentException("第 ${i + 1} 笔账单金额超出范围")
+                        }
+                    }
+                    else -> throw IllegalArgumentException("第 ${i + 1} 笔账单金额类型无效")
+                }
                 if (amountCents <= 0L) {
                     throw IllegalArgumentException("第 ${i + 1} 笔账单金额无效")
                 }

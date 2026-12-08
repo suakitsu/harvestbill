@@ -152,7 +152,7 @@ class UnmatchedBillAiFallback(
         private const val MAX_AI_TEXT_CHARS = 360
 
         private val BALANCE_STRIP_REGEX = Regex(
-            """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)(?:\s*为)?\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""
+            """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)(?:\s*为)?(?:\s*[（(][^()（）]{1,12}[)）])?\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""
         )
 
         private val PROMO_CONDITIONAL_REGEX = Regex(
@@ -173,7 +173,7 @@ class UnmatchedBillAiFallback(
         private val CARD_TAIL_STRIP_REGEX = Regex("""(?:尾号|卡号后四位|末四位|[（(])\s*[0-9]{4}\s*[)）]?""")
         private val ORDER_TOKEN_STRIP_REGEX = Regex("""(?:订单号|订单编号|交易单号|交易号|商户单号|支付单号|流水号|单号|户号)\s*[:：#]?\s*[A-Za-z0-9_-]{4,64}""")
         private val EXPLICIT_PAID_AMOUNT_REGEX = Regex(
-            """(?:实际支付|实际扣款|实付金额|实付款|实付|到账金额|退款金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
+            """(?:实际支付|实际扣款|实付金额|实付款|实付|已支付|已付款|支付金额|扣款金额|到账金额|退款金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
             RegexOption.IGNORE_CASE
         )
         private val MONETARY_CANDIDATE_REGEX = Regex(
@@ -188,7 +188,7 @@ class UnmatchedBillAiFallback(
             "待支付", "待付款", "支付失败", "扣款失败", "转账失败", "余额不足", "取消订单",
             "退款失败", "申请退款", "退款申请", "退款中", "退款处理中", "预计退回",
             "预授权", "冻结", "解冻", "子钱包开通", "单笔限额",
-            "明日将", "将于", "预计扣款", "即将扣款", "拟于"
+            "明日将", "将于", "预计扣款", "即将扣款", "拟于", "货到付款", "未付款"
         )
 
         private val PRE_PAYMENT_SCREEN_GUARDS = listOf(
@@ -196,7 +196,7 @@ class UnmatchedBillAiFallback(
         )
 
         private val COMPLETED_TX_VERBS = listOf(
-            "支付成功", "付款成功", "购买成功", "团购成功", "购券成功", "下单成功", "交易成功",
+            "支付成功", "付款成功", "购买成功", "团购成功", "购券成功", "交易成功",
             "扣款成功", "扣费成功", "支付完成", "付款完成", "扣款", "扣费", "扣除", "消费", "支出", "快捷支付",
             "网上支付", "代扣", "自动扣费", "入账", "收款到账", "退款", "原路退回", "动账", "交易提醒"
         )
