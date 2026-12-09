@@ -142,7 +142,7 @@ fun QuickRecordSheet(
                 } else {
                     if (currentNum.length >= 12) return
                 }
-                if (expr.length < 28) expr += key
+                if (expr.length < 36) expr += key
             }
         }
     }

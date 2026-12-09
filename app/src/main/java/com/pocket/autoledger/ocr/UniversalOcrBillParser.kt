@@ -104,6 +104,24 @@ object UniversalOcrBillParser {
         "适用门店", "全部门店", "营业中", "详细步骤", "在线点"
     )
 
+    /**
+     * Explicit non-payment rejection gate shared with gallery AI rescue so clearly unpaid/closed/product
+     * screenshots NEVER bypass local rejection and call AI.
+     */
+    fun isExplicitlyRejected(rawOcrLines: List<String>): Boolean {
+        val rawCleaned = ParserUtils.cleanTexts(rawOcrLines)
+        if (rawCleaned.isEmpty()) return false
+        if (rawCleaned.any { l -> ALWAYS_NON_PAYMENT_STATUS_GUARDS.any { g -> l == g || l.contains(g) } }) {
+            return true
+        }
+        val hasBuyButtons = rawCleaned.any { it.contains("加入购物车") } &&
+            rawCleaned.any { it.contains("立即购买") || it.contains("立即抢购") }
+        val hasAnySettlement = rawCleaned.any { l ->
+            STRICT_SETTLEMENT_ANCHORS.any { l.contains(it) } || l.contains("实付")
+        }
+        return hasBuyButtons && !hasAnySettlement
+    }
+
     fun parse(
         rawOcrLines: List<String>,
         sourcePackage: String = "",
@@ -265,36 +283,29 @@ object UniversalOcrBillParser {
         }
         // Fix comma misread for decimal dot when followed by exactly 2 digits at end (e.g. "¥18,50" -> "¥18.50", NOT "¥1,299.00")
         s = s.replace(Regex("""([¥￥][0-9]{1,12}),([0-9]{2})(?![0-9.])"""), "$1.$2")
-        // If there is a currency symbol preceded by 1-2 stray icon-misread chars (e.g. "4¥150.00", "✓¥150.00", "O¥150.00")
+        // If there is a currency symbol preceded by 1-2 stray icon-misread chars (e.g. "4¥150.00", "✓¥150.00", "✓¥18.50 待付款")
+        // Replace ONLY the matched icon+amount span so trailing status words like "待付款" are never discarded!
         val strayPrefixBeforeYuan = Regex("""^[0-9A-Za-z✓✔√○●|丨\[\]()]{1,2}\s*([¥￥]\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""")
         strayPrefixBeforeYuan.find(s)?.let { m ->
-            return m.groupValues[1]
+            return s.replaceRange(m.range, m.groupValues[1])
         }
         return ParserUtils.stripOcrArtifacts(s)
     }
 
     private fun extractLatestBubbleAmountWithIndex(lines: List<String>): Pair<Long, Int>? {
-        // First pass: prefer the bottom-most ¥ line adjacent to an actual transfer/red-packet marker
-        // so a later plain-text chat price quote ("下次那份是 ¥18.00") never overrides an actual transfer bubble!
+        // Look ONLY downward from the ¥ line (amount -> status -> "微信转账") so a later plain-text quote
+        // ("下一单报价 ¥18.00") can NEVER borrow the previous bubble's "微信转账" marker!
         for (i in lines.indices.reversed()) {
             val l = lines[i]
             if (ParserUtils.isDiscountLine(l)) continue
             if (l.contains("¥") || l.contains("￥")) {
-                val window = lines.subList(maxOf(0, i - 2), minOf(lines.size, i + 3))
-                if (window.any { w -> CHAT_TRANSFER_PROOF_MARKERS.any { w.contains(it) } }) {
+                val downwardWindow = lines.subList(i, minOf(lines.size, i + 3))
+                if (downwardWindow.any { w -> CHAT_TRANSFER_PROOF_MARKERS.any { w.contains(it) } }) {
                     ParserUtils.extractAmountCentsFromLine(l)?.let { return it to i }
                 }
             }
         }
-        for (i in lines.indices.reversed()) {
-            val l = lines[i]
-            if (ParserUtils.isDiscountLine(l)) continue
-            if (l.contains("¥") || l.contains("￥")) {
-                ParserUtils.extractAmountCentsFromLine(l)?.let { return it to i }
-            }
-        }
-        val fallback = extractAmount(lines) ?: return null
-        return fallback to lines.lastIndex.coerceAtLeast(0)
+        return null
     }
 
     private fun extractAmount(lines: List<String>): Long? {

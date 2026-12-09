@@ -2334,11 +2334,51 @@ class BillParserAndDedupTest {
         )
         assertEquals(listOf("支付成功", "实付 ¥18.50", "收款方 瑞幸咖啡", "支付方式 微信零钱"), mergedTiles)
 
-        // OCR post-correction: spaced decimal, decimal comma, confusable l/O, while keeping thousands comma intact
+        // OCR post-correction: spaced decimal, decimal comma, confusable l/O, while keeping thousands comma & trailing status intact
         assertEquals("¥18.50", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥ 18 . 50"))
         assertEquals("¥18.50", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥18,50"))
         assertEquals("¥18.50", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥l8.50"))
         assertEquals("¥0.50", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥O.50"))
         assertEquals("¥1,299.00", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥1,299.00"))
+        assertEquals("¥18.50 待付款", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("✓¥18.50 待付款"))
+        assertNull(com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("咖啡店", "实付", "✓¥18.50 待付款"), strictPaymentContext = false))
+        assertTrue(com.pocket.autoledger.ocr.UniversalOcrBillParser.isExplicitlyRejected(listOf("确认订单", "合计 ¥18.00", "立即支付")))
+
+        // Far-apart columns must NOT glue decimal fragment into left column amount
+        val farCols = com.pocket.autoledger.ocr.OfflineOcrEngine.reconstructReadingOrderLines(
+            listOf(
+                com.pocket.autoledger.ocr.OcrLineBox("实付 ¥18", 32, 100, 164, 126),
+                com.pocket.autoledger.ocr.OcrLineBox(".50", 870, 101, 918, 125)
+            )
+        )
+        assertEquals(listOf("实付 ¥18 .50"), farCols)
+
+        // Chat quote after real transfer must NEVER steal transfer marker or override amount/direction
+        val chatWithLaterQuote = com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+            listOf("小林", "¥100.00", "已收款", "微信转账", "下一单报价 ¥18.00", "按住 说话"),
+            strictPaymentContext = false
+        )
+        assertEquals(10000L, chatWithLaterQuote?.amountCents)
+        assertEquals(TransactionType.INCOME, chatWithLaterQuote?.type)
+
+        // 12-digit regression guards: phone/date/order IDs never parsed as giant bills; thousands & >12-digit over-limit handled cleanly
+        assertTrue(NaturalLanguageBillParser.parseBills("给朋友打电话13812345678聊了会儿天").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("日期：20261209去医院复查").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("订单号：123456789012").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("支付1234567890123元").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("支付¥1234567890123").isEmpty())
+        val thousandsNl = NaturalLanguageBillParser.parseBills("采购支付123,456,789,012元")
+        assertEquals(1, thousandsNl.size)
+        assertEquals(12_345_678_901_200L, thousandsNl[0].amountCents)
+        assertEquals(123_456_789_025L, ParserUtils.extractPrimaryAmountCents(listOf("实付", "1234567890", ".25", "订单金额 ¥2000000000.00"))?.first)
+
+        // AI sanitizer preserves explicit big currency amounts, masks fullwidth-hyphen phone, and grounds paper receipt totals
+        val bigSanitized = UnmatchedBillAiFallback.sanitizeForAi("支付成功 实付¥13812345678.90 联系手机：138－1234－5678")
+        assertTrue("Big currency amount must NOT be masked as phone", bigSanitized.contains("¥13812345678.90"))
+        assertTrue("Fullwidth-hyphen phone must be masked", bigSanitized.contains("138****5678") && !bigSanitized.contains("－1234－"))
+        assertTrue(UnmatchedBillAiFallback.isAmountGroundedInText(1_381_234_567_890L, bigSanitized))
+        assertTrue(UnmatchedBillAiFallback.isAmountGroundedInText(1930L, "永辉超市 | 合计应收 19.30 | 实收微信 19.30"))
+        assertTrue(UnmatchedBillAiFallback.isAmountGroundedInText(10000L, "海底捞火锅 | 实付合计 100.00 | 已支付:支付宝"))
+        assertFalse(UnmatchedBillAiFallback().evaluatePreFilter("gallery", "确认订单 立即支付 微信支付 消费金额¥199.00", CaptureSource.OCR).qualified)
     }
 }

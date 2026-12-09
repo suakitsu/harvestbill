@@ -64,12 +64,17 @@ object NaturalLanguageBillParser {
         Regex("银行卡|信用卡|借记卡|刷卡|招行|工行|建行|农行|中行|交行|平安银行|浦发|民生|广发") to PaymentChannel.BANK
     )
 
-    // Matches colloquial digital amounts like "18块5毛", "18块05", "18.5元", "¥35", "99999999元" (up to 12 digits)
-    private val digitalYuanJiaoFenRegex = Regex("(\\d{1,12})[块元](\\d)[毛角](\\d)分?")
-    private val digitalYuanJiaoRegex = Regex("(\\d{1,12})[块元](\\d{1,2})[毛角]?")
-    private val plainAmountWithUnitRegex = Regex("[¥￥]?\\s*(\\d{1,12}(?:\\.\\d{1,2})?)\\s*(?:块钱|元钱|块|元|rmb|RMB|CNY)")
-    private val currencyPrefixedRegex = Regex("[¥￥]\\s*(\\d{1,12}(?:\\.\\d{1,2})?)")
-    private val bareNumberRegex = Regex("(?<![\\d年月日号:.\\-])(\\d{1,12}(?:\\.\\d{1,2})?)(?![\\d年月日号:.个杯份件次人天点分秒%折瓶盒袋包斤两箱支把张条双套台辆本米里楼层路排座岁度小时])")
+    // Matches colloquial digital amounts like "18块5毛", "18块05", "18.5元", "¥35", "99999999元"
+    // Explicit unit/currency matches capture full digit tokens so >12-digit over-limit numbers are rejected rather than truncated!
+    private val thousandsNumberRegex = Regex("""(?<!\d)(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?)(?!\d)""")
+    private val digitalYuanJiaoFenRegex = Regex("""(?<!\d)(\d{1,12})[块元](\d)[毛角](\d)分?""")
+    private val digitalYuanJiaoRegex = Regex("""(?<!\d)(\d{1,12})[块元](\d{1,2})[毛角]?""")
+    private val plainAmountWithUnitRegex = Regex("""[¥￥]?\s*(?<![0-9.])(\d+(?:\.\d{1,2})?)(?![0-9.])\s*(?:块钱|元钱|块|元|rmb|RMB|CNY)""")
+    private val currencyPrefixedRegex = Regex("""[¥￥]\s*(?<![0-9.])(\d+(?:\.\d{1,2})?)(?![0-9.])""")
+    private val labeledNonAmountIdRegex = Regex("""(?:手机号?|电话|联系手机|日期|订单号|订单编号|交易单号|快递单号|运单号|单号|QQ号?|微信号|卡号|户号|账号)\s*[:：]?\s*[A-Za-z0-9_-]{6,32}""", RegexOption.IGNORE_CASE)
+    private val phoneNumberRegex = Regex("""(?<!\d)1[3-9]\d{9}(?!\d)""")
+    private val compactDateRegex = Regex("""(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)""")
+    private val bareNumberRegex = Regex("""(?<![\d年月日号:.\-])(\d{1,7}(?:\.\d{1,2})?)(?![\d年月日号:.个杯份件次人天点分秒%折瓶盒袋包斤两箱支把张条双套台辆本米里楼层路排座岁度小时])""")
 
     // Chinese numeral money expressions
     private const val CN_DIGITS = "零〇一二两三四五六七八九十百千万"
@@ -117,8 +122,10 @@ object NaturalLanguageBillParser {
     }
 
     private fun splitIntoBillClauses(text: String): List<String> {
+        // Normalize thousands-separated numbers BEFORE splitting clauses on commas (e.g. "123,456,789,012元")
+        val normalizedThousands = thousandsNumberRegex.replace(text) { m -> m.groupValues[1].replace(",", "") }
         // First split on strong sentence delimiters and Chinese conjunctions
-        val rough = text
+        val rough = normalizedThousands
             .replace(Regex("(然后|还有|另外|顺便|接着|外加|以及)"), "\n")
             .replace(Regex("(?<=\\d|[块元毛角])\\s*(又|再)(?=花|买|吃|喝|点|付|打车|收|转|给|充|发)"), "\n$1")
             .split(Regex("[\\n。；;!！]+"))
@@ -252,20 +259,23 @@ object NaturalLanguageBillParser {
     private fun extractAmountCentsAndSpan(text: String): Pair<Long, String>? {
         val m1 = plainAmountWithUnitRegex.find(text)
         if (m1 != null) {
-            val cents = ParserUtils.parsePlainDecimal(m1.groupValues[1])
-            if (cents != null && cents > 0L) return cents to m1.value
+            val cents = ParserUtils.parsePlainDecimal(m1.groupValues[1]) ?: return null
+            if (cents > 0L) return cents to m1.value
         }
         val m2 = currencyPrefixedRegex.find(text)
         if (m2 != null) {
-            val cents = ParserUtils.parsePlainDecimal(m2.groupValues[1])
-            if (cents != null && cents > 0L) return cents to m2.value
+            val cents = ParserUtils.parsePlainDecimal(m2.groupValues[1]) ?: return null
+            if (cents > 0L) return cents to m2.value
         }
-        // Strip dates & clock times before looking for bare numbers
-        val withoutDates = text
+        // Strip labeled IDs, phone numbers, compact yyyyMMdd dates & clock times before looking for bare numbers
+        val withoutNoise = text
+            .replace(labeledNonAmountIdRegex, " ")
+            .replace(phoneNumberRegex, " ")
+            .replace(compactDateRegex, " ")
             .replace(explicitDateRegex, " ")
             .replace(Regex("\\d{4}年"), " ")
             .replace(Regex("\\d{1,2}[:：]\\d{2}"), " ")
-        val bareMatches = bareNumberRegex.findAll(withoutDates).toList()
+        val bareMatches = bareNumberRegex.findAll(withoutNoise).toList()
         if (bareMatches.isNotEmpty()) {
             // Prefer the last bare number in a spoken clause ("瑞幸拿铁 18.5" / "2号线地铁 4")
             val chosen = bareMatches.last()

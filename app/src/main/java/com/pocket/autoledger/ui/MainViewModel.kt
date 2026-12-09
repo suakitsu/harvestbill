@@ -514,7 +514,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     strictPaymentContext = false
                 )
                 var usedAiRescue = false
-                if (candidate == null && lines.isNotEmpty()) {
+                val explicitlyRejected = candidate == null && UniversalOcrBillParser.isExplicitlyRejected(lines)
+                if (candidate == null && !explicitlyRejected && lines.isNotEmpty()) {
                     val s = settingsStore.current()
                     if (s.aiEnabled && s.aiApiKey.isNotBlank()) {
                         postToast("本地规则未命中，正在使用脱敏 AI 语义识图兜底…")

@@ -130,7 +130,7 @@ internal object ParserUtils {
         }
         tryParseSplitIntegerDecimal(lines, startIdx)?.let { return it }
         extractAmountCentsFromLine(cur)?.let { return it to startIdx }
-        if (cur.all { it.isDigit() || it == ',' } && cur.isNotEmpty() && cur.length <= 7) {
+        if (cur.all { it.isDigit() || it == ',' } && cur.isNotEmpty() && cur.count { it.isDigit() } in 1..12) {
             parsePlainDecimal(cur)?.let { return it to startIdx }
         }
         return null
@@ -157,7 +157,8 @@ internal object ParserUtils {
 
     private fun tryParseSplitIntegerDecimal(lines: List<String>, idx: Int): Pair<Long, Int>? {
         val cur = lines[idx].trim()
-        if (cur.isEmpty() || !cur.all { it.isDigit() || it == ',' } || cur.length > 9) return null
+        val digitCount = cur.count { it.isDigit() }
+        if (cur.isEmpty() || !cur.all { it.isDigit() || it == ',' } || digitCount !in 1..12) return null
         val next = lines.getOrNull(idx + 1)?.trim().orEmpty()
         if (next.startsWith(".") && next.length in 2..3 && next.drop(1).all { it.isDigit() }) {
             parsePlainDecimal(cur + next)?.let { return it to idx }

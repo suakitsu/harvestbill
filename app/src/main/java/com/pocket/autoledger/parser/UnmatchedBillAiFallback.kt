@@ -59,7 +59,7 @@ class UnmatchedBillAiFallback(
         if (hitHardReject || (PROMO_CONDITIONAL_REGEX.containsMatchIn(compact) && !hasExplicitPaid)) {
             return PreFilterResult(false, 0, "命中验证码/营销/未完成支付拦截词", "")
         }
-        if (source == CaptureSource.ACCESSIBILITY &&
+        if ((source == CaptureSource.ACCESSIBILITY || source == CaptureSource.OCR) &&
             PRE_PAYMENT_SCREEN_GUARDS.any { compact.contains(it) }
         ) {
             return PreFilterResult(false, 0, "处于待付款/输密页而非完成页", "")
@@ -168,20 +168,21 @@ class UnmatchedBillAiFallback(
             RegexOption.IGNORE_CASE
         )
 
-        private val PHONE_MASK_REGEX = Regex("""(?<!\d)(1[3-9]\d)[\s-]?\d{4}[\s-]?(\d{4})(?!\d)""")
-        private val LONG_CARD_MASK_REGEX = Regex("""(?<!\d)(?:\d[\s-]?){8,15}(\d{4})(?!\d)""")
+        private val PHONE_MASK_REGEX = Regex("""(?<![\d¥￥])(1[3-9]\d)[\s\-－—]?\d{4}[\s\-－—]?(\d{4})(?![\d.元])""")
+        private val LONG_CARD_MASK_REGEX = Regex("""(?<![\d¥￥])(?:\d[\s\-－—]?){8,15}(\d{4})(?![\d.元])""")
+        private val PROTECTED_CURRENCY_REGEX = Regex("""(?:[¥￥]\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|(?:人民币|RMB|CNY)\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?\s*元)""", RegexOption.IGNORE_CASE)
         private val CARD_TAIL_STRIP_REGEX = Regex("""(?:尾号|卡号后四位|末四位|[（(])\s*[0-9]{4}\s*[)）]?""")
         private val ORDER_TOKEN_STRIP_REGEX = Regex("""(?:订单号|订单编号|交易单号|交易号|商户单号|支付单号|流水号|单号|户号)\s*[:：#]?\s*[A-Za-z0-9_-]{4,64}""")
         private val REFUND_AMOUNT_REGEX = Regex(
-            """(?:本次退款|退款金额|已原路退回|已退回|退回金额|到账金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])|(?:[¥￥]\s*)?(?<![0-9.])([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?\s*已(?:原路)?退回""",
+            """(?:本次退款|退款金额|已原路退回|已退回|退回金额|到账金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.*])|(?:[¥￥]\s*)?(?<![0-9.*])([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?\s*已(?:原路)?退回""",
             RegexOption.IGNORE_CASE
         )
         private val EXPLICIT_PAID_AMOUNT_REGEX = Regex(
-            """(?:实际支付|实际扣款|实付金额|实付款|实付|已支付|已付款|支付金额|扣款金额|到账金额|退款金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
+            """(?:实际支付|实际扣款|实付合计|实付金额|实付款|实付|实收微信|实收支付宝|实收现金|实收金额|实收|已支付|已付款|支付金额|扣款金额|到账金额|退款金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.*])""",
             RegexOption.IGNORE_CASE
         )
         private val MONETARY_CANDIDATE_REGEX = Regex(
-            """(?:[¥￥]\s*|人民币\s*|RMB\s*|CNY\s*|(?:实付金额|实付款|实付|实际支付|实际扣款|已支付|支付|付款|支出|消费|扣款|扣除|入账|收入|退款|到账金额|金额)[:：为]?\s*[¥￥]?\s*)([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])|(?<![0-9.])([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""",
+            """(?:[¥￥]\s*|人民币\s*|RMB\s*|CNY\s*|(?:实付合计|实付金额|实付款|实付|实收微信|实收支付宝|实收现金|实收金额|实收|合计应收|应付合计|总计|合计|实际支付|实际扣款|已支付|支付|付款|支出|消费|扣款|扣除|入账|收入|退款|到账金额|金额)[:：为]?\s*[¥￥]?\s*)([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.*])|(?<![0-9.*])([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""",
             RegexOption.IGNORE_CASE
         )
 
@@ -230,12 +231,22 @@ class UnmatchedBillAiFallback(
         }
 
         fun sanitizeForAi(text: String): String {
-            return text
+            // Temporarily protect explicit currency amounts (e.g. ¥13812345678.90 / 999999999999.99元) from phone/card masking,
+            // normalize fullwidth dashes (－) so fullwidth phone numbers like 138－1234－5678 are reliably masked!
+            val protected = mutableListOf<String>()
+            val placeholdered = PROTECTED_CURRENCY_REGEX.replace(text) { m ->
+                val idx = protected.size
+                protected += m.value
+                "__AMT_${idx}__"
+            }
+            var masked = placeholdered
+                .replace(ORDER_TOKEN_STRIP_REGEX, "单号已脱敏")
                 .replace(PHONE_MASK_REGEX, "$1****$2")
                 .replace(LONG_CARD_MASK_REGEX, "****$1")
-                .replace(ORDER_TOKEN_STRIP_REGEX, "单号已脱敏")
-                .take(MAX_AI_TEXT_CHARS)
-                .trim()
+            for (i in protected.indices) {
+                masked = masked.replace("__AMT_${i}__", protected[i])
+            }
+            return masked.take(MAX_AI_TEXT_CHARS).trim()
         }
 
         /**

@@ -267,6 +267,9 @@ class OfflineOcrEngine {
      * (and for dark-mode, luminance-inverted) copy so ML Kit reads light-on-dark small digits reliably.
      */
     private fun buildEnhancedCopyIfNeeded(src: Bitmap): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && src.config == Bitmap.Config.HARDWARE) {
+            return null
+        }
         val w = src.width
         val h = src.height
         if (w < 32 || h < 32) return null
@@ -349,7 +352,7 @@ class OfflineOcrEngine {
         private const val MAX_READABLE_WIDTH = 1440
         private const val TARGET_MIN_WIDTH = 1080
         private const val TALL_ASPECT_RATIO = 2.6f
-        private const val MAX_TILES = 4
+        private const val MAX_TILES = 12
 
         private val CURRENCY_OR_SIGN_TOKEN = Regex("""^[+-]?[¥￥]?$""")
         private val DECIMAL_FRAGMENT_TOKEN = Regex("""^(?:\.[0-9]{1,2}|[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|元)$""")
@@ -410,20 +413,28 @@ class OfflineOcrEngine {
                 // Merge fragments along the visual row
                 val merged = StringBuilder()
                 var prevText = ""
+                var prevRight = 0
+                var prevHeight = 24
                 for (item in row.items) {
                     val cur = item.text.trim()
                     if (cur.isEmpty()) continue
                     if (merged.isEmpty()) {
                         merged.append(cur)
                     } else {
-                        val glueWithoutSpace = CURRENCY_OR_SIGN_TOKEN.matches(prevText) ||
-                            cur.startsWith(".") ||
-                            cur == "元" ||
-                            (prevText.endsWith("¥") || prevText.endsWith("￥")) && DECIMAL_FRAGMENT_TOKEN.matches(cur)
+                        val gapPx = item.left - prevRight
+                        val maxGlueGap = max(prevHeight, item.height) * 1.6f
+                        val glueWithoutSpace = gapPx <= maxGlueGap && (
+                            CURRENCY_OR_SIGN_TOKEN.matches(prevText) ||
+                                cur.startsWith(".") ||
+                                cur == "元" ||
+                                (prevText.endsWith("¥") || prevText.endsWith("￥")) && DECIMAL_FRAGMENT_TOKEN.matches(cur)
+                            )
                         if (!glueWithoutSpace) merged.append(' ')
                         merged.append(cur)
                     }
                     prevText = cur
+                    prevRight = item.right
+                    prevHeight = item.height
                 }
                 val rowText = merged.toString().trim()
                 if (rowText.isNotEmpty()) result += rowText
