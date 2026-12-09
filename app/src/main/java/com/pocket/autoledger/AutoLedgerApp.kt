@@ -20,51 +20,78 @@ import kotlinx.coroutines.launch
 
 class AutoLedgerApp : Application() {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, error ->
+        android.util.Log.e("AutoLedgerApp", "后台初始化未完成", error)
+    }
 
-    lateinit var database: AutoLedgerDatabase
-        private set
-    lateinit var settingsStore: SettingsStore
-        private set
-    lateinit var repository: LedgerRepository
-        private set
-    lateinit var farmEngine: FarmEngine
-        private set
-    lateinit var ocrEngine: OfflineOcrEngine
-        private set
-    lateinit var aiClient: AiCategoryClient
-        private set
-    lateinit var classifier: BillClassifier
-        private set
-    lateinit var coordinator: BillCaptureCoordinator
-        private set
-    lateinit var debugOverlayManager: DebugDumpOverlayManager
-        private set
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+
+    val database: AutoLedgerDatabase by lazy { AutoLedgerDatabase.getInstance(this) }
+    val settingsStore: SettingsStore by lazy { SettingsStore(this) }
+    val farmEngine: FarmEngine by lazy { FarmEngine(database) }
+    val repository: LedgerRepository by lazy {
+        LedgerRepository(database).also { it.changeListener = farmEngine }
+    }
+    val ocrEngine: OfflineOcrEngine by lazy { OfflineOcrEngine() }
+    val aiClient: AiCategoryClient by lazy { AiCategoryClient() }
+    val classifier: BillClassifier by lazy { BillClassifier(repository, aiClient) }
+    val coordinator: BillCaptureCoordinator by lazy {
+        BillCaptureCoordinator(this, repository, settingsStore, classifier, aiClient)
+    }
+    val debugOverlayManager: DebugDumpOverlayManager by lazy { DebugDumpOverlayManager(this) }
+
+    private inline fun <T : Any> startupStep(name: String, action: () -> T): T? =
+        try {
+            action()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            android.util.Log.e("AutoLedgerApp", "$name 初始化失败", e)
+            null
+        }
 
     override fun onCreate() {
         super.onCreate()
-        NotificationHelper.ensureChannels(this)
+        val channelsReady = startupStep("通知渠道") {
+            NotificationHelper.ensureChannels(this)
+            true
+        } == true
+        val rulesReady = startupStep("动态规则") {
+            DynamicRuleEngine.initialize(this)
+            true
+        } == true
 
-        database = AutoLedgerDatabase.getInstance(this)
-        settingsStore = SettingsStore(this)
-        repository = LedgerRepository(database)
-        farmEngine = FarmEngine(database)
-        repository.changeListener = farmEngine
-        ocrEngine = OfflineOcrEngine()
-        aiClient = AiCategoryClient()
-        classifier = BillClassifier(repository, aiClient)
-        DynamicRuleEngine.initialize(this)
-        coordinator = BillCaptureCoordinator(this, repository, settingsStore, classifier, aiClient)
-        debugOverlayManager = DebugDumpOverlayManager(this)
+        val captureReady = rulesReady && startupStep("采集协调器") {
+            coordinator
+            true
+        } == true
+        val overlay = startupStep("调试悬浮层") { debugOverlayManager }
 
         appScope.launch {
-            repository.ensureInitialized()
-            val settings = settingsStore.current()
-            if (settings.keepAliveNotification && settings.autoLedgerEnabled) {
-                KeepAliveForegroundService.syncState(this@AutoLedgerApp, true)
+            val dbReady = startupStep("数据库") {
+                repository.ensureInitialized()
+                true
+            } == true
+
+            val settings = startupStep("设置存储") {
+                settingsStore.current()
+            } ?: return@launch
+
+            if (dbReady && captureReady && channelsReady &&
+                settings.keepAliveNotification && settings.autoLedgerEnabled
+            ) {
+                startupStep("保活服务") {
+                    KeepAliveForegroundService.syncState(this@AutoLedgerApp, true)
+                    Unit
+                }
             }
-            if (settings.debugDumpOverlayEnabled) {
-                debugOverlayManager.setVisible(true)
+            if (settings.debugDumpOverlayEnabled && overlay != null) {
+                kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                    startupStep("显示调试悬浮层") {
+                        overlay.setVisible(true)
+                        Unit
+                    }
+                }
             }
         }
     }

@@ -72,7 +72,9 @@ class ConfirmOverlayManager(private val context: Context) {
             userChangedCategory: Boolean
         ) -> Unit,
         val onIgnore: () -> Unit
-    )
+    ) {
+        val committed = java.util.concurrent.atomic.AtomicBoolean(false)
+    }
 
     private val pendingLock = Any()
     private var activeRequest: OverlayRequest? = null
@@ -148,7 +150,7 @@ class ConfirmOverlayManager(private val context: Context) {
         val request = OverlayRequest(
             candidate = candidate,
             initialClassification = initialClassification,
-            allCategories = allCategories,
+            allCategories = allCategories.toList(),
             countdownSeconds = countdownSeconds,
             onConfirm = onConfirm,
             onIgnore = onIgnore
@@ -224,9 +226,29 @@ class ConfirmOverlayManager(private val context: Context) {
         }
     }
 
+    private fun notifyNotSaved() {
+        mainHandler.post {
+            android.widget.Toast.makeText(
+                context.applicationContext,
+                "确认窗不可用，本笔账单未入账，请手动记账",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
     private fun fallbackAutoConfirm(req: OverlayRequest) {
+        if (!req.committed.compareAndSet(false, true)) return
+        if (req.countdownSeconds <= 0) {
+            notifyNotSaved()
+            return
+        }
         val cats = req.allCategories.filter { it.type == req.candidate.type.name }
-        val fallbackCat = cats.firstOrNull { it.id == req.initialClassification.categoryId } ?: cats.lastOrNull() ?: return
+        val fallbackCat = cats.firstOrNull { it.id == req.initialClassification.categoryId }
+            ?: cats.lastOrNull()
+            ?: run {
+                notifyNotSaved()
+                return
+            }
         req.onConfirm(
             req.candidate.type,
             fallbackCat,
@@ -270,6 +292,7 @@ class ConfirmOverlayManager(private val context: Context) {
                     synchronized(pendingLock) {
                         if (activeRequest === request) activeRequest = null
                     }
+                    notifyNotSaved()
                     return false
                 }
 
@@ -280,7 +303,7 @@ class ConfirmOverlayManager(private val context: Context) {
             var touchSuspended = false
             var activeDeadlineUptime = 0L
             var remainingMsOnTouch = 0L
-            var actionCommitted = false
+            val actionCommitted = request.committed
 
             // Responsive overlay width (live WindowMetrics on API 30+ foldables/tablets, capped at 460dp centered)
             val screenWidthPx = resolveCurrentDisplayWidthPx()
@@ -293,6 +316,7 @@ class ConfirmOverlayManager(private val context: Context) {
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_SECURE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.TRANSLUCENT
@@ -302,7 +326,17 @@ class ConfirmOverlayManager(private val context: Context) {
                 softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
             }
 
-            val wrapper = FrameLayout(context).apply {
+            var onRootDown: (() -> Unit)? = null
+            val wrapper = object : FrameLayout(context) {
+                override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                    if (ev.actionMasked == MotionEvent.ACTION_DOWN &&
+                        currentWrapper === this && !isDismissing && !actionCommitted.get()
+                    ) {
+                        onRootDown?.invoke()
+                    }
+                    return super.dispatchTouchEvent(ev)
+                }
+            }.apply {
                 clipToPadding = false
                 clipChildren = false
                 setPadding(dp(14), dp(8), dp(14), dp(20))
@@ -390,14 +424,14 @@ class ConfirmOverlayManager(private val context: Context) {
             }
 
             fun pauseCountdown() {
-                if (countdownPaused) return
+                if (countdownSeconds <= 0 || countdownPaused) return
                 countdownPaused = true
                 touchSuspended = false
                 cancelTimers()
                 countdownLabel.text = "已暂停自动入账"
                 progressFill.animate().alpha(0.35f).setDuration(150L).start()
             }
-
+            onRootDown = { pauseCountdown() }
             // 2. Silky Gliding Segmented Type Switcher (支出 / 收入 / 其他)
             fun colorForType(t: TransactionType): Int = when (t) {
                 TransactionType.INCOME -> Color.parseColor("#059669")
@@ -518,7 +552,7 @@ class ConfirmOverlayManager(private val context: Context) {
                 chipRow.removeAllViews()
                 val cats = categoriesFor(selectedType)
                 if (cats.none { it.id == selectedCategory.id }) {
-                    selectedCategory = cats.first()
+                    selectedCategory = cats.firstOrNull() ?: return
                 }
                 val chipBindings = mutableListOf<Pair<CategoryEntity, TextView>>()
                 fun highlight() {
@@ -627,7 +661,10 @@ class ConfirmOverlayManager(private val context: Context) {
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         1f
                     )
+                    isEnabled = categoriesFor(t).isNotEmpty()
+                    alpha = if (isEnabled) 1f else 0.4f
                     setOnClickListener {
+                        if (categoriesFor(t).isEmpty()) return@setOnClickListener
                         pauseCountdown()
                         if (selectedType != t) {
                             selectedType = t
@@ -719,7 +756,7 @@ class ConfirmOverlayManager(private val context: Context) {
             )
 
             fun commitConfirm(fromCountdown: Boolean = false) {
-                if (actionCommitted || isDismissing || activeRequest !== request || currentWrapper !== wrapper) return
+                if (actionCommitted.get() || isDismissing || activeRequest !== request || currentWrapper !== wrapper) return
                 val rawAmt = amountInput.text?.toString().orEmpty()
                 val parsedCents = MoneyFormat.parseYuanToCents(rawAmt)
                 if (parsedCents == null || parsedCents <= 0L) {
@@ -733,7 +770,7 @@ class ConfirmOverlayManager(private val context: Context) {
                     }
                 }
                 val finalCents = parsedCents?.takeIf { it > 0L } ?: candidate.amountCents
-                actionCommitted = true
+                if (!actionCommitted.compareAndSet(false, true)) return
                 val finalMerchant = merchantInput.text?.toString()?.trim().orEmpty()
                     .ifBlank { candidate.merchant.ifBlank { candidate.channel.label } }
                 val note = noteInput.text?.toString()?.trim().orEmpty()
@@ -753,8 +790,8 @@ class ConfirmOverlayManager(private val context: Context) {
             }
 
             fun commitIgnore() {
-                if (actionCommitted || isDismissing || activeRequest !== request || currentWrapper !== wrapper) return
-                actionCommitted = true
+                if (actionCommitted.get() || isDismissing || activeRequest !== request || currentWrapper !== wrapper) return
+                if (!actionCommitted.compareAndSet(false, true)) return
                 try {
                     onIgnore()
                 } finally {
@@ -763,7 +800,7 @@ class ConfirmOverlayManager(private val context: Context) {
             }
 
             fun startOrResumeCountdown(durationMs: Long) {
-                if (durationMs <= 0L || countdownPaused || isDismissing || actionCommitted || currentWrapper !== wrapper) return
+                if (durationMs <= 0L || countdownPaused || isDismissing || actionCommitted.get() || currentWrapper !== wrapper) return
                 cancelTimers()
                 val totalMs = (countdownSeconds * 1000L).coerceAtLeast(1L)
                 val startScale = (durationMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
@@ -771,7 +808,7 @@ class ConfirmOverlayManager(private val context: Context) {
                 activeDeadlineUptime = deadlineUptime
 
                 progressFill.post {
-                    if (currentWrapper !== wrapper || countdownPaused || touchSuspended || isDismissing || actionCommitted) return@post
+                    if (currentWrapper !== wrapper || countdownPaused || touchSuspended || isDismissing || actionCommitted.get()) return@post
                     progressFill.pivotX = 0f
                     progressFill.scaleX = startScale
                     progressAnimator = ObjectAnimator.ofFloat(progressFill, View.SCALE_X, startScale, 0f).apply {
@@ -783,7 +820,7 @@ class ConfirmOverlayManager(private val context: Context) {
 
                 // Absolute uptime deadline guarantees exact expiration even under busy Main thread or Robolectric looper jumps
                 val deadlineCommit = Runnable {
-                    if (!countdownPaused && !touchSuspended && !isDismissing && !actionCommitted && currentWrapper === wrapper) {
+                    if (!countdownPaused && !touchSuspended && !isDismissing && !actionCommitted.get() && currentWrapper === wrapper) {
                         commitConfirm(fromCountdown = true)
                     }
                 }
@@ -792,7 +829,7 @@ class ConfirmOverlayManager(private val context: Context) {
 
                 val tick = object : Runnable {
                     override fun run() {
-                        if (countdownPaused || touchSuspended || isDismissing || actionCommitted || currentWrapper !== wrapper) return
+                        if (countdownPaused || touchSuspended || isDismissing || actionCommitted.get() || currentWrapper !== wrapper) return
                         val remainingMs = deadlineUptime - SystemClock.uptimeMillis()
                         if (remainingMs <= 0L) {
                             commitConfirm(fromCountdown = true)
@@ -810,14 +847,14 @@ class ConfirmOverlayManager(private val context: Context) {
             }
 
             fun suspendCountdownForTouch() {
-                if (countdownSeconds <= 0 || countdownPaused || touchSuspended || actionCommitted) return
+                if (countdownSeconds <= 0 || countdownPaused || touchSuspended || actionCommitted.get()) return
                 touchSuspended = true
                 remainingMsOnTouch = (activeDeadlineUptime - SystemClock.uptimeMillis()).coerceAtLeast(800L)
                 cancelTimers()
             }
 
             fun resumeCountdownAfterTouch() {
-                if (!touchSuspended || countdownPaused || actionCommitted || isDismissing || currentWrapper !== wrapper) return
+                if (!touchSuspended || countdownPaused || actionCommitted.get() || isDismissing || currentWrapper !== wrapper) return
                 touchSuspended = false
                 startOrResumeCountdown(remainingMsOnTouch)
             }
@@ -901,7 +938,7 @@ class ConfirmOverlayManager(private val context: Context) {
             var velocityTracker: VelocityTracker? = null
 
             fun createSwipeListener(consumeDown: Boolean): View.OnTouchListener = View.OnTouchListener { _, event ->
-                if (isDismissing || actionCommitted) return@OnTouchListener false
+                if (isDismissing || actionCommitted.get()) return@OnTouchListener false
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         if (!consumeDown) return@OnTouchListener false
@@ -966,7 +1003,21 @@ class ConfirmOverlayManager(private val context: Context) {
                 override fun onViewDetachedFromWindow(v: View) {
                     velocityTracker?.recycle()
                     velocityTracker = null
-                }
+                        onRootDown = null
+                        // 主动退场由 finishRemoval 负责；旧窗口迟到的 detach 不碰新窗口。
+                        if (currentWrapper !== wrapper || isDismissing) return
+                        val wasPending = request.committed.compareAndSet(false, true)
+                        cancelTimers()
+                        currentWrapper = null
+                        currentContainer = null
+                        currentBadgeUpdater = null
+                        activeFingerprint = null
+                        synchronized(pendingLock) {
+                            if (activeRequest === request) activeRequest = null
+                        }
+                        scheduleDrainOnMain()
+                        if (wasPending) notifyNotSaved()
+                    }
             })
 
             grabberHolder.setOnTouchListener(createSwipeListener(consumeDown = true))
@@ -1011,7 +1062,7 @@ class ConfirmOverlayManager(private val context: Context) {
 
             // Start fluid RenderThread entrance animation on first frame (guarded against committed/dismissing state)
             container.post {
-                if (currentWrapper !== wrapper || isDismissing || actionCommitted) return@post
+                if (currentWrapper !== wrapper || isDismissing || actionCommitted.get()) return@post
                 container.animate()
                     .translationY(0f)
                     .alpha(1f)

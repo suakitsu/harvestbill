@@ -129,7 +129,7 @@ object AssistantPayloadCodec {
             val bills = mutableListOf<AssistantBillDraft>()
             root.optJSONArray("bills")?.let { arr ->
                 for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { bills += decodeDraft(it) }
+                    arr.optJSONObject(i)?.let { decodeDraft(it) }?.let { bills += it }
                 }
             }
             val actions = mutableListOf<AssistantActionCard>()
@@ -154,9 +154,11 @@ object AssistantPayloadCodec {
                     val addBills = mutableListOf<AssistantBillDraft>()
                     obj.optJSONArray("billsToAdd")?.let { ba ->
                         for (j in 0 until ba.length()) {
-                            ba.optJSONObject(j)?.let { addBills += decodeDraft(it) }
+                            ba.optJSONObject(j)?.let { decodeDraft(it) }?.let { addBills += it }
                         }
                     }
+                    if (kind == StewardActionKind.ADD_BILLS &&
+                        (addBills.isEmpty() || addBills.size != obj.optJSONArray("billsToAdd")?.length())) continue
                     val efObj = obj.optJSONObject("exportedFile")
                     val exportedFile = efObj?.let {
                         GeneratedExportFile(
@@ -212,18 +214,23 @@ object AssistantPayloadCodec {
         .put("saved", d.saved)
         .put("dismissed", d.dismissed)
 
-    private fun decodeDraft(o: JSONObject): AssistantBillDraft = AssistantBillDraft(
+    private fun decodeDraft(o: JSONObject): AssistantBillDraft? {
+        val cents = o.opt("amountCents")?.toString()?.toLongOrNull() ?: return null
+        val time = o.opt("timestamp")?.toString()?.toLongOrNull() ?: return null
+        if (cents !in 1L..com.pocket.autoledger.data.model.MoneyFormat.MAX_AMOUNT_CENTS) return null
+        return AssistantBillDraft(
         id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
-        amountCents = o.optLong("amountCents"),
+        amountCents = cents,
         type = TransactionType.fromName(o.optString("type")),
         categoryId = o.optLong("categoryId"),
         categoryName = o.optString("categoryName"),
         merchant = o.optString("merchant"),
         channel = PaymentChannel.fromName(o.optString("channel")),
         note = o.optString("note"),
-        timestamp = o.optLong("timestamp"),
+        timestamp = time,
         captureSource = CaptureSource.fromName(o.optString("captureSource")),
         saved = o.optBoolean("saved", false),
         dismissed = o.optBoolean("dismissed", false)
     )
+    }
 }

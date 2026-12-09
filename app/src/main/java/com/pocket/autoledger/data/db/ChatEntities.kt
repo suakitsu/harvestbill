@@ -66,7 +66,7 @@ interface AiChatDao {
     @Query("SELECT * FROM ai_chat_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
     suspend fun getMessagesForSession(sessionId: String): List<AiChatMessageEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @androidx.room.Upsert
     suspend fun upsertSession(session: AiChatSessionEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)

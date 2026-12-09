@@ -26,17 +26,16 @@ class PaymentNotificationService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn == null) return
-        val pkg = sbn.packageName.orEmpty()
-        if (pkg == packageName) return
+        val posted = sbn ?: return
+        val pkg = posted.packageName.orEmpty()
+        if (pkg.isEmpty() || pkg == packageName) return
+        val app = applicationContext as? AutoLedgerApp ?: return
+        if (!app.coordinator.allowsNotification(pkg)) return
 
-        val extras = sbn.notification?.extras ?: return
+        val extras = posted.notification?.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
-
-        val app = applicationContext as? AutoLedgerApp ?: return
-        // Explicitly rejected non-transaction notifications (OTPs, promos, failed/pre-auth/refund-pending) stop here — never fall through to AI!
         if (NotificationBillParser.isExplicitlyRejected(title, text, bigText)) return
 
         val candidate = DynamicRuleEngine.matchNotification(
@@ -53,19 +52,28 @@ class PaymentNotificationService : NotificationListenerService() {
 
         if (candidate != null) {
             app.coordinator.onCandidateCaptured(candidate, pkg)
-        } else {
-            val rawBody = listOf(title, bigText.ifBlank { text })
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .joinToString(" ")
-            if (rawBody.length >= 6) {
-                app.coordinator.onUnmatchedTextCandidate(
-                    source = CaptureSource.NOTIFICATION,
-                    sourcePackage = pkg,
-                    rawText = rawBody,
-                    notificationTitle = title
-                )
-            }
+            return
+        }
+
+        val knownAiPkg = pkg == com.pocket.autoledger.parser.WeChatScreenParser.PACKAGE_NAME ||
+            pkg == com.pocket.autoledger.parser.AlipayScreenParser.PACKAGE_NAME ||
+            com.pocket.autoledger.parser.QQScreenParser.isSupportedPackage(pkg) ||
+            com.pocket.autoledger.parser.EcommerceScreenParser.isSupportedPackage(pkg) ||
+            DynamicRuleEngine.allNotificationRulePackages().contains(pkg) ||
+            NotificationBillParser.isKnownBankOrSmsPackage(pkg)
+        if (!knownAiPkg) return
+
+        val rawBody = listOf(title, bigText.ifBlank { text })
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        if (rawBody.length >= 6) {
+            app.coordinator.onUnmatchedTextCandidate(
+                source = CaptureSource.NOTIFICATION,
+                sourcePackage = pkg,
+                rawText = rawBody,
+                notificationTitle = title
+            )
         }
     }
 

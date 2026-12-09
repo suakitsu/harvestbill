@@ -59,9 +59,14 @@ interface TransactionDao {
 
     @Query(
         """
-        SELECT * FROM transactions
-        WHERE (merchant LIKE '%' || :query || '%' OR categoryName LIKE '%' || :query || '%' OR note LIKE '%' || :query || '%')
-        ORDER BY isPinned DESC, timestamp DESC, id DESC
+        SELECT t.* FROM transactions AS t
+        CROSS JOIN (
+            SELECT '%' || replace(replace(replace(:query, '\', '\\'), '%', '\%'), '_', '\_') || '%' AS pattern
+        ) AS q
+        WHERE t.merchant LIKE q.pattern ESCAPE '\'
+           OR t.categoryName LIKE q.pattern ESCAPE '\'
+           OR t.note LIKE q.pattern ESCAPE '\'
+        ORDER BY t.isPinned DESC, t.timestamp DESC, t.id DESC
         LIMIT 200
         """
     )
@@ -144,8 +149,30 @@ interface TransactionDao {
     )
     fun observeAllCategoryTotals(startMs: Long, endMs: Long): Flow<List<CategoryTotal>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(transaction: TransactionEntity): Long
+
+    @Query(
+        """
+        UPDATE transactions
+        SET merchant = COALESCE(:merchant, merchant),
+            paymentMethod = COALESCE(:paymentMethod, paymentMethod),
+            paymentChannel = COALESCE(:paymentChannel, paymentChannel),
+            categoryId = COALESCE(:categoryId, categoryId),
+            categoryName = COALESCE(:categoryName, categoryName),
+            rawSummary = COALESCE(:rawSummary, rawSummary)
+        WHERE id = :id
+        """
+    )
+    suspend fun mergeTransactionMetadata(
+        id: Long,
+        merchant: String?,
+        paymentMethod: String?,
+        paymentChannel: String?,
+        categoryId: Long?,
+        categoryName: String?,
+        rawSummary: String?
+    ): Int
 
     @Update
     suspend fun update(transaction: TransactionEntity)
@@ -179,6 +206,25 @@ interface MerchantRuleDao {
 
     @Query("UPDATE merchant_rules SET hitCount = hitCount + 1, updatedAt = :now WHERE id = :ruleId")
     suspend fun incrementHit(ruleId: Long, now: Long = System.currentTimeMillis())
+
+    @Query(
+        """
+        SELECT EXISTS(
+            SELECT 1 FROM merchant_rules
+            WHERE source = :userSource
+              AND (
+                  (id = :id AND :id != 0)
+                  OR (transactionType = :type AND keyword = :keyword COLLATE NOCASE)
+              )
+        )
+        """
+    )
+    suspend fun hasProtectedUserRule(
+        id: Long,
+        type: String,
+        keyword: String,
+        userSource: String
+    ): Boolean
 
     @Delete
     suspend fun delete(rule: MerchantRuleEntity)

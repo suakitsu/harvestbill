@@ -1,13 +1,9 @@
 package com.pocket.autoledger
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.view.View
-import android.view.ViewGroup
-import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -143,37 +139,14 @@ class MainActivity : ComponentActivity() {
                 AutoLedgerRoot(viewModel = viewModel, farmViewModel = farmViewModel)
             }
         }
-        syncOwnWindowAccessibilityImportance()
     }
 
     override fun onResume() {
         super.onResume()
-        syncOwnWindowAccessibilityImportance()
         viewModel.refreshPermissions()
         farmViewModel.refreshBudgets()
     }
 
-    /**
-     * When our own AutoLedgerAccessibilityService is running (without a screen reader / TalkBack),
-     * suppress unnecessary Accessibility traversal & IPC events on HarvestBill's own MainActivity
-     * so Jetpack Compose animations and scrolling remain silky 120fps.
-     */
-    private fun syncOwnWindowAccessibilityImportance() {
-        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-        val talkBackActive = am?.isTouchExplorationEnabled == true
-        val mode = if (talkBackActive) {
-            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-        } else {
-            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        }
-        window.decorView.importantForAccessibility = mode
-        findViewById<ViewGroup>(android.R.id.content)?.let { content ->
-            content.importantForAccessibility = mode
-            for (i in 0 until content.childCount) {
-                content.getChildAt(i)?.importantForAccessibility = mode
-            }
-        }
-    }
 }
 
 private data class NavTab(val title: String, val icon: ImageVector, val tabIndex: Int)
@@ -444,6 +417,7 @@ private fun AutoLedgerRoot(
                 captureSource = draft.captureSource.name
             )
         }
+        androidx.compose.runtime.key(draft.id) {
         QuickRecordSheet(
             initialTx = draftAsTx,
             categories = categories,
@@ -451,7 +425,7 @@ private fun AutoLedgerRoot(
                 editingAssistantDraft = null
                 showVoiceAiSheet = true
             },
-            onSave = { amountCents, type, cat, merchant, channel, _, note, ts ->
+            onSave = { amountCents, type, cat, merchant, channel, method, note, ts ->
                 viewModel.saveEditedAssistantDraft(
                     messageId = messageId,
                     draftId = draft.id,
@@ -461,13 +435,15 @@ private fun AutoLedgerRoot(
                     merchant = merchant,
                     channel = channel,
                     note = note,
-                    timestamp = ts
+                    timestamp = ts,
+                    paymentMethod = method
                 )
                 editingAssistantDraft = null
                 showVoiceAiSheet = true
             },
             onDelete = null
         )
+        }
     }
 }
 

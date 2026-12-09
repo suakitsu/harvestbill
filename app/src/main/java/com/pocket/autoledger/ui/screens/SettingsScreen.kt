@@ -45,7 +45,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,6 +77,7 @@ import com.pocket.autoledger.ui.theme.IncomeGreen
 import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,14 +87,16 @@ import java.util.Locale
 fun SettingsScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val settings by viewModel.settings.collectAsState()
-    val categories by viewModel.categories.collectAsState()
-    val rules by viewModel.rules.collectAsState()
-    val fetchedModels by viewModel.fetchedModels.collectAsState()
-    val isFetchingModels by viewModel.isFetchingModels.collectAsState()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val rules by viewModel.rules.collectAsStateWithLifecycle()
+    val fetchedModels by viewModel.fetchedModels.collectAsStateWithLifecycle()
+    val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
 
     var useCustomProvider by remember(settings.aiUseCustomProvider) { mutableStateOf(settings.aiUseCustomProvider) }
-    var baseUrl by remember(settings.aiBaseUrl) { mutableStateOf(settings.aiBaseUrl) }
+    var baseUrl by remember(settings.aiBaseUrl, settings.aiUseCustomProvider) {
+        mutableStateOf(if (settings.aiUseCustomProvider) settings.aiBaseUrl else AiCategoryClient.DEEPSEEK_BASE_URL)
+    }
     var apiKey by remember(settings.aiApiKey) { mutableStateOf(settings.aiApiKey) }
     var modelName by remember(settings.aiModel) { mutableStateOf(settings.aiModel) }
 
@@ -102,57 +105,62 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var showAddRuleDialog by remember { mutableStateOf(false) }
     var showRulesDialog by remember { mutableStateOf(false) }
 
-    val csvExporter = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/csv")
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                runCatching {
-                    val csv = viewModel.exportCsv()
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(csv.toByteArray(Charsets.UTF_8))
-                    }
-                }.onSuccess {
-                    viewModel.postToast("CSV 账单导出成功")
-                }.onFailure {
-                    viewModel.postToast("导出失败：${it.message}")
-                }
+    fun writeBackup(uri: android.net.Uri, csv: Boolean) {
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val text = if (csv) viewModel.exportCsv() else viewModel.exportJson()
+                val stream = context.contentResolver.openOutputStream(uri)
+                    ?: error("无法打开目标文件")
+                stream.bufferedWriter(Charsets.UTF_8).use { it.write(text) }
+                viewModel.postToast(if (csv) "CSV 账单导出成功" else "JSON 完整备份已保存")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                viewModel.postToast("导出失败：${e.message}")
             }
         }
     }
+
+    val csvExporter = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri -> uri?.let { writeBackup(it, true) } }
 
     val jsonExporter = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                runCatching {
-                    val json = viewModel.exportJson()
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(json.toByteArray(Charsets.UTF_8))
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> uri?.let { writeBackup(it, false) } }
+
+    val jsonImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val text = (context.contentResolver.openInputStream(uri)
+                    ?: error("无法打开备份文件")).use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        require(out.size() + n <= 64 * 1024 * 1024) { "备份超过 64 MB" }
+                        out.write(buf, 0, n)
                     }
-                }.onSuccess {
-                    viewModel.postToast("JSON 完整备份已保存")
-                }.onFailure {
-                    viewModel.postToast("备份失败：${it.message}")
+                    out.toString("UTF-8")
                 }
+                require(text.isNotBlank()) { "备份文件为空" }
+                viewModel.importJson(text)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                viewModel.postToast("读取备份失败：${e.message}")
             }
         }
     }
 
-    val jsonImporter = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                }.onSuccess { text ->
-                    if (!text.isNullOrBlank()) viewModel.importJson(text)
-                }.onFailure {
-                    viewModel.postToast("读取备份文件失败：${it.message}")
-                }
-            }
+    fun changeBaseUrl(value: String) {
+        if (baseUrl != value) {
+            apiKey = ""
+            showModelPickerDialog = false
+            viewModel.clearFetchedModels()
+            baseUrl = value
         }
     }
 
@@ -205,7 +213,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                                 selected = !useCustomProvider,
                                 onClick = {
                                     useCustomProvider = false
-                                    baseUrl = AiCategoryClient.DEEPSEEK_BASE_URL
+                                    changeBaseUrl(AiCategoryClient.DEEPSEEK_BASE_URL)
                                     if (modelName.isBlank() || modelName == "deepseek-flash" || modelName == "deepseek-v4-pro") {
                                         modelName = AiCategoryClient.DEFAULT_MODEL
                                     }
@@ -232,7 +240,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         } else {
                             OutlinedTextField(
                                 value = baseUrl,
-                                onValueChange = { baseUrl = it },
+                                onValueChange = { changeBaseUrl(it) },
                                 label = { Text("自定义 Base URL（OpenAI 兼容）") },
                                 placeholder = { Text("https://你的中转或三方域名/v1") },
                                 singleLine = true,

@@ -78,8 +78,22 @@ class KeepAliveForegroundService : Service() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action == Intent.ACTION_BOOT_COMPLETED) {
-            KeepAliveForegroundService.refreshIfNeeded(context)
+        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        val app = context.applicationContext as? AutoLedgerApp ?: return
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val settings = app.settingsStore.current()
+                if (settings.keepAliveNotification && settings.autoLedgerEnabled) {
+                    KeepAliveForegroundService.syncState(app, true)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("BootReceiver", "恢复守护服务失败：${e.javaClass.simpleName}")
+            } finally {
+                pending.finish()
+            }
         }
     }
 }

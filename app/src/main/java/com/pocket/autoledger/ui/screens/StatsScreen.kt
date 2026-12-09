@@ -42,7 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,7 +62,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pocket.autoledger.data.db.CategoryEntity
-import com.pocket.autoledger.data.db.CategoryTotal
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.ui.BillTypeFilter
@@ -80,26 +79,31 @@ import com.pocket.autoledger.ui.theme.InkSecondary
 import com.pocket.autoledger.ui.theme.TransferSlate
 import java.time.Instant
 import java.time.ZoneId
-
+private data class StatsTotal(
+    val type: String, val categoryId: Long, val categoryName: String,
+    val totalCents: Long, val count: Int
+)
 @Composable
 fun StatsScreen(viewModel: MainViewModel) {
-    val selectedMonth by viewModel.selectedMonth.collectAsState()
-    val statsFilter by viewModel.statsFilter.collectAsState()
-    val summary by viewModel.monthlySummary.collectAsState()
-    val totals by viewModel.categoryTotals.collectAsState()
-    val categories by viewModel.categories.collectAsState()
-    val transactions by viewModel.monthlyTransactions.collectAsState()
-
-    var highlightedCategoryId by remember(selectedMonth, statsFilter) { mutableStateOf<Long?>(null) }
-
+    val snap by viewModel.monthSnapshot.collectAsStateWithLifecycle()
+    val (selectedMonth, transactions, summary) = snap
+    val statsFilter by viewModel.statsFilter.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
+    var highlightedCategoryId by remember(selectedMonth, statsFilter) {
+        mutableStateOf<Pair<String, Long>?>(null)
+    }
     val categoryMap = remember(categories) { categories.associateBy { it.id } }
-    val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
 
     val filteredTransactions = remember(transactions, statsFilter) {
         val targetType = statsFilter.txType?.name
         if (targetType == null) transactions else transactions.filter { it.type == targetType }
     }
-
+val totals = remember(filteredTransactions) {
+    filteredTransactions.groupBy { it.type to it.categoryId }.map { (key, rows) ->
+        StatsTotal(key.first, key.second, rows.first().categoryName, rows.sumOf { it.amountCents }, rows.size)
+    }.sortedByDescending { it.totalCents }
+}
+val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
     val dailyTotals = remember(filteredTransactions, selectedMonth) {
         val daysInMonth = selectedMonth.lengthOfMonth()
         val arr = LongArray(daysInMonth)
@@ -326,7 +330,7 @@ fun StatsScreen(viewModel: MainViewModel) {
                             Text("本月暂无${statsFilter.label}数据", fontSize = 13.sp, color = InkSecondary)
                         }
                     } else {
-                        val focused = totals.firstOrNull { it.categoryId == highlightedCategoryId }
+                        val focused = totals.firstOrNull { (it.type to it.categoryId) == highlightedCategoryId }
                         val centerLabel = focused?.categoryName ?: when (statsFilter) {
                             BillTypeFilter.ALL -> "全部流水"
                             BillTypeFilter.INCOME -> "总收入"
@@ -365,10 +369,10 @@ fun StatsScreen(viewModel: MainViewModel) {
                                 },
                                 label = "donut_center_value"
                             ) { (labelText, centsVal) ->
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Column(modifier = Modifier.width(110.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text(labelText, fontSize = 12.sp, color = InkSecondary)
                                     Spacer(Modifier.height(2.dp))
-                                    Text(
+                                    FitMoney(
                                         text = "¥${MoneyFormat.centsToYuanString(centsVal)}",
                                         fontSize = 20.sp,
                                         fontWeight = FontWeight.Bold,
@@ -436,7 +440,7 @@ fun StatsScreen(viewModel: MainViewModel) {
                     label = "rank_bar_ratio"
                 )
                 val pct = String.format("%.1f%%", ratio * 100f)
-                val isSelected = highlightedCategoryId == item.categoryId
+                val isSelected = highlightedCategoryId == (item.type to item.categoryId)
                 val cardBg by animateColorAsState(
                     targetValue = if (isSelected) GlassPrimarySoft else GlassCardBg,
                     animationSpec = tween(200),
@@ -455,7 +459,7 @@ fun StatsScreen(viewModel: MainViewModel) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .animateItem()
-                        .clickable { highlightedCategoryId = if (isSelected) null else item.categoryId }
+                        .clickable { highlightedCategoryId = if (isSelected) null else (item.type to item.categoryId) }
                 ) {
                     Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
                         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -491,7 +495,7 @@ fun StatsScreen(viewModel: MainViewModel) {
                             }
                             Spacer(Modifier.width(6.dp))
                             Text("${item.count}笔 · $pct", fontSize = 12.sp, color = InkSecondary, modifier = Modifier.weight(1f))
-                            Text(
+                            FitMoney(
                                 text = MoneyFormat.centsToDisplay(item.totalCents, txType),
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 15.sp,
@@ -544,7 +548,7 @@ private fun KpiMiniCard(
         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
             Text(title, fontSize = 11.sp, color = InkSecondary)
             Spacer(Modifier.height(4.dp))
-            Text(
+            FitMoney(
                 text = value,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
@@ -558,10 +562,10 @@ private fun KpiMiniCard(
 
 @Composable
 private fun DonutChart(
-    totals: List<CategoryTotal>,
+    totals: List<StatsTotal>,
     categoryMap: Map<Long, CategoryEntity>,
     grandTotal: Long,
-    highlightedCategoryId: Long?,
+    highlightedCategoryId: Pair<String, Long>?,
     sweepProgress: Float = 1f,
     modifier: Modifier = Modifier
 ) {
@@ -575,7 +579,7 @@ private fun DonutChart(
         totals.forEach { item ->
             val sweep = (item.totalCents.toFloat() / grandTotal.toFloat()) * 360f * sweepProgress
             val baseColor = Color(categoryMap[item.categoryId]?.colorHex ?: 0xFF2563EB)
-            val isHighlighted = highlightedCategoryId == null || highlightedCategoryId == item.categoryId
+            val isHighlighted = highlightedCategoryId == null || highlightedCategoryId == (item.type to item.categoryId)
             drawArc(
                 color = if (isHighlighted) baseColor else baseColor.copy(alpha = 0.22f),
                 startAngle = startAngle,
@@ -584,7 +588,7 @@ private fun DonutChart(
                 topLeft = topLeft,
                 size = arcSize,
                 style = Stroke(
-                    width = if (highlightedCategoryId == item.categoryId) baseStroke + 5.dp.toPx() else baseStroke,
+                    width = if (highlightedCategoryId == (item.type to item.categoryId)) baseStroke + 5.dp.toPx() else baseStroke,
                     cap = StrokeCap.Butt
                 )
             )

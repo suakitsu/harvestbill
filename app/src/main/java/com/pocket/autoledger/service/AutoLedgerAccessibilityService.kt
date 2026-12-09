@@ -46,8 +46,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class AutoLedgerAccessibilityService : AccessibilityService() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val exceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, error ->
+        android.util.Log.e("AutoLedgerA11y", "无障碍后台任务异常：${error.javaClass.simpleName}")
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + exceptionHandler)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val windowGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val ocrCaptureInFlight = AtomicBoolean(false)
 
     @Volatile
     private var cachedSettings: AppSettings = AppSettings()
@@ -168,6 +173,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             lastWindowClassName = cls
             lastWindowPkg = pkg
         }
+        val currentGen = windowGeneration.incrementAndGet()
+        debounceJob?.cancel()
 
         // Fast-exit if package is not enabled in user settings
         val enabledForPkg = when {
@@ -187,33 +194,32 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Bounded adaptive inspection:
-        // - Shot 1 (+380ms): catches instant native payment/transfer/red-packet pages.
-        // - If Shot 1 already sees a clear non-payment page (home/chat), STOP immediately (0 extra wakeups!).
-        // - Only if still in a payment/cashier/bank-clearing window (e.g. 抖省省/Alipay bank-card clearing spinner),
-        //   check again at +1150ms, +1500ms, and +1800ms (~4.8s total) then go 100% idle (0% CPU).
-        debounceJob?.cancel()
+        // Bounded adaptive inspection tied to currentGen so switching windows immediately invalidates stale jobs
         debounceJob = serviceScope.launch {
             delay(380L)
-            when (inspectCurrentWindow(pkg, allowAutoOcr = false)) {
+            if (windowGeneration.get() != currentGen) return@launch
+            when (inspectCurrentWindow(pkg, currentGen, allowAutoOcr = false)) {
                 InspectOutcome.MATCHED, InspectOutcome.DEFINITELY_NON_PAYMENT -> return@launch
                 InspectOutcome.CONTINUE_WAIT -> Unit
             }
 
             delay(1150L)
-            when (inspectCurrentWindow(pkg, allowAutoOcr = false)) {
+            if (windowGeneration.get() != currentGen) return@launch
+            when (inspectCurrentWindow(pkg, currentGen, allowAutoOcr = false)) {
                 InspectOutcome.MATCHED, InspectOutcome.DEFINITELY_NON_PAYMENT -> return@launch
                 InspectOutcome.CONTINUE_WAIT -> Unit
             }
 
             delay(1500L)
-            when (inspectCurrentWindow(pkg, allowAutoOcr = false)) {
+            if (windowGeneration.get() != currentGen) return@launch
+            when (inspectCurrentWindow(pkg, currentGen, allowAutoOcr = false)) {
                 InspectOutcome.MATCHED, InspectOutcome.DEFINITELY_NON_PAYMENT -> return@launch
                 InspectOutcome.CONTINUE_WAIT -> Unit
             }
 
             delay(1800L)
-            inspectCurrentWindow(pkg, allowAutoOcr = true)
+            if (windowGeneration.get() != currentGen) return@launch
+            inspectCurrentWindow(pkg, currentGen, allowAutoOcr = true)
         }
     }
 
@@ -223,7 +229,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         CONTINUE_WAIT
     }
 
-    private suspend fun inspectCurrentWindow(pkg: String, allowAutoOcr: Boolean): InspectOutcome {
+    private suspend fun inspectCurrentWindow(pkg: String, expectedGen: Long, allowAutoOcr: Boolean): InspectOutcome {
+        if (windowGeneration.get() != expectedGen) return InspectOutcome.DEFINITELY_NON_PAYMENT
         val settings = cachedSettings
         if (!settings.autoLedgerEnabled) return InspectOutcome.DEFINITELY_NON_PAYMENT
 
@@ -314,7 +321,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                 triggerOcrScreenCapture(
                     sourcePackageHint = pkg,
                     strictContext = true,
-                    showFeedback = false
+                    showFeedback = false,
+                    expectedWindowGen = expectedGen
                 )
                 return InspectOutcome.MATCHED
             }
@@ -483,7 +491,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         sourcePackageHint: String = "",
         strictContext: Boolean = false,
         showFeedback: Boolean = true,
-        bypassDedup: Boolean = false
+        bypassDedup: Boolean = false,
+        expectedWindowGen: Long? = null
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             if (showFeedback) {
@@ -494,87 +503,122 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             return
         }
 
-        val activePkg = sourcePackageHint.ifBlank { rootInActiveWindow?.packageName?.toString().orEmpty() }
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    val hwBuffer = screenshot.hardwareBuffer
-                    val colorSpace = screenshot.colorSpace
-                    val bufferClosed = AtomicBoolean(false)
-                    fun closeBufferOnce() {
-                        if (bufferClosed.compareAndSet(false, true)) {
-                            runCatching { hwBuffer.close() }
-                        }
-                    }
-                    if (!isRunning || !serviceScope.isActive) {
-                        closeBufferOnce()
-                        return
-                    }
-                    val job = serviceScope.launch {
-                        val swBitmap = try {
-                            val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
-                            try {
-                                wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                            } finally {
-                                wrapped?.recycle()
-                            }
-                        } finally {
-                            closeBufferOnce()
-                        } ?: return@launch
-
-                        try {
-                            val app = applicationContext as? AutoLedgerApp ?: return@launch
-                            val ocrLines = app.ocrEngine.recognizeBitmap(swBitmap)
-                            val candidate = UniversalOcrBillParser.parse(
-                                rawOcrLines = ocrLines,
-                                sourcePackage = activePkg,
-                                strictPaymentContext = strictContext
-                            )
-                            if (candidate != null) {
-                                app.coordinator.onCandidateCaptured(
-                                    candidate = candidate,
-                                    sourcePackage = activePkg.ifBlank { "ocr.screen" },
-                                    bypassEnabledCheck = !strictContext,
-                                    bypassDedup = bypassDedup
-                                )
-                            } else if (showFeedback) {
-                                app.repository.logCapture(
-                                    source = CaptureSource.OCR.name,
-                                    packageName = activePkg.ifBlank { "ocr.screen" },
-                                    status = CaptureStatus.UNMATCHED,
-                                    summary = "OCR 识屏未检测到有效金额 (${ocrLines.size}行)",
-                                    rawText = ocrLines.joinToString("\n")
-                                )
-                                mainHandler.post {
-                                    Toast.makeText(
-                                        this@AutoLedgerAccessibilityService,
-                                        "未识别到有效账单金额，已记录 OCR 文本到日志",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            }
-                        } finally {
-                            if (!swBitmap.isRecycled) swBitmap.recycle()
-                        }
-                    }
-                    job.invokeOnCompletion { closeBufferOnce() }
-                }
-
-                override fun onFailure(errorCode: Int) {
-                    if (showFeedback) {
-                        mainHandler.post {
-                            Toast.makeText(
-                                this@AutoLedgerAccessibilityService,
-                                "截屏失败(错误码 $errorCode)，部分加密页面可使用相册识图",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
+        if (!ocrCaptureInFlight.compareAndSet(false, true)) {
+            if (showFeedback) {
+                mainHandler.post {
+                    Toast.makeText(this, "正在识别中，请稍候", Toast.LENGTH_SHORT).show()
                 }
             }
-        )
+            return
+        }
+
+        val captureGen = expectedWindowGen ?: windowGeneration.get()
+        if (strictContext && windowGeneration.get() != captureGen) {
+            ocrCaptureInFlight.set(false)
+            return
+        }
+        val livePkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+        if (strictContext && sourcePackageHint.isNotBlank() && livePkg.isNotBlank() && livePkg != sourcePackageHint) {
+            ocrCaptureInFlight.set(false)
+            return
+        }
+        val activePkg = if (strictContext && sourcePackageHint.isNotBlank()) {
+            sourcePackageHint
+        } else {
+            livePkg.ifBlank { sourcePackageHint }
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hwBuffer = screenshot.hardwareBuffer
+                        val colorSpace = screenshot.colorSpace
+                        val bufferClosed = AtomicBoolean(false)
+                        fun closeBufferOnce() {
+                            if (bufferClosed.compareAndSet(false, true)) {
+                                runCatching { hwBuffer.close() }
+                            }
+                        }
+                        if (!isRunning || !serviceScope.isActive) {
+                            closeBufferOnce()
+                            ocrCaptureInFlight.set(false)
+                            return
+                        }
+                        val job = serviceScope.launch {
+                            val swBitmap = try {
+                                val wrapped = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
+                                try {
+                                    wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                                } finally {
+                                    wrapped?.recycle()
+                                }
+                            } finally {
+                                closeBufferOnce()
+                            } ?: return@launch
+
+                            try {
+                                if (strictContext && windowGeneration.get() != captureGen) return@launch
+                                val app = applicationContext as? AutoLedgerApp ?: return@launch
+                                val ocrLines = app.ocrEngine.recognizeBitmap(swBitmap)
+                                val candidate = UniversalOcrBillParser.parse(
+                                    rawOcrLines = ocrLines,
+                                    sourcePackage = activePkg,
+                                    strictPaymentContext = strictContext
+                                )
+                                if (candidate != null) {
+                                    app.coordinator.onCandidateCaptured(
+                                        candidate = candidate,
+                                        sourcePackage = activePkg.ifBlank { "ocr.screen" },
+                                        bypassEnabledCheck = !strictContext,
+                                        bypassDedup = bypassDedup
+                                    )
+                                } else if (showFeedback) {
+                                    // Never persist full arbitrary screen OCR text (may contain chats/OTPs/cards) to logs!
+                                    app.repository.logCapture(
+                                        source = CaptureSource.OCR.name,
+                                        packageName = activePkg.ifBlank { "ocr.screen" },
+                                        status = CaptureStatus.UNMATCHED,
+                                        summary = "OCR 识屏未检测到有效金额 (${ocrLines.size}行)",
+                                        rawText = "[为保护隐私，未匹配页面原文已省略；共识别 ${ocrLines.size} 行]"
+                                    )
+                                    mainHandler.post {
+                                        Toast.makeText(
+                                            this@AutoLedgerAccessibilityService,
+                                            "未识别到有效账单金额",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            } finally {
+                                if (!swBitmap.isRecycled) swBitmap.recycle()
+                            }
+                        }
+                        job.invokeOnCompletion {
+                            closeBufferOnce()
+                            ocrCaptureInFlight.set(false)
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        ocrCaptureInFlight.set(false)
+                        if (showFeedback) {
+                            mainHandler.post {
+                                Toast.makeText(
+                                    this@AutoLedgerAccessibilityService,
+                                    "截屏失败(错误码 $errorCode)，部分加密页面可使用相册识图",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            ocrCaptureInFlight.set(false)
+            android.util.Log.w("AutoLedgerA11y", "截屏调用异常：${e.javaClass.simpleName}")
+        }
     }
 
     fun dumpCurrentWindowToLog() {

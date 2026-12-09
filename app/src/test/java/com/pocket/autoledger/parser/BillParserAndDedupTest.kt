@@ -1308,11 +1308,11 @@ class BillParserAndDedupTest {
 
     @Test
     fun stewardProtocol_handlesFencedFallbackInvalidIdsAndMalformedJson() {
-        // 1. Model forgot <<<ACTIONS>>> but appended a fenced json block with "action"
+        // 1. Model forgot <<<ACTIONS>>> but appended a fenced json block with valid "action"
         val fencedOnly = """
             已找到 1 笔重复扣款，建议删除。
             ```json
-            {"action":"DELETE_BILLS","summary":"删除重复扣款","targetIds":[-5,0,42,42]}
+            {"action":"DELETE_BILLS","summary":"删除重复扣款","targetIds":[42,42]}
             ```
         """.trimIndent()
         val parsed = AiCategoryClient.parseStewardOutput(fencedOnly, 1765000000000L)
@@ -1321,6 +1321,14 @@ class BillParserAndDedupTest {
         assertEquals(1, parsed.actions.size)
         assertEquals(com.pocket.autoledger.classifier.StewardActionKind.DELETE_BILLS, parsed.actions[0].kind)
         assertEquals(listOf(42L), parsed.actions[0].targetIds)
+
+        // 1b. Batch containing negative/zero IDs must be strictly rejected as a whole
+        val invalidIdsBatch = """
+            建议删除
+            ${AiCategoryClient.ACTIONS_DELIMITER}
+            [{"action":"DELETE_BILLS","summary":"删除重复扣款","targetIds":[-5,0,42]}]
+        """.trimIndent()
+        assertTrue(AiCategoryClient.parseStewardOutput(invalidIdsBatch, 1765000000000L).actions.isEmpty())
 
         // 2. Malformed JSON after <<<ACTIONS>>> must never throw
         val malformed = "分析完毕。\n<<<ACTIONS>>>\n[{broken json"
@@ -2380,5 +2388,196 @@ class BillParserAndDedupTest {
         assertTrue(UnmatchedBillAiFallback.isAmountGroundedInText(1930L, "永辉超市 | 合计应收 19.30 | 实收微信 19.30"))
         assertTrue(UnmatchedBillAiFallback.isAmountGroundedInText(10000L, "海底捞火锅 | 实付合计 100.00 | 已支付:支付宝"))
         assertFalse(UnmatchedBillAiFallback().evaluatePreFilter("gallery", "确认订单 立即支付 微信支付 消费金额¥199.00", CaptureSource.OCR).qualified)
+    }
+
+    @Test
+    fun astraFullAuditPhase1And2_p0AndCoreP1RegressionSuite() = runTest {
+        // 1. MoneyFormat strict lexical & exact BigDecimal formatting
+        assertNull(com.pocket.autoledger.data.model.MoneyFormat.parseYuanToCents("1e-2"))
+        assertNull(com.pocket.autoledger.data.model.MoneyFormat.parseYuanToCents("12-34"))
+        assertNull(com.pocket.autoledger.data.model.MoneyFormat.parseYuanToCents("1,23"))
+        assertEquals("999999999999.99", com.pocket.autoledger.data.model.MoneyFormat.centsToYuanString(99_999_999_999_999L))
+        assertEquals("-92233720368547758.08", com.pocket.autoledger.data.model.MoneyFormat.centsToYuanString(Long.MIN_VALUE))
+
+        // 2. ParserUtils strict amount token & zero actual-paid termination
+        assertNull(ParserUtils.extractPrimaryAmountCents(listOf("实付￥1,23")))
+        assertNull(ParserUtils.extractPrimaryAmountCents(listOf("￥", "1,23")))
+        assertNull(ParserUtils.extractPrimaryAmountCents(listOf("￥", "2", ".975")))
+        assertNull(ParserUtils.extractPrimaryAmountCents(listOf("实付￥0.00", "商品金额￥28.00")))
+        assertEquals(1200L, ParserUtils.extractPrimaryAmountCents(listOf("当前余额￥800.00", "￥12.00"))?.first)
+
+        // 3. NotificationBillParser: refund prioritizes refund amount over original paid; combined summary+bigText veto; DCEP request rejected
+        val partialRefund = NotificationBillParser.parse(
+            packageName = WeChatScreenParser.PACKAGE_NAME,
+            title = "微信支付",
+            text = "原订单实付100元",
+            bigText = "原订单实付100元，本次退款20元已到账"
+        )
+        assertNotNull(partialRefund)
+        assertEquals(TransactionType.INCOME, partialRefund!!.type)
+        assertEquals(2000L, partialRefund.amountCents)
+
+        assertNull(
+            "bigText failure must veto summary even when summary looks like success",
+            NotificationBillParser.parse(
+                packageName = WeChatScreenParser.PACKAGE_NAME,
+                title = "微信支付",
+                text = "消费 ¥80.00",
+                bigText = "交易失败，请更换银行卡重试"
+            )
+        )
+        assertNull(NotificationBillParser.parse("cn.gov.pbc.dcep", "数字人民币", "数字人民币，请向商户付款20元"))
+        assertNull(NotificationBillParser.parse("com.android.mms", "95555", "消费成功，实付1,23元"))
+        assertNull(NotificationBillParser.parse("com.android.mms", "95555", "消费成功，实付1.2万元"))
+
+        // 4. DynamicRuleEngine: ReDoS / group-count / empty-pack rejection & built-in rules
+        val assetJson = java.io.File("src/main/assets/default_capture_rules.json").readText(Charsets.UTF_8)
+        try {
+            DynamicRuleEngine.loadForTesting(assetJson).getOrThrow()
+            assertNull(DynamicRuleEngine.matchNotification("cn.gov.pbc.dcep", "数字人民币", "数字人民币，请向商户付款20元"))
+            val bankWithPayee = DynamicRuleEngine.matchNotification(
+                "com.android.mms",
+                "95555",
+                "合众易宝扣款20.00元，收款方：青禾便利店，可用额度3000.00元"
+            )
+            assertNotNull(bankWithPayee)
+            assertEquals(2000L, bankWithPayee!!.amountCents)
+            assertEquals(TransactionType.EXPENSE, bankWithPayee.type)
+
+            assertTrue(DynamicRuleEngine.parseRulePackJson("""{"version":2,"notificationRules":[],"screenRules":[]}""", requireRulePackSchema = true).isFailure)
+            assertTrue(
+                DynamicRuleEngine.parseRulePackJson(
+                    """{"version":2,"notificationRules":[{"id":"r_redos","name":"bad","packagePatterns":["com.x"],"mustContainAny":["消费"],"amountRegex":"(a|aa)+","channel":"OTHER","type":"EXPENSE"}]}""",
+                    requireRulePackSchema = true
+                ).isFailure
+            )
+            assertTrue(
+                DynamicRuleEngine.parseRulePackJson(
+                    """{"version":2,"notificationRules":[{"id":"r_nogroup","name":"bad","packagePatterns":["com.x"],"mustContainAny":["消费"],"amountRegex":"[0-9]+","channel":"OTHER","type":"EXPENSE"}]}""",
+                    requireRulePackSchema = true
+                ).isFailure
+            )
+        } finally {
+            DynamicRuleEngine.resetForTesting()
+        }
+
+        // 5. Screen parsers: negative status veto, QQ red packet never falls back to group total, Ecommerce unpaid order rejected
+        assertNull(WeChatScreenParser.parse(listOf("未支付成功", "¥20.00", "完成")))
+        assertNull(AlipayScreenParser.parse(listOf("未支付成功", "¥20.00", "完成")))
+        assertNull(QQScreenParser.parse(listOf("QQ红包", "已存入QQ钱包", "已领取3/5个，共20.00元")))
+        assertNull(EcommerceScreenParser.parse("com.taobao.taobao", listOf("先用后付下单成功", "订单金额 ¥20.00", "查看订单")))
+
+        // 6. AiCategoryClient: HTTPS-only remote URL, localhost.evil.com rejected, strict category match, allowedTargetIds whitelist, strict typeFilter
+        assertEquals("", AiCategoryClient.normalizeBaseUrl("http://api.example.com"))
+        assertEquals("", AiCategoryClient.normalizeBaseUrl("localhost.evil.com"))
+        assertEquals("http://127.0.0.1:11434", AiCategoryClient.normalizeBaseUrl("127.0.0.1:11434"))
+        assertNull(AiCategoryClient.matchCandidateCategory("餐饮不合适", listOf("餐饮", "交通")))
+        val whitelistOut = AiCategoryClient.parseStewardOutputStrict(
+            "删除\n${AiCategoryClient.ACTIONS_DELIMITER}\n" +
+                """[{"action":"DELETE_BILLS","summary":"删两笔","targetIds":[12,15]}]""",
+            nowMillis = 1_765_000_000_000L,
+            allowedTargetIds = setOf(12L)
+        )
+        assertTrue(whitelistOut.isSuccess)
+        assertTrue("Out-of-whitelist targetId must reject whole action", whitelistOut.getOrThrow().actions.isEmpty())
+        val badExportFilter = AiCategoryClient.parseStewardOutputStrict(
+            "导出\n${AiCategoryClient.ACTIONS_DELIMITER}\n" +
+                """[{"action":"EXPORT_BILLS","summary":"导出","format":"EXCEL","typeFilter":false}]""",
+            nowMillis = 1_765_000_000_000L
+        )
+        assertTrue(badExportFilter.isSuccess)
+        assertTrue("Non-string typeFilter must reject export action instead of widening", badExportFilter.getOrThrow().actions.isEmpty())
+
+        // 7. UnmatchedBillAiFallback: full-text masking before truncation (trailing dot phone + email + ID card), "已支付" accepted, direction verified
+        val masked = UnmatchedBillAiFallback.sanitizeForAi("已支付50.00元 联系13812345678. 邮箱 test@example.com 身份证 11010119900101123X")
+        assertFalse(masked.contains("13812345678"))
+        assertFalse(masked.contains("test@example.com"))
+        assertFalse(masked.contains("11010119900101123X"))
+        assertTrue(UnmatchedBillAiFallback().evaluatePreFilter("com.bank.app", "尾号1234银行卡已支付50.00元", CaptureSource.NOTIFICATION, "银行通知").qualified)
+        assertNull(
+            "Refund text with model type=EXPENSE must be rejected",
+            UnmatchedBillAiFallback.parseAiBillJson(
+                """{"isBill":true,"amount":20.00,"type":"EXPENSE","merchant":"某店","confidence":90}""",
+                source = CaptureSource.NOTIFICATION,
+                sanitizedText = "退款成功，本次退款20.00元已到账"
+            )
+        )
+
+        // 8. NaturalLanguageBillParser: questions/budgets/negatives/invalid dates/quantities rejected; 元角分 & 亿万 & channel isolation fixed
+        assertTrue(NaturalLanguageBillParser.parseBills("我的预算是500元").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("昨天买咖啡20元了吗？").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("买了十二个苹果").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("花了-20元").isEmpty())
+        assertTrue(NaturalLanguageBillParser.parseBills("2月30日打车20元").isEmpty())
+        assertEquals(105L, NaturalLanguageBillParser.parseBills("买了糖1元5分").single().amountCents)
+        assertEquals(55L, NaturalLanguageBillParser.parseBills("买了铅笔五毛五分").single().amountCents)
+        assertEquals(3_000_000L, NaturalLanguageBillParser.parseBills("买设备3万元").single().amountCents)
+        assertEquals(12_000_000_000L, NaturalLanguageBillParser.parseBills("项目回款一亿两千万元").single().amountCents)
+        assertEquals(TransactionType.TRANSFER, NaturalLanguageBillParser.parseBills("用支付宝还信用卡500元").single().type)
+        assertEquals(TransactionType.EXPENSE, NaturalLanguageBillParser.parseBills("给员工发工资5000元").single().type)
+
+        // 9. UniversalOcrBillParser: recommendation "去支付" doesn't veto paid receipt; "已支付" doesn't steal amount label; "对方已收款" -> EXPENSE
+        val ocrPaidWithRec = com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+            listOf("支付成功", "实付 ¥18.00", "订单号：ORD2026120901", "猜你喜欢", "去支付"),
+            strictPaymentContext = true
+        )
+        assertNotNull(ocrPaidWithRec)
+        assertEquals(1800L, ocrPaidWithRec!!.amountCents)
+        assertTrue(ocrPaidWithRec.rawSummary.contains("ORD2026120901"))
+        val ocrPaidOrderVsActual = com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+            listOf("已支付", "订单金额 ¥100.00", "实付 ¥80.00"),
+            strictPaymentContext = true
+        )
+        assertEquals(8000L, ocrPaidOrderVsActual?.amountCents)
+        assertNull(com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("请转账 ¥18.00"), strictPaymentContext = false))
+        assertNull(com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(listOf("待确认收款", "¥18.00"), strictPaymentContext = false))
+        assertEquals(
+            TransactionType.EXPENSE,
+            com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(
+                listOf("交易成功", "付款金额 ¥18.00", "对方已收款"),
+                strictPaymentContext = true
+            )?.type
+        )
+
+        // 10. BillDeduplicator: merge does NOT mutate cache before confirmMerged; invalidateByTxId allows re-insert after deletion
+        var fakeMono = 1_000L
+        val dedup = BillDeduplicator(windowMs = 20_000L, monotonicNowMs = { fakeMono })
+        val c1 = BillCandidate(
+            amountCents = 2500L,
+            type = TransactionType.EXPENSE,
+            merchant = "微信支付",
+            channel = PaymentChannel.WECHAT,
+            paymentMethod = "",
+            timestamp = 1_765_000_000_000L,
+            source = CaptureSource.NOTIFICATION,
+            rawSummary = "订单号：WX999001"
+        )
+        assertEquals(DedupDecision.AcceptNew, dedup.evaluate(c1))
+        dedup.markSaved(c1, c1.fingerprint, 77L)
+        fakeMono += 2_000L
+        val c2 = c1.copy(merchant = "星巴克", paymentMethod = "招商银行(1234)")
+        val d2 = dedup.evaluate(c2)
+        assertTrue(d2 is DedupDecision.MergeIntoExisting)
+        // Without confirmMerged, deleting tx 77 and invalidating must allow fresh AcceptNew!
+        dedup.invalidateByTxId(77L)
+        assertEquals(DedupDecision.AcceptNew, dedup.evaluate(c2))
+
+        // 11. Post-review regression guards: 实付金额, 午餐20元两份, 共3个红包总额100元, 对方已收款支出, bigText/text isolated direction
+        assertEquals(2800L, ParserUtils.extractPrimaryAmountCents(listOf("支付成功", "实付金额：¥28.00"))?.first)
+        assertEquals(2000L, NaturalLanguageBillParser.parseBills("午餐20元两份").single().amountCents)
+        assertEquals(10000L, WeChatScreenParser.parse(listOf("我发送的红包", "共3个红包，红包总额100元"))?.amountCents)
+        assertEquals(
+            TransactionType.EXPENSE,
+            EcommerceScreenParser.parse("com.unionpay", listOf("交易成功", "对方已收款", "实付¥80.00"))?.type
+        )
+        val isolatedBigText = NotificationBillParser.parse(
+            packageName = "com.android.mms",
+            title = "95555",
+            text = "尾号1234消费20.00元",
+            bigText = "您尾号1234储蓄卡工资收入到账5000.00元"
+        )
+        assertNotNull(isolatedBigText)
+        assertEquals(TransactionType.INCOME, isolatedBigText!!.type)
+        assertEquals(500000L, isolatedBigText.amountCents)
     }
 }

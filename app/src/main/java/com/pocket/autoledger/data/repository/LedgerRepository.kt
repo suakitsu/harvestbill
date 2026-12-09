@@ -43,11 +43,19 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     @Volatile
     var changeListener: LedgerChangeListener? = null
 
+    @Volatile
+    private var seeded = false
+
     suspend fun ensureInitialized() {
+        if (seeded) return
         AutoLedgerDatabase.ensureSeeded(db)
+        seeded = true
     }
 
-    suspend fun <T> runInTransaction(block: suspend () -> T): T = db.withTransaction(block)
+    suspend fun <T> runInTransaction(block: suspend () -> T): T {
+        ensureInitialized()
+        return db.withTransaction(block)
+    }
 
     fun observeCategories(): Flow<List<CategoryEntity>> = categoryDao.observeAll()
 
@@ -167,51 +175,99 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         }
     }
 
-    suspend fun insertTransaction(transaction: TransactionEntity): Long {
-        val insertedId = transactionDao.insert(transaction)
-        val persisted = transaction.copy(id = insertedId)
+    private fun validateTransaction(transaction: TransactionEntity) {
+        require(transaction.amountCents in 1L..MoneyFormat.MAX_AMOUNT_CENTS) {
+            "账单金额超出范围"
+        }
+        require(TransactionType.entries.any { it.name == transaction.type }) {
+            "无效的账单类型：${transaction.type}"
+        }
+    }
+
+    private suspend fun notifyListener(block: suspend (LedgerChangeListener) -> Unit) {
+        val listener = changeListener ?: return
         try {
-            changeListener?.onTransactionInserted(persisted)
+            block(listener)
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            android.util.Log.w("LedgerRepository", "账单变更通知失败", e)
         }
+    }
+
+    suspend fun insertTransaction(transaction: TransactionEntity): Long {
+        require(transaction.id == 0L) { "新增账单不能指定主键" }
+        validateTransaction(transaction)
+        val insertedId = transactionDao.insert(transaction)
+        val persisted = transaction.copy(id = insertedId)
+        notifyListener { it.onTransactionInserted(persisted) }
         return insertedId
     }
 
     suspend fun updateTransaction(transaction: TransactionEntity, learnMerchant: Boolean = true) {
-        val previous = transactionDao.getById(transaction.id) ?: return
-        transactionDao.update(transaction)
-        if (learnMerchant && transaction.merchant.isNotBlank()) {
-            learnMerchantRule(
-                merchant = transaction.merchant,
-                categoryId = transaction.categoryId,
-                categoryName = transaction.categoryName,
-                type = TransactionType.fromName(transaction.type),
-                source = RuleSource.USER_LEARNED
-            )
-        }
-        try {
-            changeListener?.onTransactionUpdated(previous, transaction)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-        }
+        validateTransaction(transaction)
+        val previous = db.withTransaction {
+            val old = transactionDao.getById(transaction.id) ?: return@withTransaction null
+            transactionDao.update(transaction)
+            if (learnMerchant && transaction.merchant.isNotBlank()) {
+                learnMerchantRule(
+                    merchant = transaction.merchant,
+                    categoryId = transaction.categoryId,
+                    categoryName = transaction.categoryName,
+                    type = TransactionType.valueOf(transaction.type),
+                    source = RuleSource.USER_LEARNED
+                )
+            }
+            old
+        } ?: return
+        notifyListener { it.onTransactionUpdated(previous, transaction) }
+    }
+
+    suspend fun updateTransactionPinned(id: Long, isPinned: Boolean) {
+        transactionDao.setPinned(id, isPinned)
     }
 
     suspend fun setTransactionPinned(id: Long, pinned: Boolean) {
-        transactionDao.setPinned(id, pinned)
+        updateTransactionPinned(id, pinned)
+    }
+
+    suspend fun mergeTransactionMetadata(
+        id: Long,
+        merchant: String? = null,
+        paymentMethod: String? = null,
+        paymentChannel: String? = null,
+        categoryId: Long? = null,
+        categoryName: String? = null,
+        rawSummary: String? = null
+    ): Boolean {
+        require((categoryId == null) == (categoryName == null)) {
+            "分类编号和分类名称必须同时更新"
+        }
+        val change = db.withTransaction {
+            val old = transactionDao.getById(id) ?: return@withTransaction null
+            val rows = transactionDao.mergeTransactionMetadata(
+                id = id,
+                merchant = merchant,
+                paymentMethod = paymentMethod,
+                paymentChannel = paymentChannel,
+                categoryId = categoryId,
+                categoryName = categoryName,
+                rawSummary = rawSummary
+            )
+            if (rows <= 0) return@withTransaction null
+            val updated = transactionDao.getById(id) ?: return@withTransaction null
+            old to updated
+        } ?: return false
+        if (change.first != change.second) {
+            notifyListener { it.onTransactionUpdated(change.first, change.second) }
+        }
+        return true
     }
 
     suspend fun deleteTransaction(transaction: TransactionEntity) {
         val persisted = transactionDao.getById(transaction.id) ?: return
         transactionDao.delete(persisted)
-        try {
-            changeListener?.onTransactionDeleted(persisted)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-        }
+        notifyListener { it.onTransactionDeleted(persisted) }
     }
 
     suspend fun getTransactionById(id: Long): TransactionEntity? = transactionDao.getById(id)
@@ -267,6 +323,84 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         ruleDao.incrementHit(ruleId)
     }
 
+    private fun validateRulePattern(keyword: String, mode: String) {
+        require(keyword.isNotBlank()) { "规则关键词不能为空" }
+        require(RuleMatchMode.entries.any { it.name == mode }) { "未知规则匹配模式" }
+        if (mode != RuleMatchMode.REGEX.name) return
+        require(keyword.length <= 256) { "正则规则过长" }
+
+        val groups = ArrayList<Boolean>()
+        var inClass = false
+        var lastComplexGroup = false
+        var i = 0
+        while (i < keyword.length) {
+            val c = keyword[i++]
+            when {
+                c == '\\' -> {
+                    require(i < keyword.length) { "正则转义不完整" }
+                    val escaped = keyword[i++]
+                    require(escaped !in '1'..'9' && escaped !in "kQE") {
+                        "不支持反向引用或引用块"
+                    }
+                    lastComplexGroup = false
+                }
+                inClass -> {
+                    require(c != '[') { "不支持嵌套字符类" }
+                    if (c == ']') inClass = false
+                }
+                c == '[' -> {
+                    inClass = true
+                    lastComplexGroup = false
+                }
+                c == '(' -> {
+                    require(keyword.getOrNull(i) != '?') { "不支持扩展分组" }
+                    groups.add(false)
+                    lastComplexGroup = false
+                }
+                c == ')' -> {
+                    require(groups.isNotEmpty()) { "正则括号不匹配" }
+                    lastComplexGroup = groups.removeAt(groups.lastIndex)
+                    if (lastComplexGroup && groups.isNotEmpty()) groups[groups.lastIndex] = true
+                }
+                c in "*+?{" -> {
+                    require(!lastComplexGroup) { "不支持嵌套重复或重复分支组" }
+                    if (groups.isNotEmpty()) groups[groups.lastIndex] = true
+                    lastComplexGroup = false
+                }
+                else -> {
+                    if (c == '|' && groups.isNotEmpty()) groups[groups.lastIndex] = true
+                    lastComplexGroup = false
+                }
+            }
+        }
+        require(!inClass && groups.isEmpty()) { "正则分组或字符类不完整" }
+        try {
+            java.util.regex.Pattern.compile(keyword)
+        } catch (e: java.util.regex.PatternSyntaxException) {
+            throw IllegalArgumentException("正则表达式无效", e)
+        }
+    }
+
+    suspend fun saveRule(rule: MerchantRuleEntity): Boolean {
+        validateRulePattern(rule.keyword, rule.matchMode)
+        require(TransactionType.entries.any { it.name == rule.transactionType }) {
+            "未知规则交易类型"
+        }
+        require(RuleSource.entries.any { it.name == rule.source }) { "未知规则来源" }
+        return db.withTransaction {
+            if (rule.source == RuleSource.AI_LEARNED.name &&
+                ruleDao.hasProtectedUserRule(
+                    rule.id, rule.transactionType, rule.keyword, RuleSource.USER_LEARNED.name
+                )
+            ) {
+                false
+            } else {
+                ruleDao.upsert(rule)
+                true
+            }
+        }
+    }
+
     suspend fun learnMerchantRule(
         merchant: String,
         categoryId: Long,
@@ -281,7 +415,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
             RuleSource.AI_LEARNED -> 80
             RuleSource.BUILTIN -> 50
         }
-        ruleDao.upsert(
+        saveRule(
             MerchantRuleEntity(
                 keyword = normalized,
                 matchMode = RuleMatchMode.EXACT_MERCHANT.name,
@@ -303,7 +437,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     ) {
         val clean = keyword.trim()
         if (clean.isEmpty()) return
-        ruleDao.upsert(
+        saveRule(
             MerchantRuleEntity(
                 keyword = clean,
                 matchMode = matchMode.name,
@@ -540,8 +674,8 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                     }
                     else -> throw IllegalArgumentException("第 ${i + 1} 笔账单金额类型无效")
                 }
-                if (amountCents <= 0L) {
-                    throw IllegalArgumentException("第 ${i + 1} 笔账单金额无效")
+                if (amountCents !in 1L..MoneyFormat.MAX_AMOUNT_CENTS) {
+                    throw IllegalArgumentException("第 ${i + 1} 笔账单金额超出范围")
                 }
                 val ts = obj.optLong("timestamp", -1L)
                 if (ts <= 0L) {
@@ -572,32 +706,42 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
             var importedRules = 0
             for (r in parsedRules) {
                 val cat = allCats["${r.type}:${r.catName}"] ?: continue
-                ruleDao.upsert(
-                    MerchantRuleEntity(
-                        keyword = r.keyword,
-                        matchMode = r.matchMode,
-                        categoryId = cat.id,
-                        categoryName = cat.name,
-                        transactionType = r.type,
-                        priority = r.priority,
-                        source = r.source,
-                        hitCount = r.hitCount
+                // Isolate incompatible legacy regex rules so old backups still restore all bills cleanly
+                val saved = runCatching {
+                    saveRule(
+                        MerchantRuleEntity(
+                            keyword = r.keyword,
+                            matchMode = r.matchMode,
+                            categoryId = cat.id,
+                            categoryName = cat.name,
+                            transactionType = r.type,
+                            priority = r.priority,
+                            source = r.source,
+                            hitCount = r.hitCount
+                        )
                     )
-                )
-                importedRules++
+                }.getOrDefault(false)
+                if (saved) importedRules++
             }
 
-            // Multiset match against existing rows so re-importing overlapping backups never duplicates already-saved bills,
-            // while still preserving genuine duplicate-content rows when backup has more occurrences than DB!
-            val existingCounts = HashMap<String, Int>()
+            data class TxDedupKey(
+                val timestamp: Long,
+                val type: String,
+                val amountCents: Long,
+                val merchant: String,
+                val paymentChannel: String,
+                val note: String
+            )
+
+            val existingCounts = HashMap<TxDedupKey, Int>()
             transactionDao.getAll().forEach { ex ->
-                val key = "${ex.timestamp}|${ex.type}|${ex.amountCents}|${ex.merchant}|${ex.paymentChannel}|${ex.note}"
+                val key = TxDedupKey(ex.timestamp, ex.type, ex.amountCents, ex.merchant, ex.paymentChannel, ex.note)
                 existingCounts[key] = (existingCounts[key] ?: 0) + 1
             }
 
             var importedTx = 0
             for (t in parsedTxs) {
-                val key = "${t.timestamp}|${t.type}|${t.amountCents}|${t.merchant}|${t.paymentChannel}|${t.note}"
+                val key = TxDedupKey(t.timestamp, t.type, t.amountCents, t.merchant, t.paymentChannel, t.note)
                 val existingRem = existingCounts[key] ?: 0
                 if (existingRem > 0) {
                     existingCounts[key] = existingRem - 1

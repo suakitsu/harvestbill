@@ -77,32 +77,28 @@ object NaturalLanguageBillParser {
     private val bareNumberRegex = Regex("""(?<![\d年月日号:.\-])(\d{1,7}(?:\.\d{1,2})?)(?![\d年月日号:.个杯份件次人天点分秒%折瓶盒袋包斤两箱支把张条双套台辆本米里楼层路排座岁度小时])""")
 
     // Chinese numeral money expressions
-    private const val CN_DIGITS = "零〇一二两三四五六七八九十百千万"
+    private const val CN_DIGITS = "零〇一二两三四五六七八九十百千万亿"
     private val cnYuanJiaoFenRegex = Regex("([$CN_DIGITS]+)[块元]([一二两三四五六七八九])[毛角]([一二两三四五六七八九])分?")
     private val cnYuanJiaoRegex = Regex("([$CN_DIGITS]+)[块元](零?[$CN_DIGITS]+)[毛角]?")
     private val cnYuanOnlyRegex = Regex("([$CN_DIGITS]+)(?:块钱|元钱|块|元)")
     private val cnJiaoOnlyRegex = Regex("([一二两三四五六七八九])[毛角]")
     private val cnHalfYuanRegex = Regex("半块(?:钱)?")
-    private val cnAfterVerbRegex = Regex("(花了|花|付了|付|买了|买|收了|收到|转了|转账|打车|吃了|喝了|给了|给|赚了|挣了|共|一共|共计|发了|工资|奖金|报销|退款|还我|还了我|红包|房租|水电|外卖|咖啡|奶茶|火锅|聚餐)\\s*([$CN_DIGITS]{1,8})(?![个杯份件次人天月日号点分秒])")
+    private val cnAfterVerbRegex = Regex("(花了|花|付了|付|买了|买|收了|收到|转了|转账|打车|吃了|喝了|给了|给|赚了|挣了|共|一共|共计|发了|工资|奖金|报销|退款|还我|还了我|红包|房租|水电|外卖|咖啡|奶茶|火锅|聚餐)\\s*([$CN_DIGITS]++)(?![0-9.${CN_DIGITS}个杯份件次人天月日号点分秒])")
 
-    private val explicitDateRegex = Regex("(\\d{1,2})月(\\d{1,2})[日号]")
+    private val explicitDateRegex = Regex("""(?<!\d)(?:(\d+)年)?(\d+)月(\d+)[日号]""")
+    private val question = Regex("""[?？]|多少|是否|是不是|有没有|哪几|了吗|了没|么[啊呢]?$|吗|请问|^(?:帮我算|查一下|看看)""")
+    private val nonBill = Regex("""预算|计划|打算|准备|预计|将要|想要|想买|要买|明天|后天|取消|撤销|失败|待付|差点|(?:不|别)要记|不记|(?:还没|没有|没|尚未|未|不)(?:有)?(?:买|花|付|支付|消费|收|转|扣|记|打车|吃|喝)""")
+    private val negativeMoney = Regex("""[-－−负]\s*(?:人民币|[¥￥])?\s*[0-9零〇一二两三四五六七八九十百千万亿]""")
     private val timePrefixNoiseRegex = Regex("(大前天|前天|昨天|昨晚|昨儿|今天|今晚|今早|上午|中午|下午|晚上|刚才|刚刚|\\d{1,2}月\\d{1,2}[日号]|\\d{1,2}[:：]\\d{2})")
 
-    fun isLedgerQuestion(text: String): Boolean {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return false
-        val hasQuestionTone = trimmed.contains("?") || trimmed.contains("？") ||
-            trimmed.contains("多少") || trimmed.contains("哪") || trimmed.contains("吗") ||
-            trimmed.startsWith("查") || trimmed.startsWith("帮我算") || trimmed.startsWith("看看")
-        val hasQueryKeyword = queryHints.any { trimmed.contains(it) }
-        // If it contains a concrete bill amount AND doesn't ask a question, treat as bookkeeping
-        val hasAmount = parseBills(trimmed).isNotEmpty()
-        return (hasQueryKeyword && !hasAmount) || (hasQuestionTone && hasQueryKeyword)
-    }
+    fun isLedgerQuestion(text: String): Boolean =
+        question.containsMatchIn(text.trim()) || queryHints.any { it in text }
 
     fun parseBills(rawText: String, nowMillis: Long = System.currentTimeMillis()): List<ParsedNlBill> {
         val cleaned = rawText.trim()
-        if (cleaned.isEmpty()) return emptyList()
+        if (cleaned.isEmpty() || question.containsMatchIn(cleaned) ||
+            nonBill.containsMatchIn(cleaned) || negativeMoney.containsMatchIn(cleaned)) return emptyList()
+        if (queryHints.any { it != "一共花了" && it in cleaned }) return emptyList()
 
         val clauses = splitIntoBillClauses(cleaned)
         val results = mutableListOf<ParsedNlBill>()
@@ -110,6 +106,7 @@ object NaturalLanguageBillParser {
 
         for (clause in clauses) {
             val clauseTs = extractTimestamp(clause, nowMillis)
+            if (clauseTs == null && explicitDateRegex.containsMatchIn(clause)) continue
             if (clauseTs != null) {
                 inheritedTimestamp = clauseTs
             }
@@ -190,61 +187,41 @@ object NaturalLanguageBillParser {
         )
     }
 
+    private const val MONEY_DIGITS = "0-9零〇一二两三四五六七八九"
+    private val unitMoney = Regex(
+        "(?<![0-9.$CN_DIGITS])([0-9$CN_DIGITS]+(?:\\.[0-9]+)?(?:[万亿][0-9$CN_DIGITS]*)?)[块元]钱?" +
+            "(?:([$MONEY_DIGITS])[角毛](?:([$MONEY_DIGITS])分?)?|([$MONEY_DIGITS])分|([$MONEY_DIGITS]{1,2})(?![个杯份件次人天月日号点分秒]))?"
+    )
+    private val smallMoney = Regex("(?<![0-9.$CN_DIGITS])([$MONEY_DIGITS])[角毛](?:([$MONEY_DIGITS])分?)?")
+    private fun digit(c: Char): Int = when (c) {
+        in '0'..'9' -> c - '0'
+        '〇' -> 0
+        '两' -> 2
+        else -> "零一二三四五六七八九".indexOf(c)
+    }
+
     internal fun normalizeSpokenAmounts(input: String): String {
-        var s = input
-        // 1. "半块" -> "0.5元"
-        s = cnHalfYuanRegex.replace(s, "0.5元")
-
-        // 1b. "两块五毛五" -> "2.55元"
-        s = cnYuanJiaoFenRegex.replace(s) { m ->
-            val yuan = parseChineseNumber(m.groupValues[1]) ?: return@replace m.value
-            val jiao = parseChineseNumber(m.groupValues[2]) ?: return@replace m.value
-            val fen = parseChineseNumber(m.groupValues[3]) ?: return@replace m.value
-            "${formatCleanDecimal(yuan + jiao / 10.0 + fen / 100.0)}元"
-        }
-
-        // 2. "十八块五" / "一块零五" -> "18.5元" / "1.05元"
-        s = cnYuanJiaoRegex.replace(s) { m ->
-            val yuan = parseChineseNumber(m.groupValues[1]) ?: return@replace m.value
-            val fracRaw = m.groupValues[2]
-            val fracVal = parseChineseFraction(fracRaw) ?: return@replace m.value
-            val total = yuan + fracVal
-            "${formatCleanDecimal(total)}元"
-        }
-
-        // 3. "两百三块钱" / "三十五元" -> "230元" / "35元"
-        s = cnYuanOnlyRegex.replace(s) { m ->
-            val yuan = parseChineseNumber(m.groupValues[1]) ?: return@replace m.value
-            "${formatCleanDecimal(yuan)}元"
-        }
-
-        // 4. "五毛" -> "0.5元"
-        s = cnJiaoOnlyRegex.replace(s) { m ->
-            val jiao = parseChineseNumber(m.groupValues[1]) ?: return@replace m.value
-            "${formatCleanDecimal(jiao / 10.0)}元"
-        }
-
-        // 4b. "18块5毛5" -> "18.55元"
-        s = digitalYuanJiaoFenRegex.replace(s) { m ->
-            val yuan = m.groupValues[1].toLongOrNull() ?: return@replace m.value
-            val jiao = m.groupValues[2].toLongOrNull() ?: 0L
-            val fen = m.groupValues[3].toLongOrNull() ?: 0L
-            "${formatCleanDecimal(yuan + (jiao * 10L + fen) / 100.0)}元"
-        }
-
-        // 5. "18块5" / "18块05" -> "18.5元" / "18.05元"
-        s = digitalYuanJiaoRegex.replace(s) { m ->
-            val yuan = m.groupValues[1].toLongOrNull() ?: return@replace m.value
-            val fracStr = m.groupValues[2]
-            val cents = if (fracStr.length == 1) {
-                (fracStr.toLongOrNull() ?: 0L) * 10L
-            } else {
-                fracStr.toLongOrNull() ?: 0L
+        var s = cnHalfYuanRegex.replace(input, "0.5元")
+        s = unitMoney.replace(s) { m ->
+            val raw = m.groupValues[1]
+            val yuan = if (raw.all { it in '0'..'9' || it == '.' }) raw.toBigDecimalOrNull()
+                else parseChineseNumber(raw)?.let { java.math.BigDecimal.valueOf(it) }
+            if (yuan == null) return@replace "金额无效"
+            val g = m.groupValues
+            val cents = when {
+                g[2].isNotEmpty() -> 10 * digit(g[2][0]) + (g[3].firstOrNull()?.let(::digit) ?: 0)
+                g[4].isNotEmpty() -> digit(g[4][0])
+                g[5].isNotEmpty() -> 10 * digit(g[5][0]) + (g[5].getOrNull(1)?.let(::digit) ?: 0)
+                else -> 0
             }
-            val total = yuan + cents / 100.0
-            "${formatCleanDecimal(total)}元"
+            val total = yuan.add(java.math.BigDecimal.valueOf(cents.toLong(), 2)).stripTrailingZeros()
+            if (total.scale() > 2) "金额无效" else "${total.toPlainString()}元"
         }
-
+        s = smallMoney.replace(s) { m ->
+            val j = digit(m.groupValues[1][0])
+            val f = m.groupValues[2].firstOrNull()?.let(::digit) ?: 0
+            "0.$j${f}元"
+        }
         // 6. Spoken number directly after money verb without unit: "打车三十五", "花了两百三"
         s = cnAfterVerbRegex.replace(s) { m ->
             val verb = m.groupValues[1]
@@ -286,20 +263,17 @@ object NaturalLanguageBillParser {
     }
 
     private fun detectTransactionType(clause: String): TransactionType {
-        // Explicit income has high priority (e.g. "同事还我饭钱60", "收到红包20", "发工资8500")
-        if (incomeHints.any { clause.contains(it) }) {
-            return TransactionType.INCOME
+        // 不去掉“信用卡/花呗/余额宝”，它们也可能是转账的目标账户。
+        val action = clause.replace(Regex("支付宝|微信支付|QQ支付|京东支付|美团支付|抖音支付|云闪付"), " ")
+        return when {
+            Regex("(?:给|向|为).{1,12}(?:发放?|支付)工资|发放员工工资").containsMatchIn(action) ->
+                TransactionType.EXPENSE
+            incomeHints.any { it in action } -> TransactionType.INCOME
+            transferHints.any { it in action } -> TransactionType.TRANSFER
+            explicitExpenseHints.any { it in action } -> TransactionType.EXPENSE
+            "转账" in action || "转给" in action -> TransactionType.TRANSFER
+            else -> TransactionType.EXPENSE
         }
-        if (explicitExpenseHints.any { clause.contains(it) }) {
-            return TransactionType.EXPENSE
-        }
-        if (transferHints.any { clause.contains(it) }) {
-            return TransactionType.TRANSFER
-        }
-        if (clause.contains("转账") || clause.contains("转给")) {
-            return TransactionType.TRANSFER
-        }
-        return TransactionType.EXPENSE
     }
 
     private fun detectChannel(clause: String): PaymentChannel {
@@ -312,6 +286,7 @@ object NaturalLanguageBillParser {
     private fun extractMerchant(normalizedClause: String, matchedAmountText: String, type: TransactionType): String {
         var text = normalizedClause
             .replace(matchedAmountText, " ")
+            .replace(explicitDateRegex, " ")
             .replace(timePrefixNoiseRegex, " ")
             .replace(Regex("用?(微信支付|支付宝|QQ支付|京东支付|美团支付|抖音支付|云闪付|银行卡|信用卡|微信|花呗|白条|零钱)"), " ")
             .replace(Regex("[，,。；;！!？?、:：]+"), " ")
@@ -341,27 +316,26 @@ object NaturalLanguageBillParser {
         val nowZdt = Instant.ofEpochMilli(nowMillis).atZone(zone)
         val today = nowZdt.toLocalDate()
 
+        val m = explicitDateRegex.find(clause)
         val targetDate: LocalDate? = when {
+            m != null -> {
+                val y = m.groupValues[1]
+                if (y.isNotEmpty() && (y.length != 4 || y == "0000")) return null
+                val month = m.groupValues[2].toIntOrNull() ?: return null
+                val day = m.groupValues[3].toIntOrNull() ?: return null
+                runCatching {
+                    val year = y.toIntOrNull() ?: today.year
+                    val date = LocalDate.of(year, month, day)
+                    if (y.isEmpty() && date.isAfter(today.plusDays(7))) {
+                        LocalDate.of(year - 1, month, day)
+                    } else date
+                }.getOrNull()
+            }
             clause.contains("大前天") -> today.minusDays(3)
             clause.contains("前天") -> today.minusDays(2)
             clause.contains("昨天") || clause.contains("昨晚") || clause.contains("昨儿") -> today.minusDays(1)
             clause.contains("今天") || clause.contains("今晚") || clause.contains("今早") -> today
-            else -> {
-                val m = explicitDateRegex.find(clause)
-                if (m != null) {
-                    val month = m.groupValues[1].toIntOrNull()
-                    val day = m.groupValues[2].toIntOrNull()
-                    if (month != null && day != null && month in 1..12 && day in 1..31) {
-                        runCatching {
-                            var candidate = LocalDate.of(today.year, month, day)
-                            if (candidate.isAfter(today.plusDays(7))) {
-                                candidate = candidate.minusYears(1)
-                            }
-                            candidate
-                        }.getOrNull()
-                    } else null
-                } else null
-            }
+            else -> null
         }
 
         if (targetDate == null) return null
@@ -381,67 +355,55 @@ object NaturalLanguageBillParser {
      * Converts Chinese spoken numbers like "十八" -> 18, "两百三" -> 230, "三千五百" -> 3500.
      */
     internal fun parseChineseNumber(raw: String): Double? {
-        val s = raw.trim()
-        if (s.isEmpty()) return null
+        val text = raw.trim()
+        if (text.isEmpty() || text.length > 64) return null
 
-        val digitMap = mapOf(
-            '零' to 0, '〇' to 0, '一' to 1, '二' to 2, '两' to 2,
-            '三' to 3, '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9
-        )
-        val unitMap = mapOf('十' to 10, '百' to 100, '千' to 1000, '万' to 10000)
-
-        var total = 0.0
-        var section = 0.0
-        var currentDigit = -1
-        var lastUnit = 0
-        var sawZero = false
-
-        for (ch in s) {
-            val d = digitMap[ch]
-            if (d != null) {
-                if (d == 0) {
-                    sawZero = true
-                    currentDigit = 0
-                } else {
-                    currentDigit = d
+        fun parse(s: String, level: Int): Double? {
+            if (s.isEmpty()) return null
+            if (level > 0) {
+                val symbol = if (level == 2) '亿' else '万'
+                val scale = if (level == 2) 100000000.0 else 10000.0
+                val i = s.indexOf(symbol)
+                if (i < 0) return parse(s, level - 1)
+                if (i == 0 || i != s.lastIndexOf(symbol)) return null
+                val left = parse(s.substring(0, i), level - 1) ?: return null
+                val right = s.substring(i + 1)
+                val tail = when {
+                    right.isEmpty() -> 0.0
+                    right.length == 1 && digit(right[0]) >= 0 -> digit(right[0]) * scale / 10
+                    else -> parse(right, level - 1) ?: return null
                 }
-                continue
+                return left * scale + tail
             }
-            val u = unitMap[ch]
-            if (u != null) {
-                if (u == 10000) {
-                    if (currentDigit > 0) {
-                        section += currentDigit
-                        currentDigit = -1
-                    }
-                    if (section == 0.0) section = 1.0
-                    total += section * 10000.0
-                    section = 0.0
-                    lastUnit = 10000
-                } else {
-                    val multiplier = if (currentDigit <= 0) 1 else currentDigit
-                    section += multiplier * u
-                    currentDigit = -1
-                    lastUnit = u
-                    sawZero = false
+
+            s.toDoubleOrNull()?.let { return it.takeIf { n -> n.isFinite() && n >= 0 } }
+            var total = 0.0
+            var value = 0.0
+            var count = 0
+            var previous = 10000
+            for (ch in s) {
+                val d = digit(ch)
+                if (d >= 0) {
+                    value = value * 10 + d
+                    count++
+                    continue
                 }
-                continue
+                val unit = when (ch) {
+                    '十' -> 10
+                    '百' -> 100
+                    '千' -> 1000
+                    else -> return null
+                }
+                if (unit >= previous || (count == 0 && unit != 10)) return null
+                total += (if (count == 0) 1.0 else value) * unit
+                previous = unit
+                value = 0.0
+                count = 0
             }
-            return null
+            val implied = count == 1 && previous in 100..1000
+            return total + value * (if (implied) previous / 10 else 1)
         }
-
-        if (currentDigit > 0) {
-            // Colloquial shorthand: "两百三" -> 230, "三千五" -> 3500, "两万五" -> 25000 (unless "零" appeared: "两百零三" -> 203)
-            val tailValue = if (!sawZero && lastUnit >= 100) {
-                currentDigit * (lastUnit / 10.0)
-            } else {
-                currentDigit.toDouble()
-            }
-            section += tailValue
-        }
-
-        val result = total + section
-        return if (result > 0.0) result else null
+        return parse(text, 2)?.takeIf { it.isFinite() && it > 0 }
     }
 
     private fun parseChineseFraction(raw: String): Double? {

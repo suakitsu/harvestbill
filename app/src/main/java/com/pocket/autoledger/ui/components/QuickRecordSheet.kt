@@ -93,15 +93,15 @@ fun QuickRecordSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var type by remember {
+    var type by remember(initialTx?.id) {
         mutableStateOf(initialTx?.let { TransactionType.fromName(it.type) } ?: TransactionType.EXPENSE)
     }
-    var expr by remember {
+    var expr by remember(initialTx?.id) {
         mutableStateOf(initialTx?.let { MoneyFormat.centsToYuanString(it.amountCents) } ?: "")
     }
-    var merchant by remember { mutableStateOf(initialTx?.merchant ?: "") }
-    var note by remember { mutableStateOf(initialTx?.note ?: "") }
-    var channel by remember {
+    var merchant by remember(initialTx?.id) { mutableStateOf(initialTx?.merchant ?: "") }
+    var note by remember(initialTx?.id) { mutableStateOf(initialTx?.note ?: "") }
+    var channel by remember(initialTx?.id) {
         mutableStateOf(initialTx?.let { PaymentChannel.fromName(it.paymentChannel) } ?: PaymentChannel.WECHAT)
     }
     val paymentMethod = initialTx?.paymentMethod ?: ""
@@ -109,12 +109,11 @@ fun QuickRecordSheet(
     val filteredCategories = remember(categories, type) {
         categories.filter { it.type == type.name }
     }
-    var selectedCategory by remember(filteredCategories) {
-        mutableStateOf(
-            filteredCategories.firstOrNull { it.id == initialTx?.categoryId }
-                ?: filteredCategories.firstOrNull()
-        )
+    var selectedCategoryId by remember(initialTx?.id, type) {
+        mutableStateOf(initialTx?.categoryId)
     }
+    val selectedCategory = filteredCategories.firstOrNull { it.id == selectedCategoryId }
+        ?: filteredCategories.firstOrNull()
 
     val evaluatedCents = remember(expr) { evaluateExpressionToCents(expr) }
     val hasOperator = expr.drop(1).any { it == '+' || it == '-' }
@@ -264,7 +263,7 @@ fun QuickRecordSheet(
                                             color = if (selected) GlassPrimary else GlassStrokeSoft,
                                             shape = RoundedCornerShape(15.dp)
                                         )
-                                        .clickable { selectedCategory = cat }
+                                        .clickable { selectedCategoryId = cat.id }
                                         .padding(vertical = 8.dp, horizontal = 3.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
@@ -458,10 +457,10 @@ fun QuickRecordSheet(
         }
     }
 }
-
+private val completeAmountExpression = Regex("""[0-9]+(?:\.[0-9]{1,2})?(?:[+-][0-9]+(?:\.[0-9]{1,2})?)*""")
 private fun evaluateExpressionToCents(expr: String): Long? {
     val clean = expr.trim()
-    if (clean.isEmpty()) return null
+    if (!completeAmountExpression.matches(clean)) return null
     var total = BigDecimal.ZERO
     var currentSign = 1
     val token = StringBuilder()

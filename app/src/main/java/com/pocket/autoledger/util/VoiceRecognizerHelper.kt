@@ -10,7 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.speech.RecognitionListener
-import android.speech.RecognitionService
+import java.util.concurrent.atomic.AtomicBoolean
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
@@ -67,7 +67,11 @@ class VoiceRecognizerHelper(
     private var lastRmsEmitMs = 0L
     private var holdStartedAtMs = 0L
     private var consecutiveEmptyRestarts = 0
+private var holdFinished = AtomicBoolean(true)
 
+private fun finishOnce(text: String) {
+    if (holdFinished.compareAndSet(false, true)) onHoldFinished(text)
+}
     fun hasAppMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -77,9 +81,13 @@ class VoiceRecognizerHelper(
      */
     fun startHold() {
         mainHandler.post {
+            sessionToken++
             clearAllTimers()
+            releaseRecognizerInternal()
+            holdFinished = AtomicBoolean(false)
             if (!hasAppMicPermission()) {
                 isHolding = false
+                updateState(VoiceListenState.IDLE)
                 onError("请先授予麦克风录音权限", false, null)
                 return@post
             }
@@ -92,14 +100,22 @@ class VoiceRecognizerHelper(
             latestPartial = ""
 
             val queue = ArrayDeque<ComponentName?>()
-            if (hasVerifiedWorkingComponent) {
-                queue.addLast(workingComponent)
-            } else {
-                val defaultAvailable = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
-                if (defaultAvailable) queue.addLast(null)
-                discoverRecognitionServices().forEach { cn ->
-                    if (!queue.contains(cn)) queue.addLast(cn)
-                }
+            if (runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)) {
+                queue.addLast(null)
+            }
+            // Only fall back to preinstalled/system RecognitionServices (never arbitrary untrusted 3rd-party apps)
+            val systemCandidates = runCatching {
+                val intent = Intent(android.speech.RecognitionService.SERVICE_INTERFACE)
+                context.packageManager.queryIntentServices(intent, 0)
+                    .mapNotNull { ri ->
+                        val si = ri.serviceInfo ?: return@mapNotNull null
+                        val isSystem = (si.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                            (si.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                        if (isSystem) ComponentName(si.packageName, si.name) else null
+                    }
+            }.getOrDefault(emptyList())
+            systemCandidates.forEach { cn ->
+                if (cn !in queue) queue.addLast(cn)
             }
 
             if (queue.isEmpty()) {
@@ -137,7 +153,7 @@ class VoiceRecognizerHelper(
                     releaseRecognizerInternal()
                     updateState(VoiceListenState.IDLE)
                     onRmsChanged(0f)
-                    onHoldFinished(text)
+                    finishOnce(text)
                 }
 
                 VoiceListenState.LISTENING -> {
@@ -153,7 +169,7 @@ class VoiceRecognizerHelper(
                             releaseRecognizerInternal()
                             updateState(VoiceListenState.IDLE)
                             onLiveTextChanged(finalText)
-                            onHoldFinished(finalText)
+                            finishOnce(finalText)
                         }
                     }
                     finalizingWatchdog = watchdog
@@ -171,6 +187,7 @@ class VoiceRecognizerHelper(
     fun cancel() {
         mainHandler.post {
             isHolding = false
+            holdFinished.set(true)
             sessionToken++
             accumulatedText.setLength(0)
             latestPartial = ""
@@ -185,6 +202,7 @@ class VoiceRecognizerHelper(
     fun destroy() {
         mainHandler.post {
             isHolding = false
+            holdFinished.set(true)
             sessionToken++
             accumulatedText.setLength(0)
             latestPartial = ""
@@ -333,20 +351,12 @@ class VoiceRecognizerHelper(
         startupWatchdog?.let { mainHandler.removeCallbacks(it) }
         startupWatchdog = null
         val sr = recognizer ?: return
+        sessionToken++
         recognizer = null
         runCatching { sr.cancel() }
         runCatching { sr.destroy() }
     }
 
-    private fun discoverRecognitionServices(): List<ComponentName> = runCatching {
-        val intent = Intent(RecognitionService.SERVICE_INTERFACE)
-        @Suppress("DEPRECATION")
-        val services = context.packageManager.queryIntentServices(intent, 0)
-        services.mapNotNull { info ->
-            val si = info.serviceInfo ?: return@mapNotNull null
-            ComponentName(si.packageName, si.name)
-        }
-    }.getOrDefault(emptyList())
 
     private fun resolveActiveEnginePackage(): String? {
         currentComponent?.packageName?.let { return it }
@@ -357,8 +367,7 @@ class VoiceRecognizerHelper(
                 if (pkg.isNotEmpty()) return pkg
             }
         }
-        return discoverRecognitionServices().firstOrNull()?.packageName
-            ?: if (HyperOsHelper.isXiaomiDevice()) XIAOMI_SPEECH_ENGINE_PKG else null
+        return if (HyperOsHelper.isXiaomiDevice()) XIAOMI_SPEECH_ENGINE_PKG else null
     }
 
     private fun createListener(token: Int): RecognitionListener = object : RecognitionListener {
@@ -438,7 +447,7 @@ class VoiceRecognizerHelper(
             } else {
                 updateState(VoiceListenState.IDLE)
                 onRmsChanged(0f)
-                onHoldFinished(accumulatedText.toString().trim())
+                finishOnce(accumulatedText.toString().trim())
             }
         }
 
@@ -472,7 +481,7 @@ class VoiceRecognizerHelper(
             ) {
                 updateState(VoiceListenState.IDLE)
                 onRmsChanged(0f)
-                onHoldFinished(accumulatedText.toString().trim())
+                finishOnce(accumulatedText.toString().trim())
                 return
             }
 
@@ -494,7 +503,7 @@ class VoiceRecognizerHelper(
             onRmsChanged(0f)
 
             if (error == SpeechRecognizer.ERROR_CLIENT && readyReceived) {
-                onHoldFinished(accumulatedText.toString().trim())
+                finishOnce(accumulatedText.toString().trim())
                 return
             }
 

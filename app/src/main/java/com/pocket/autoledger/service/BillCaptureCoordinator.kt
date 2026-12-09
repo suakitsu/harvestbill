@@ -47,21 +47,50 @@ class BillCaptureCoordinator(
     private val classifier: BillClassifier,
     private val aiClient: AiCategoryClient? = null
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, error ->
+        android.util.Log.e("BillCapture", "后台采集任务异常：${error.javaClass.simpleName}")
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val captureMutex = Mutex()
     private val deduplicator = BillDeduplicator(
         windowMs = 20_000L,
-        repeatScreenWindowMs = 120_000L
+        repeatScreenWindowMs = 120_000L,
+        monotonicNowMs = { SystemClock.elapsedRealtime() }
     )
     private val overlayManager = ConfirmOverlayManager(context)
     private val unmatchedAiFallback = UnmatchedBillAiFallback()
     @Volatile
     private var cachedSettings: AppSettings = AppSettings()
+    @Volatile
+    private var snapshotReady: Boolean = false
+
+    private fun launchCapture(block: suspend CoroutineScope.() -> Unit) =
+        scope.launch {
+            try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                android.util.Log.e("BillCapture", "采集任务失败：${e.javaClass.simpleName}")
+            }
+        }
 
     init {
-        scope.launch {
-            settingsStore.settingsFlow.collectLatest { cachedSettings = it }
+        launchCapture {
+            settingsStore.settingsFlow.collectLatest {
+                cachedSettings = it
+                snapshotReady = true
+            }
         }
+    }
+
+    internal fun allowsNotification(pkg: String): Boolean {
+        // On cold start before DataStore emits its first snapshot, allow through to async processCandidate
+        // which strictly re-reads live settingsStore.current() before persisting anything (never drop first payment!).
+        if (!snapshotReady) return true
+        val s = cachedSettings
+        return s.autoLedgerEnabled && s.listenNotifications &&
+            isSourcePackageAuthorized(s, CaptureSource.NOTIFICATION, pkg)
     }
     private val inFlightLock = Any()
     private val inFlightCandidates = ArrayList<BillCandidate>()
@@ -94,7 +123,7 @@ class BillCaptureCoordinator(
         bypassEnabledCheck: Boolean = false,
         bypassDedup: Boolean = false
     ) {
-        scope.launch {
+        launchCapture {
             processCandidate(candidate, sourcePackage, bypassEnabledCheck, bypassDedup)
         }
     }
@@ -226,71 +255,98 @@ class BillCaptureCoordinator(
         }
 
         var acceptedByDedup = false
-        if (!bypassDedup) {
-            // If the floating confirmation popup is already showing/queued OR its IO commit/ignore is still in-flight, don't flicker/re-pop
-            if (overlayManager.hasPendingMatch(candidate) || hasInFlightMatch(candidate)) {
-                return
+        // Always guard against concurrent active overlay or in-flight commit even on manual retry
+        if (overlayManager.hasPendingMatch(candidate) || hasInFlightMatch(candidate)) {
+            return
+        }
+
+        suspend fun runDedupEval(): DedupDecision = deduplicator.evaluateForCapture(
+            candidate = candidate,
+            bypassShortCooldown = bypassDedup,
+            findDbRecentList = { fp, win, refTs -> repository.findRecentDuplicates(fp, win, refTs) },
+            findDbRecentCrossChannelList = { type, amount, win, refTs ->
+                repository.findRecentListByAmountAndType(type, amount, win, refTs)
             }
+        )
 
-            val decision = deduplicator.evaluate(
-                candidate = candidate,
-                findDbRecentList = { fp, win, refTs -> repository.findRecentDuplicates(fp, win, refTs) },
-                findDbRecentCrossChannelList = { type, amount, win, refTs ->
-                    repository.findRecentListByAmountAndType(type, amount, win, refTs)
-                }
-            )
+        var decision = runDedupEval()
+        if (decision is DedupDecision.MergeIntoExisting) {
+            val existing = repository.getTransactionById(decision.existingTransactionId)
+            if (existing != null) {
+                val newMerchant = decision.betterMerchant ?: existing.merchant
+                val newMethod = decision.betterPaymentMethod ?: existing.paymentMethod
+                val reClassified = if (decision.betterMerchant != null) {
+                    runCatching {
+                        classifier.classify(
+                            merchant = newMerchant,
+                            rawSummary = candidate.rawSummary,
+                            amountCents = existing.amountCents,
+                            type = TransactionType.fromName(existing.type),
+                            settings = settings
+                        )
+                    }.getOrNull()
+                } else null
 
-            when (decision) {
-                is DedupDecision.DropDuplicate -> {
+                val updated = repository.mergeTransactionMetadata(
+                    id = existing.id,
+                    merchant = decision.betterMerchant,
+                    paymentMethod = decision.betterPaymentMethod,
+                    categoryId = reClassified?.categoryId,
+                    categoryName = reClassified?.categoryName
+                )
+                if (updated) {
+                    deduplicator.confirmMerged(existing.id, decision.betterMerchant, decision.betterPaymentMethod)
                     repository.logCapture(
                         source = candidate.source.name,
                         packageName = sourcePackage,
-                        status = CaptureStatus.IGNORED_DUPLICATE,
-                        summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)} (${decision.reason})",
+                        status = CaptureStatus.MERGED,
+                        summary = "合并补全：商户=$newMerchant / 方式=$newMethod",
                         rawText = candidate.rawSummary
                     )
                     return
                 }
-
-                is DedupDecision.MergeIntoExisting -> {
-                    val existing = repository.getTransactionById(decision.existingTransactionId)
-                    if (existing != null) {
-                        val newMerchant = decision.betterMerchant ?: existing.merchant
-                        val newMethod = decision.betterPaymentMethod ?: existing.paymentMethod
-                        val reClassified = if (decision.betterMerchant != null) {
-                            classifier.classify(
-                                merchant = newMerchant,
-                                rawSummary = candidate.rawSummary,
-                                amountCents = existing.amountCents,
-                                type = TransactionType.fromName(existing.type),
-                                settings = settings
-                            )
-                        } else null
-
-                        repository.updateTransaction(
-                            existing.copy(
-                                merchant = newMerchant,
-                                paymentMethod = newMethod,
-                                categoryId = reClassified?.categoryId ?: existing.categoryId,
-                                categoryName = reClassified?.categoryName ?: existing.categoryName
-                            ),
-                            learnMerchant = false
-                        )
-                        repository.logCapture(
-                            source = candidate.source.name,
-                            packageName = sourcePackage,
-                            status = CaptureStatus.MERGED,
-                            summary = "合并补全：商户=$newMerchant / 方式=$newMethod",
-                            rawText = candidate.rawSummary
-                        )
-                    }
-                    return
-                }
-
-                DedupDecision.AcceptNew -> {
-                    acceptedByDedup = true
-                }
             }
+            // Target row was deleted before merge: invalidate stale cache and re-evaluate once
+            deduplicator.invalidateByTxId(decision.existingTransactionId)
+            decision = runDedupEval()
+        }
+
+        when (decision) {
+            is DedupDecision.DropDuplicate -> {
+                repository.logCapture(
+                    source = candidate.source.name,
+                    packageName = sourcePackage,
+                    status = CaptureStatus.IGNORED_DUPLICATE,
+                    summary = "${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)} (${decision.reason})",
+                    rawText = candidate.rawSummary
+                )
+                return
+            }
+            is DedupDecision.MergeIntoExisting -> return
+            DedupDecision.AcceptNew -> {
+                acceptedByDedup = true
+            }
+        }
+
+        val canDrawOverlay = Settings.canDrawOverlays(context)
+        if (settings.recordMode == RecordMode.FLOATING_CONFIRM && !canDrawOverlay) {
+            // NEVER silently bypass user confirmation when user selected FLOATING_CONFIRM!
+            if (acceptedByDedup) withContext(NonCancellable) { deduplicator.releasePending(candidate) }
+            repository.logCapture(
+                source = candidate.source.name,
+                packageName = sourcePackage,
+                status = CaptureStatus.UNMATCHED,
+                summary = "悬浮窗未授权，已拦截静默直存：${candidate.channel.shortLabel} ${MoneyFormat.centsToDisplay(candidate.amountCents, candidate.type)}",
+                rawText = candidate.rawSummary
+            )
+            NotificationHelper.showOverlayRequiredNotification(
+                context = context,
+                amountCents = candidate.amountCents,
+                type = candidate.type,
+                merchant = candidate.merchant,
+                channel = candidate.channel
+            )
+            return
         }
 
         val classification = try {
@@ -306,16 +362,13 @@ class BillCaptureCoordinator(
                 if (acceptedByDedup) withContext(NonCancellable) { deduplicator.releasePending(candidate) }
                 throw t
             }
-            // Fall back to local default category so a transient classifier error never silently drops a real payment
-            val fallbackCat = repository.getCategoriesByType(candidate.type).lastOrNull()
+            val fallbackCat = runCatching { repository.getCategoriesByType(candidate.type).lastOrNull() }.getOrNull()
             ClassificationResult(
                 categoryId = fallbackCat?.id ?: 0L,
                 categoryName = fallbackCat?.name ?: candidate.type.label,
                 matchedTier = com.pocket.autoledger.classifier.MatchTier.DEFAULT_FALLBACK
             )
         }
-
-        val canDrawOverlay = Settings.canDrawOverlays(context)
 
         if (settings.recordMode == RecordMode.FLOATING_CONFIRM && canDrawOverlay) {
             val allCategories = try {

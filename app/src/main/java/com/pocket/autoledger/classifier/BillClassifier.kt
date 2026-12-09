@@ -2,7 +2,6 @@ package com.pocket.autoledger.classifier
 
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.model.RuleMatchMode
-import com.pocket.autoledger.data.model.RuleSource
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.data.prefs.AppSettings
 import com.pocket.autoledger.data.repository.LedgerRepository
@@ -34,20 +33,15 @@ class BillClassifier(
         settings: AppSettings
     ): ClassificationResult {
         val categories = repository.getCategoriesByType(type)
-        val fallbackCategory = categories.lastOrNull()
-            ?: CategoryEntity(
-                id = 0L,
-                name = when (type) {
-                    TransactionType.EXPENSE -> "其他支出"
-                    TransactionType.INCOME -> "其他收入"
-                    TransactionType.TRANSFER -> "内部转账"
-                },
-                type = type.name,
-                iconKey = "more_horiz",
-                colorHex = 0xFF546E7A,
-                sortOrder = 99,
-                isSystem = true
-            )
+        val names = when (type) {
+            TransactionType.EXPENSE -> listOf("其他支出", "其他")
+            TransactionType.INCOME -> listOf("其他收入", "其他")
+            TransactionType.TRANSFER -> listOf("内部转账", "其他")
+        }
+        val fallbackCategory = names.firstNotNullOfOrNull { name ->
+            categories.firstOrNull { it.name == name && it.id > 0L }
+        } ?: categories.filter { it.id > 0L }.minByOrNull { it.id }
+            ?: throw IllegalStateException("账本缺少${type.label}分类，无法返回有效分类 ID")
 
         // Transfers use the default transfer category directly unless custom rule exists
         val rules = repository.getRulesForType(type)
@@ -121,14 +115,7 @@ class BillClassifier(
             )
             val matchedCat: CategoryEntity? = categories.firstOrNull { it.name == aiCategoryName }
             if (matchedCat != null) {
-                // Save back to local rule cache so next purchase is instant & offline
-                repository.learnMerchantRule(
-                    merchant = normalizedMerchant,
-                    categoryId = matchedCat.id,
-                    categoryName = matchedCat.name,
-                    type = type,
-                    source = RuleSource.AI_LEARNED
-                )
+                // 没有原子条件插入接口；AI 结果仅用于本次分类，不覆盖用户规则。
                 return ClassificationResult(
                     categoryId = matchedCat.id,
                     categoryName = matchedCat.name,

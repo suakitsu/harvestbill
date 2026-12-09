@@ -27,7 +27,12 @@ object NotificationHelper {
     const val CHANNEL_AUTO_RECORD = "auto_ledger_records"
     const val KEEP_ALIVE_NOTIF_ID = 1001
 
+    @Volatile
+    private var channelsReady = false
+
+    @Synchronized
     fun ensureChannels(context: Context) {
+        if (channelsReady || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_KEEP_ALIVE) }
 
@@ -50,8 +55,8 @@ object NotificationHelper {
             description = "静默自动记账完成后的金额与分类摘要提醒"
         }
 
-        manager.createNotificationChannel(keepAlive)
-        manager.createNotificationChannel(records)
+        manager.createNotificationChannels(listOf(keepAlive, records))
+        channelsReady = true
     }
 
     fun buildKeepAliveNotification(context: Context, accessibilityAlive: Boolean): Notification {
@@ -117,11 +122,16 @@ object NotificationHelper {
         ensureChannels(context)
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            data = android.net.Uri.Builder()
+                .scheme("autoledger")
+                .authority("transaction")
+                .appendPath(txId.toString())
+                .build()
             putExtra("open_tx_id", txId)
         }
         val pi = PendingIntent.getActivity(
             context,
-            (txId % Int.MAX_VALUE).toInt(),
+            0,
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -130,12 +140,50 @@ object NotificationHelper {
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("已自动记账 $amountStr · $categoryName")
             .setContentText("${channel.shortLabel} | $merchant（点击可修改分类）")
+            .setSilent(true)
             .setAutoCancel(true)
             .setContentIntent(pi)
             .build()
 
         runCatching {
-            NotificationManagerCompat.from(context).notify((2000 + (txId % 10000)).toInt(), notif)
+            NotificationManagerCompat.from(context).notify(txId.toString(), 2000, notif)
+        }
+    }
+
+    fun showOverlayRequiredNotification(
+        context: Context,
+        amountCents: Long,
+        type: TransactionType,
+        merchant: String,
+        channel: PaymentChannel
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            2099,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val amountStr = MoneyFormat.centsToDisplay(amountCents, type)
+        val notif = NotificationCompat.Builder(context, CHANNEL_AUTO_RECORD)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("待确认账单 $amountStr（缺少悬浮窗权限）")
+            .setContentText("${channel.shortLabel} | $merchant（已拦截直存，请开启悬浮窗后确认）")
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify("overlay_pending", 2099, notif)
         }
     }
 }

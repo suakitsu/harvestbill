@@ -74,8 +74,10 @@ object HyperOsHelper {
             context.contentResolver,
             "enabled_notification_listeners"
         ) ?: return false
-        val expected = ComponentName(context, PaymentNotificationService::class.java).flattenToString()
-        return flat.contains(expected) || flat.contains(context.packageName)
+        val expected = ComponentName(context, PaymentNotificationService::class.java)
+        return flat.split(':').any {
+            ComponentName.unflattenFromString(it.trim()) == expected
+        }
     }
 
     fun openAppDetails(context: Context) {

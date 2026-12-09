@@ -110,6 +110,8 @@ object DynamicRuleEngine {
         OkHttpClient.Builder()
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -135,6 +137,16 @@ object DynamicRuleEngine {
     fun allScreenRulePackages(): Set<String> = buildSet {
         addAll(activePack.extraEcommercePackages.keys)
         activePack.screenRules.filter { it.enabled }.forEach { addAll(it.packageNames) }
+    }
+    fun allNotificationRulePackages(): Set<String> {
+        val pack = activePack
+        return buildSet {
+            addAll(pack.extraSmsPackages)
+            addAll(pack.extraBankPackages)
+            pack.notificationRules.filter { it.enabled }.forEach { rule ->
+                addAll(rule.packagePatterns.filter { '.' in it })
+            }
+        }
     }
     fun extraSmsPackages(): Set<String> = activePack.extraSmsPackages
     fun extraBankPackages(): Set<String> = activePack.extraBankPackages
@@ -267,9 +279,8 @@ object DynamicRuleEngine {
 
         ioMutex.withLock {
             val userFile = File(context.filesDir, USER_FILE)
-            val root = if (userFile.exists()) {
-                runCatching { JSONObject(userFile.readText(Charsets.UTF_8)) }.getOrNull()
-            } else null
+            val root = runCatching { readLayerText(userFile)?.let { JSONObject(it) } }
+                .getOrElse { return@withLock Result.failure(it) }
             val json = root ?: JSONObject().apply {
                 put("version", maxOf(builtInPack.version, remotePack?.version ?: 1, 2))
                 put("updatedAt", "自定义")
@@ -297,11 +308,6 @@ object DynamicRuleEngine {
                         put("enabled", true)
                     }
                 )
-                val pkgMap = json.optJSONObject("extraEcommercePackages")
-                    ?: JSONObject().also { json.put("extraEcommercePackages", it) }
-                if (cleanPkg.contains('.')) {
-                    pkgMap.put(cleanPkg, channel.name)
-                }
             } else {
                 val arr = json.optJSONArray("notificationRules") ?: JSONArray().also { json.put("notificationRules", it) }
                 arr.put(
@@ -311,8 +317,21 @@ object DynamicRuleEngine {
                         put("packagePatterns", JSONArray().put(cleanPkg))
                         put("titleKeywords", JSONArray())
                         put("mustContainAny", JSONArray().put(cleanTrigger))
-                        put("mustContainActionAny", JSONArray(listOf("支付", "付款", "消费", "支出", "扣款", "入账", "收款", "退款", "成功")))
-                        put("excludeAny", JSONArray(listOf("验证码", "校验码", "登录", "失败", "待支付")))
+                        val debit = listOf("支付成功", "付款成功", "消费", "支出", "扣款", "已支付", "已付款")
+                        val credit = listOf("已收款", "收款成功", "到账", "入账", "退款", "向您转账", "存入")
+                        val move = listOf("提现", "转入余额宝", "转入零钱通", "信用卡还款", "花呗还款")
+                        val actions = when (type) {
+                            TransactionType.INCOME -> credit + "收款"
+                            TransactionType.TRANSFER -> move + "转账成功"
+                            else -> debit
+                        }
+                        val opposite = when (type) {
+                            TransactionType.INCOME -> listOf("支出", "已扣款", "对方已收款") + move
+                            TransactionType.TRANSFER -> listOf("退款", "向您转账", "消费成功")
+                            else -> credit + move
+                        }
+                        put("mustContainActionAny", JSONArray(actions))
+                        put("excludeAny", JSONArray(listOf("验证码", "校验码", "登录", "失败", "待支付", "待付款") + opposite))
                         put("type", type.name)
                         put("channel", channel.name)
                         put("defaultMerchant", cleanName)
@@ -326,7 +345,7 @@ object DynamicRuleEngine {
             if (serialized.toByteArray(Charsets.UTF_8).size > MAX_JSON_BYTES) {
                 return@withLock Result.failure(IllegalStateException("本地自定义规则文件已达 512KB 上限"))
             }
-            val parsed = parseRulePackJson(serialized).getOrElse {
+            val parsed = parseRulePackJson(serialized, true).getOrElse {
                 return@withLock Result.failure(it)
             }
             writeAtomically(context.filesDir, userFile, serialized).onFailure {
@@ -342,8 +361,8 @@ object DynamicRuleEngine {
             mutationEpoch.incrementAndGet()
             val fRemote = File(context.filesDir, REMOTE_FILE)
             val fUser = File(context.filesDir, USER_FILE)
-            val remoteCleared = !fRemote.exists() || fRemote.delete()
-            val userCleared = !fUser.exists() || fUser.delete()
+            val remoteCleared = deleteLayer(fRemote)
+            val userCleared = deleteLayer(fUser)
             // Always synchronize memory with actual disk state so partial failure never causes memory/disk drift
             remotePack = readPackFile(fRemote)
             userPack = readPackFile(fUser)
@@ -358,13 +377,8 @@ object DynamicRuleEngine {
     suspend fun exportActiveJson(context: Context): String = withContext(Dispatchers.IO) {
         ioMutex.withLock {
             val fUser = File(context.filesDir, USER_FILE)
-            if (fUser.exists()) {
-                runCatching { return@withLock fUser.readText(Charsets.UTF_8) }
-            }
-            val fRemote = File(context.filesDir, REMOTE_FILE)
-            if (fRemote.exists()) {
-                runCatching { return@withLock fRemote.readText(Charsets.UTF_8) }
-            }
+            readLayerText(fUser)?.let { return@withLock it }
+            readLayerText(File(context.filesDir, REMOTE_FILE))?.let { return@withLock it }
             runCatching {
                 context.assets.open(ASSET_FILE).bufferedReader(Charsets.UTF_8).use { it.readText() }
             }.getOrDefault("{}")
@@ -399,10 +413,11 @@ object DynamicRuleEngine {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString(" ")
-        if (GLOBAL_NON_TX_HINTS.any { combinedEvidence.contains(it) }) return null
+        if (GLOBAL_NON_TX_HINTS.any { combinedEvidence.contains(it) } ||
+            NotificationBillParser.isExplicitlyRejected(title, text, bigText)) return null
 
         for (rawText in candidateTexts) {
-            matchNotificationSingle(pack, packageName, title, rawText, nowMs)?.let { return it }
+            matchNotificationSingle(pack, packageName, title, rawText, nowMs, combinedEvidence)?.let { return it }
         }
         return null
     }
@@ -412,7 +427,8 @@ object DynamicRuleEngine {
         packageName: String,
         title: String,
         primaryText: String,
-        nowMs: Long
+        nowMs: Long,
+        evidence: String
     ): BillCandidate? {
         val body = listOf(title, primaryText)
             .map { it.trim() }
@@ -449,7 +465,9 @@ object DynamicRuleEngine {
             if (rule.mustContainActionAny.isNotEmpty() &&
                 rule.mustContainActionAny.none { kw -> body.contains(kw, ignoreCase = true) }
             ) continue
-            if (rule.excludeAny.any { ex -> body.contains(ex, ignoreCase = true) }) continue
+            if (rule.excludeAny.any { ex -> evidence.contains(ex, ignoreCase = true) }) continue
+            val refund = CaptureEvidence.refundNotice(evidence)
+            if (refund && rule.type != TransactionType.INCOME) continue
 
             // For EXPENSE rules, prefer explicit actual-paid / actual-debit amount when message lists both original & actual;
             // For INCOME/refund rules (e.g. "原订单实付100元，本次退款金额20元"), ALWAYS honor the rule's own amountRegex first!
@@ -457,7 +475,9 @@ object DynamicRuleEngine {
                 ACTUAL_PAID_NOTIF_REGEX.find(sanitizedBody)?.groupValues?.getOrNull(1)
                     ?.let { ParserUtils.parsePlainDecimal(it) }
             } else null
-            val amountCents = explicitPaidCents ?: if (rule.rawAmountPattern.isNotBlank()) {
+            val amountCents = if (refund) {
+                CaptureEvidence.refund(evidence) ?: continue
+            } else explicitPaidCents ?: if (rule.rawAmountPattern.isNotBlank()) {
                 val regex = rule.amountRegex ?: continue
                 regex.find(sanitizedBody)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
                     ?: continue
@@ -522,6 +542,7 @@ object DynamicRuleEngine {
             } else -1
             if (cutoffIdx == 0) continue
             val header = if (cutoffIdx > 0) cleaned.subList(0, cutoffIdx) else cleaned.take(32)
+            if (CaptureEvidence.negativeScreen(header)) continue
 
             if (rule.triggerAny.none { trig ->
                     header.any { line ->
@@ -599,34 +620,45 @@ object DynamicRuleEngine {
         return null
     }
 
-    private fun readPackFile(file: File): CaptureRulePack? {
-        if (!file.exists() || file.length() > MAX_JSON_BYTES) return null
-        return runCatching { file.readText(Charsets.UTF_8) }
-            .getOrNull()
-            ?.let { parseRulePackJson(it).getOrNull() }
+    private fun backup(file: File) = File(file.parentFile, file.name + ".bak")
+
+    private fun readLayerText(file: File): String? {
+        val copies = listOf(file, backup(file)).filter { it.exists() }
+        if (copies.isEmpty()) return null
+        for (copy in copies) {
+            val value = runCatching {
+                require(copy.length() in 1L..MAX_JSON_BYTES.toLong())
+                copy.readText(Charsets.UTF_8).also { parseRulePackJson(it, true).getOrThrow() }
+            }.getOrNull()
+            if (value != null) return value
+        }
+        throw IllegalStateException("规则文件及其备份均不可读：${file.name}，请先导出原文件或显式重置")
+    }
+
+    private fun readPackFile(file: File): CaptureRulePack? =
+        runCatching { readLayerText(file)?.let { parseRulePackJson(it, true).getOrThrow() } }.getOrNull()
+
+    private fun deleteLayer(file: File): Boolean {
+        val bak = backup(file)
+        if (bak.exists() && !bak.delete()) return false
+        return !file.exists() || file.delete()
     }
 
     private fun writeAtomically(dir: File, target: File, content: String): Result<Unit> = runCatching {
+        // 添加和整包导入都不得默默覆盖损坏的用户层。
+        if (target.name == USER_FILE) readLayerText(target)
         val tmp = File.createTempFile("rules_", ".tmp", dir)
         try {
-            tmp.writeText(content, Charsets.UTF_8)
-            if (target.exists() && !tmp.renameTo(target)) {
-                // On some Android filesystems renameTo fails when target exists; replace via backup
-                val bak = File(dir, "${target.name}.bak")
-                if (bak.exists()) bak.delete()
-                if (!target.renameTo(bak)) {
-                    throw IllegalStateException("无法替换本地规则文件")
-                }
-                if (!tmp.renameTo(target)) {
-                    bak.renameTo(target)
-                    throw IllegalStateException("无法提交新规则文件")
-                }
-                bak.delete()
-            } else if (!target.exists() && !tmp.renameTo(target)) {
-                throw IllegalStateException("无法写入本地规则文件")
+            tmp.outputStream().use {
+                it.write(content.toByteArray(Charsets.UTF_8))
+                it.fd.sync()
             }
+            // 同目录 Android/Linux rename 原子替换；失败时保留原文件和旧备份。
+            check(tmp.renameTo(target)) { "无法原子提交规则文件：${target.name}" }
+            backup(target).delete()
+            Unit
         } finally {
-            if (tmp.exists()) tmp.delete()
+            tmp.delete()
         }
     }
 
@@ -721,9 +753,10 @@ object DynamicRuleEngine {
         obj.optJSONObject("extraEcommercePackages")?.let { mapObj ->
             val keys = mapObj.keys()
             while (keys.hasNext()) {
-                val pkg = keys.next().trim()
+                val rawKey = keys.next()
+                val pkg = rawKey.trim()
                 if (pkg.isNotBlank()) {
-                    ecomMap[pkg] = PaymentChannel.fromName(mapObj.optString(pkg, "OTHER"))
+                    ecomMap[pkg] = PaymentChannel.fromName(mapObj.optString(rawKey, "OTHER"))
                 }
             }
         }
@@ -735,7 +768,8 @@ object DynamicRuleEngine {
 
         val notifRules = buildList {
             val arr = obj.optJSONArray("notificationRules") ?: JSONArray()
-            for (i in 0 until minOf(arr.length(), 200)) {
+            require(arr.length() <= 200) { "通知规则不能超过 200 条" }
+            for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val id = item.optString("id", "notif_$i").trim().ifBlank { "notif_$i" }
                 val name = item.optString("name", id).trim()
@@ -750,6 +784,9 @@ object DynamicRuleEngine {
                 val compiledAmt = if (rawAmt.isNotBlank()) {
                     safeCompileRegex(rawAmt) ?: throw IllegalArgumentException("规则「$name」金额正则无效或过长")
                 } else null
+                require(compiledAmt == null || compiledAmt.toPattern().matcher("").groupCount() >= 1) {
+                    "规则「$name」金额正则至少需要一个捕获组"
+                }
                 val compiledMer = if (rawMer.isNotBlank()) {
                     safeCompileRegex(rawMer) ?: throw IllegalArgumentException("规则「$name」商户正则无效或过长")
                 } else null
@@ -783,7 +820,8 @@ object DynamicRuleEngine {
 
         val screenRules = buildList {
             val arr = obj.optJSONArray("screenRules") ?: JSONArray()
-            for (i in 0 until minOf(arr.length(), 100)) {
+            require(arr.length() <= 100) { "屏幕规则不能超过 100 条" }
+            for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val id = item.optString("id", "screen_$i").trim().ifBlank { "screen_$i" }
                 val name = item.optString("name", id).trim()
@@ -809,6 +847,11 @@ object DynamicRuleEngine {
             }
         }
 
+        if (requireRulePackSchema) {
+            require(notifRules.isNotEmpty() || screenRules.isNotEmpty() || ecomMap.isNotEmpty() ||
+                smsPkgs.isNotEmpty() || bankPkgs.isNotEmpty() || allowClasses.isNotEmpty() ||
+                genericMerchants.isNotEmpty()) { "规则包没有有效内容，未覆盖旧规则" }
+        }
         CaptureRulePack(
             version = version,
             updatedAt = updatedAt,
@@ -825,8 +868,68 @@ object DynamicRuleEngine {
 
     private fun safeCompileRegex(pattern: String): Regex? {
         if (pattern.isBlank() || pattern.length > MAX_REGEX_LENGTH) return null
-        // Reject catastrophic nested-quantifier patterns like (a+)+
-        if (NESTED_QUANTIFIER_REGEX.containsMatchIn(pattern)) return null
+        data class Group(var branch: Boolean = false, var variable: Boolean = false)
+        val stack = mutableListOf(Group())
+        var i = 0
+        var inClass = false
+        var closed: Group? = null
+        while (i < pattern.length) {
+            val c = pattern[i++]
+            if (c == '\\') {
+                val next = pattern.getOrNull(i++) ?: return null
+                if (next in '1'..'9' || next == 'k' || next == 'Q') return null
+                closed = null
+                continue
+            }
+            if (inClass) {
+                if (c == '[') return null
+                if (c == ']') inClass = false
+                continue
+            }
+            when (c) {
+                '[' -> { inClass = true; closed = null }
+                '(' -> {
+                    if (pattern.getOrNull(i) == '?') {
+                        if (pattern.getOrNull(i + 1) !in listOf(':', '=', '!')) return null
+                        i += 2
+                    }
+                    stack.add(Group())
+                    closed = null
+                }
+                ')' -> {
+                    if (stack.size < 2) return null
+                    val inner = stack.removeAt(stack.lastIndex)
+                    val outer = stack.last()
+                    outer.branch = outer.branch || inner.branch
+                    outer.variable = outer.variable || inner.variable
+                    closed = inner
+                }
+                '|' -> { stack.last().branch = true; closed = null }
+                '*', '+', '?', '{' -> {
+                    var repeated = c != '?'
+                    var variable = true
+                    if (c == '{') {
+                        val end = pattern.indexOf('}', i)
+                        if (end < i) return null
+                        val range = pattern.substring(i, end).split(',')
+                        if (range.size !in 1..2) return null
+                        val min = range.first().toIntOrNull() ?: return null
+                        val max = if (range.size == 1) min else if (range[1].isEmpty()) {
+                            Int.MAX_VALUE
+                        } else range[1].toIntOrNull() ?: return null
+                        repeated = max > 1
+                        variable = min != max
+                        i = end + 1
+                    }
+                    if (repeated && closed?.let { it.branch || it.variable } == true) return null
+                    stack.last().variable = stack.last().variable || variable
+                    if (pattern.getOrNull(i) == '?' || pattern.getOrNull(i) == '+') i++
+                    closed = null
+                }
+                else -> closed = null
+            }
+        }
+        if (inClass || stack.size != 1) return null
         return runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()
     }
 
@@ -834,13 +937,12 @@ object DynamicRuleEngine {
         if (this == null) return emptyList()
         return buildList {
             for (i in 0 until length()) {
-                val v = optString(i, "").trim()
+                val v = (opt(i) as? String)?.trim().orEmpty()
                 if (v.isNotEmpty()) add(v)
             }
         }
     }
 
-    private val NESTED_QUANTIFIER_REGEX = Regex("""\([^)]*[+*][^)]*\)[+*]""")
 
     private val WECHAT_EXACT_OFFICIAL_TITLES = setOf(
         "微信支付", "微信收款", "微信收款助手", "服务通知"
@@ -867,10 +969,7 @@ object DynamicRuleEngine {
 
     private val mutationEpoch = AtomicLong(0L)
 
-    private val ACTUAL_PAID_NOTIF_REGEX = Regex(
-        """(?:实际扣款|实际支付|实付金额|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
-        RegexOption.IGNORE_CASE
-    )
+    private val ACTUAL_PAID_NOTIF_REGEX = CaptureEvidence.actual
 
     private val BALANCE_STRIP_REGEX = Regex(
         """(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)(?:\s*为)?\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""

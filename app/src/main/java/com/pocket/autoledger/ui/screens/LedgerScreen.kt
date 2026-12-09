@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -57,7 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -119,7 +120,23 @@ import java.time.YearMonth
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
-
+@Composable
+internal fun FitMoney(
+    text: String, fontSize: androidx.compose.ui.unit.TextUnit,
+    fontWeight: FontWeight, color: Color, modifier: Modifier = Modifier,
+    letterSpacing: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
+    maxLines: Int = 1, overflow: TextOverflow = TextOverflow.Clip
+) {
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val style = androidx.compose.material3.LocalTextStyle.current.copy(
+        fontSize = fontSize, fontWeight = fontWeight, letterSpacing = letterSpacing)
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier) {
+        val natural = measurer.measure(text, style = style, softWrap = false).size.width.coerceAtLeast(1)
+        val ratio = (constraints.maxWidth.toFloat() / natural).coerceIn(0.01f, 1f)
+        Text(text, color = color, style = style.copy(fontSize = fontSize * ratio),
+            maxLines = maxLines, softWrap = false, overflow = overflow)
+    }
+}
 @Composable
 fun LedgerScreen(
     viewModel: MainViewModel,
@@ -131,15 +148,20 @@ fun LedgerScreen(
     onOpenVoiceAi: () -> Unit = {},
     showHeaderAiShortcut: Boolean = false
 ) {
-    val selectedMonth by viewModel.selectedMonth.collectAsState()
-    val summary by viewModel.monthlySummary.collectAsState()
-    val monthlyTransactions by viewModel.monthlyTransactions.collectAsState()
-    val transactions by viewModel.displayedTransactions.collectAsState()
-    val ledgerFilter by viewModel.ledgerFilter.collectAsState()
-    val categories by viewModel.categories.collectAsState()
-    val searchQuery by viewModel.searchQuery.collectAsState()
-    val health by viewModel.permissionHealth.collectAsState()
-
+    val snap by viewModel.monthSnapshot.collectAsStateWithLifecycle()
+    val (selectedMonth, monthlyTransactions, summary) = snap
+    val searchRows by viewModel.displayedTransactions.collectAsStateWithLifecycle()
+    val dayRows by viewModel.ledgerDayRows.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val ledgerFilter by viewModel.ledgerFilter.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
+val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledgerFilter) {
+    if (searchQuery.isNotBlank()) searchRows else monthlyTransactions.filter {
+        ledgerFilter.txType == null || it.type == ledgerFilter.txType?.name
+    }
+}
     var showSearch by remember { mutableStateOf(false) }
     var editingTx by remember { mutableStateOf<TransactionEntity?>(null) }
     var openedSwipeTxId by remember { mutableStateOf<Long?>(null) }
@@ -152,7 +174,10 @@ fun LedgerScreen(
     }
 
     val categoryMap = remember(categories) { categories.associateBy { it.id } }
-    val dayFmt = remember { SimpleDateFormat("MM月dd日 EEEE", Locale.CHINA) }
+    val dayFmt = remember { SimpleDateFormat("yyyy年MM月dd日 EEEE", Locale.CHINA) }
+    val pinnedFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA) }
+    val subtotalSource = if (searchQuery.isBlank()) monthlyTransactions else searchRows
+    val byDay = remember(subtotalSource) { subtotalSource.groupBy { dayFmt.format(Date(it.timestamp)) } }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
     val pinnedItems = remember(transactions) {
@@ -223,7 +248,7 @@ fun LedgerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val alive = health.accessibilityConnected
+                    val alive = settings.autoLedgerEnabled && health.accessibilityConnected
                     Surface(
                         shape = RoundedCornerShape(20.dp),
                         color = if (alive) Color(0xFFECFDF5) else GlassPrimarySoft,
@@ -243,6 +268,7 @@ fun LedgerScreen(
                             )
                             Text(
                                 text = when {
+                                    !settings.autoLedgerEnabled -> "已暂停"
                                     alive && showHeaderAiShortcut -> "守护中"
                                     alive -> "自动守护中"
                                     showHeaderAiShortcut -> "开自动"
@@ -484,7 +510,7 @@ fun LedgerScreen(
                     SwipeableTransactionCard(
                         tx = tx,
                         category = cat,
-                        timeText = timeFmt.format(Date(tx.timestamp)),
+                        timeText = pinnedFmt.format(Date(tx.timestamp)),
                         isOpened = openedSwipeTxId == tx.id,
                         showTopMenu = longPressMenuTxId == tx.id,
                         onOpenChange = { open ->
@@ -519,13 +545,13 @@ fun LedgerScreen(
             }
 
             grouped.forEach { (dayLabel, dayItems) ->
-                val dayExpense = dayItems
+                val dayExpense = byDay[dayLabel].orEmpty()
                     .filter { it.type == TransactionType.EXPENSE.name }
                     .sumOf { it.amountCents }
-                val dayIncome = dayItems
+                val dayIncome = byDay[dayLabel].orEmpty()
                     .filter { it.type == TransactionType.INCOME.name }
                     .sumOf { it.amountCents }
-                val dayOther = dayItems
+                val dayOther = byDay[dayLabel].orEmpty()
                     .filter { it.type == TransactionType.TRANSFER.name }
                     .sumOf { it.amountCents }
 
@@ -780,7 +806,7 @@ private fun FrostedHeroCard(
             }
 
             Spacer(Modifier.height(6.dp))
-            Text(
+            FitMoney(
                 text = "¥${MoneyFormat.centsToYuanString(expenseCents)}",
                 fontSize = 35.sp,
                 fontWeight = FontWeight.Bold,
@@ -803,7 +829,7 @@ private fun FrostedHeroCard(
                 ) {
                     Text("本月收入", fontSize = 11.sp, color = InkSecondary)
                     Spacer(Modifier.height(2.dp))
-                    Text(
+                    FitMoney(
                         text = "+¥${MoneyFormat.centsToYuanString(incomeCents)}",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -822,7 +848,7 @@ private fun FrostedHeroCard(
                 ) {
                     Text("其他记录", fontSize = 11.sp, color = InkSecondary)
                     Spacer(Modifier.height(2.dp))
-                    Text(
+                    FitMoney(
                         text = "¥${MoneyFormat.centsToYuanString(otherCents)}",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -841,7 +867,7 @@ private fun FrostedHeroCard(
                 ) {
                     Text("本月结余", fontSize = 11.sp, color = InkSecondary)
                     Spacer(Modifier.height(2.dp))
-                    Text(
+                    FitMoney(
                         text = "¥${MoneyFormat.centsToYuanString(balanceCents)}",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -1310,9 +1336,10 @@ private fun TransactionRowCard(
                     }
                     Text(
                         text = buildString {
+                            if (tx.isPinned) append("$timeText · ")
                             append(tx.categoryName)
                             if (tx.paymentMethod.isNotBlank()) append(" · ${tx.paymentMethod}")
-                            append(" · $timeText")
+                            if (!tx.isPinned) append(" · $timeText")
                         },
                         fontSize = 11.sp,
                         color = InkSecondary,
@@ -1333,8 +1360,8 @@ private fun TransactionRowCard(
 
             Spacer(Modifier.width(8.dp))
 
-            Column(horizontalAlignment = Alignment.End) {
-                Text(
+            Column(modifier = Modifier.widthIn(max = 144.dp), horizontalAlignment = Alignment.End) {
+                FitMoney(
                     text = MoneyFormat.centsToDisplay(tx.amountCents, txType),
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp,

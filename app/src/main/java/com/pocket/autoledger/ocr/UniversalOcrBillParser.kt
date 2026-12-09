@@ -38,12 +38,12 @@ object UniversalOcrBillParser {
     private val STRICT_SETTLEMENT_ANCHORS = listOf(
         "支付成功", "付款成功", "交易成功", "拼单成功", "收款成功", "退款成功",
         "已支付", "已付款", "已存入零钱", "转账成功", "扣款成功", "缴费成功", "充值成功",
-        "提现成功", "购买成功", "团购成功", "购券成功", "支付已完成"
+        "提现成功", "购买成功", "团购成功", "购券成功", "支付已完成", "对方已收款", "我已收款"
     )
 
     private val ALWAYS_NON_PAYMENT_STATUS_GUARDS = listOf(
         "待付款", "待支付", "立即支付", "去支付", "去结算", "提交订单", "确认订单",
-        "交易关闭", "等待付款", "订单已取消"
+        "交易关闭", "等待付款", "订单已取消", "未支付成功", "请转账", "待确认收款"
     )
 
     private val STRICT_NON_PAYMENT_GUARDS = listOf(
@@ -53,7 +53,7 @@ object UniversalOcrBillParser {
     )
 
     private val ACTUAL_PAID_LABELS = listOf(
-        "实际支付", "实际扣款", "实付金额", "实付款", "实付", "已支付", "已付款"
+        "实际支付", "实际扣款", "实付金额", "实付款", "实付"
     )
 
     private val SECONDARY_AMOUNT_LABELS = listOf(
@@ -83,7 +83,11 @@ object UniversalOcrBillParser {
 
     private val QUANTITY_LINE_REGEX = Regex("""^[xX×]\s*\d{1,3}$""")
     private val ARROW_AMOUNT_REGEX = Regex("""[¥￥]\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?\s*[>›»]$""")
-
+    private val CURRENCY_SPACE = Regex("""([¥￥])\s+([0-9IlOo])""")
+    private val DECIMAL_SPACE = Regex("""([0-9])\s*\.\s*([0-9]{1,2})(?![0-9])""")
+    private val CONFUSABLE_NUMBER = Regex("""([¥￥])([0-9IlOo,.]+)""")
+    private val DECIMAL_COMMA = Regex("""([¥￥][0-9]{1,12}),([0-9]{2})(?![0-9.])""")
+    private val STRAY_PREFIX = Regex("""^[0-9A-Za-z✓✔√○●|丨\[\]()]{1,2}\s*([¥￥]\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""")
     private val NOISE_EXACT = setOf(
         "完成", "已完成", "返回", "关闭", "支付成功", "付款成功", "交易成功", "下单成功", "拼单成功",
         "缴费成功", "充值成功", "扣款成功", "收款成功", "转账成功", "已支付", "已付款",
@@ -104,12 +108,36 @@ object UniversalOcrBillParser {
         "适用门店", "全部门店", "营业中", "详细步骤", "在线点"
     )
 
-    /**
-     * Explicit non-payment rejection gate shared with gallery AI rescue so clearly unpaid/closed/product
-     * screenshots NEVER bypass local rejection and call AI.
-     */
+    private val ORDER_ID = Regex(
+        """(?:商户订单号|商家订单号|交易单号|交易号|订单编号|订单号|流水号)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9_-]*)"""
+    )
+
+    private fun mainArea(lines: List<String>): List<String> {
+        val result = ArrayList<String>()
+        for (line in ParserUtils.cleanTexts(lines)) {
+            val cut = line.indexOfAny(FEED_CUTOFF)
+            val text = normalizeOcrAmountLine(if (cut < 0) line else line.substring(0, cut))
+            if (text.isNotBlank()) result.add(text)
+            if (cut >= 0) break
+        }
+        return result
+    }
+
+    private fun receiptDirection(text: String): TransactionType? = when {
+        text.contains("对方已收款") || text.contains("商家已收款") ||
+            text.contains("对方已收钱") -> TransactionType.EXPENSE
+        text.contains("我已收款") || text.contains("我已收钱") -> TransactionType.INCOME
+        else -> null
+    }
+
+    private fun summaryWithOrder(summary: String, order: String?): String =
+        if (order == null || summary.contains(order)) summary else "$summary | $order"
     fun isExplicitlyRejected(rawOcrLines: List<String>): Boolean {
-        val rawCleaned = ParserUtils.cleanTexts(rawOcrLines)
+        val rawCleaned = mainArea(rawOcrLines)
+        return rejectedMainArea(rawCleaned)
+    }
+
+    private fun rejectedMainArea(rawCleaned: List<String>): Boolean {
         if (rawCleaned.isEmpty()) return false
         if (rawCleaned.any { l -> ALWAYS_NON_PAYMENT_STATUS_GUARDS.any { g -> l == g || l.contains(g) } }) {
             return true
@@ -128,9 +156,7 @@ object UniversalOcrBillParser {
         strictPaymentContext: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): BillCandidate? {
-        val rawCleaned = ParserUtils.cleanTexts(rawOcrLines)
-            .map { normalizeOcrAmountLine(it) }
-            .filter { it.isNotEmpty() }
+        val rawCleaned = mainArea(rawOcrLines)
         if (rawCleaned.isEmpty()) return null
 
         // If auto-OCR fallback runs silently inside a WeChat chat screen, do NOT falsely trigger on old chat bubbles!
@@ -142,17 +168,16 @@ object UniversalOcrBillParser {
             rawCleaned.none { l -> DEDICATED_RECEIPT_ANCHORS.any { l.contains(it) } }
         if (strictPaymentContext && looksLikeChatTransferBubbleOnly) return null
 
-        // Reject closed/unpaid screens in BOTH strict and manual OCR modes so saved unpaid screenshots never become fake expenses
-        if (rawCleaned.any { l -> ALWAYS_NON_PAYMENT_STATUS_GUARDS.any { g -> l == g || l.contains(g) } }) {
-            return null
-        }
+        if (rejectedMainArea(rawCleaned)) return null
+        val fullMainText = rawCleaned.joinToString(" ")
+        val order = ORDER_ID.find(fullMainText)?.let { "订单号：" + it.groupValues[1] }
 
-        // Also reject pure product detail pages ("加入购物车" + "立即购买") when there is NO settlement proof even in manual OCR
-        val hasBuyButtons = rawCleaned.any { it.contains("加入购物车") } && rawCleaned.any { it.contains("立即购买") || it.contains("立即抢购") }
-        val hasAnySettlement = rawCleaned.any { l -> STRICT_SETTLEMENT_ANCHORS.any { l.contains(it) } || l.contains("实付") }
-        if (hasBuyButtons && !hasAnySettlement) {
-            return null
-        }
+        fun specialized(candidate: BillCandidate): BillCandidate = candidate.copy(
+            source = CaptureSource.OCR,
+            amountCents = actualPaidAmount(rawCleaned) ?: candidate.amountCents,
+            type = receiptDirection(fullMainText) ?: candidate.type,
+            rawSummary = summaryWithOrder(candidate.rawSummary, order)
+        )
         // In silent auto-OCR strict mode, reject historical bill detail screens before dispatching specialized parsers
         if (strictPaymentContext && rawCleaned.take(4).any { it == "账单详情" || it == "交易详情" }) {
             return null
@@ -163,30 +188,28 @@ object UniversalOcrBillParser {
         if (!isChatScreenshot) {
             if (sourcePackage == WeChatScreenParser.PACKAGE_NAME || rawCleaned.any { it.contains("微信支付") || it.contains("已存入零钱") }) {
                 WeChatScreenParser.parse(rawCleaned, allowBillDetail = allowDetail, nowMs = nowMs)?.let {
-                    return it.copy(source = CaptureSource.OCR)
+                    return specialized(it)
                 }
             }
             if (sourcePackage == AlipayScreenParser.PACKAGE_NAME || rawCleaned.any { it.contains("支付宝") || it.contains("蚂蚁积分") || it.contains("花呗") }) {
                 AlipayScreenParser.parse(rawCleaned, allowBillDetail = allowDetail, nowMs = nowMs)?.let {
-                    return it.copy(source = CaptureSource.OCR)
+                    return specialized(it)
                 }
             }
             if (QQScreenParser.isSupportedPackage(sourcePackage) || rawCleaned.any { it.contains("QQ红包") || it.contains("QQ钱包") }) {
                 QQScreenParser.parse(rawCleaned, nowMs = nowMs)?.let {
-                    return it.copy(source = CaptureSource.OCR)
+                    return specialized(it)
                 }
             }
             if (EcommerceScreenParser.isSupportedPackage(sourcePackage)) {
                 EcommerceScreenParser.parse(sourcePackage, rawCleaned, nowMs = nowMs)?.let {
-                    return it.copy(source = CaptureSource.OCR)
+                    return specialized(it)
                 }
             }
         }
 
         // 2. Universal OCR parser (including user-initiated gallery/manual OCR of chat transfer screenshots)
-        val cutoff = rawCleaned.indexOfFirst { l -> FEED_CUTOFF.any { l.contains(it) } }
-        if (cutoff == 0) return null
-        val header = if (cutoff > 0) rawCleaned.subList(0, cutoff) else rawCleaned.take(45)
+        val header = rawCleaned
 
         if (strictPaymentContext) {
             if (header.any { l -> STRICT_NON_PAYMENT_GUARDS.any { g -> l.contains(g) } }) {
@@ -236,7 +259,7 @@ object UniversalOcrBillParser {
             // WeChat transfer bubble layout is strictly top-to-bottom: amount -> status ("已收款"/"已被接收") -> "微信转账"
             val bubbleWindow = header.subList(bubbleIdx, minOf(header.size, bubbleIdx + 3))
             val bubbleJoined = bubbleWindow.joinToString(" ")
-            when {
+            receiptDirection(bubbleJoined) ?: when {
                 bubbleJoined.contains("已被接收") || bubbleJoined.contains("对方已收钱") -> TransactionType.EXPENSE
                 bubbleJoined.contains("已存入零钱") || bubbleJoined.contains("已收钱") || bubbleJoined.contains("已收款") -> TransactionType.INCOME
                 else -> TransactionType.EXPENSE
@@ -255,7 +278,7 @@ object UniversalOcrBillParser {
             paymentMethod = method,
             timestamp = nowMs,
             source = CaptureSource.OCR,
-            rawSummary = header.take(10).joinToString(" | "),
+            rawSummary = summaryWithOrder(header.take(10).joinToString(" | "), order),
             confidence = 82
         )
     }
@@ -270,10 +293,10 @@ object UniversalOcrBillParser {
     internal fun normalizeOcrAmountLine(line: String): String {
         var s = line.trim()
         // Fix spaced decimal dot around currency/digits: "¥ 18 . 50" -> "¥18.50"
-        s = s.replace(Regex("""([¥￥])\s+([0-9IlOo])"""), "$1$2")
-        s = s.replace(Regex("""([0-9])\s*\.\s*([0-9]{1,2})(?![0-9])"""), "$1.$2")
+        s = s.replace(CURRENCY_SPACE, "$1$2")
+        s = s.replace(DECIMAL_SPACE, "$1.$2")
         // Fix letter-for-digit confusables immediately after ¥/￥ (e.g. "¥l8.50" -> "¥18.50", "¥O.50" -> "¥0.50")
-        s = s.replace(Regex("""([¥￥])([0-9IlOo,.]+)""")) { m ->
+        s = s.replace(CONFUSABLE_NUMBER) { m ->
             val fixedNum = m.groupValues[2]
                 .replace('l', '1')
                 .replace('I', '1')
@@ -282,11 +305,10 @@ object UniversalOcrBillParser {
             "${m.groupValues[1]}$fixedNum"
         }
         // Fix comma misread for decimal dot when followed by exactly 2 digits at end (e.g. "¥18,50" -> "¥18.50", NOT "¥1,299.00")
-        s = s.replace(Regex("""([¥￥][0-9]{1,12}),([0-9]{2})(?![0-9.])"""), "$1.$2")
+        s = s.replace(DECIMAL_COMMA, "$1.$2")
         // If there is a currency symbol preceded by 1-2 stray icon-misread chars (e.g. "4¥150.00", "✓¥150.00", "✓¥18.50 待付款")
         // Replace ONLY the matched icon+amount span so trailing status words like "待付款" are never discarded!
-        val strayPrefixBeforeYuan = Regex("""^[0-9A-Za-z✓✔√○●|丨\[\]()]{1,2}\s*([¥￥]\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""")
-        strayPrefixBeforeYuan.find(s)?.let { m ->
+        STRAY_PREFIX.find(s)?.let { m ->
             return s.replaceRange(m.range, m.groupValues[1])
         }
         return ParserUtils.stripOcrArtifacts(s)
@@ -308,18 +330,24 @@ object UniversalOcrBillParser {
         return null
     }
 
-    private fun extractAmount(lines: List<String>): Long? {
-        // 1a. Explicit actual-paid labels FIRST ("实付", "实付款", "实际支付", "实际扣款") — ALWAYS beat "订单金额" / "合计"
-        for (i in lines.indices) {
-            val l = lines[i]
-            if (ACTUAL_PAID_LABELS.any { l.contains(it) } && !ParserUtils.isDiscountLine(l)) {
-                ParserUtils.extractAmountCentsFromLine(l)?.let { return it }
-                val next = lines.getOrNull(i + 1).orEmpty()
-                if (NON_PAYMENT_NEXT_LINE_HINTS.none { next.contains(it) }) {
-                    ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
-                }
+    private fun actualPaidAmount(lines: List<String>): Long? {
+        for ((index, line) in lines.withIndex()) {
+            val label = ACTUAL_PAID_LABELS.firstOrNull { line.contains(it) } ?: continue
+            val field = line.substringAfter(label)
+            if (ParserUtils.isDiscountLine(label + field)) continue
+            ParserUtils.extractAmountCentsFromLine(label + field)?.let { return it }
+            val next = lines.getOrNull(index + 1) ?: continue
+            if (SECONDARY_AMOUNT_LABELS.none { next.contains(it) } &&
+                NON_PAYMENT_NEXT_LINE_HINTS.none { next.contains(it) }
+            ) {
+                ParserUtils.extractAmountCentsFromLine(next)?.let { return it }
             }
         }
+        return null
+    }
+
+    private fun extractAmount(lines: List<String>): Long? {
+        actualPaidAmount(lines)?.let { return it }
         // 1b. Secondary amount labels ("支付金额", "付款金额", "交易金额", "订单金额", "合计")
         for (i in lines.indices) {
             val l = lines[i]
@@ -384,7 +412,7 @@ object UniversalOcrBillParser {
         ) {
             return TransactionType.TRANSFER
         }
-        // Buyer-side payment receipts with "商家已收款" / "对方已收款" MUST stay EXPENSE
+        receiptDirection(joined)?.let { return it }
         val isBuyerPaymentReceipt = joined.contains("支付成功") || joined.contains("付款成功") ||
             joined.contains("实付") || joined.contains("购买成功") || joined.contains("扣款成功")
         if (joined.contains("退款成功") || joined.contains("原路退回") || joined.contains("已存入零钱") ||

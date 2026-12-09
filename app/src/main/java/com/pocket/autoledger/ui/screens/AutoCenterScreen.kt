@@ -109,7 +109,7 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            val allCoreOk = health.accessibilityConnected && health.overlayGranted
+            val allCoreOk = settings.autoLedgerEnabled && health.accessibilityConnected && health.overlayGranted
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(
@@ -126,7 +126,11 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (health.accessibilityConnected) "HarvestBill 自动守护中" else "请先开启无障碍与悬浮窗权限",
+                            text = when {
+                                !settings.autoLedgerEnabled -> "自动记账已暂停"
+                                health.accessibilityConnected -> "HarvestBill 自动守护中"
+                                else -> "请先开启无障碍与悬浮窗权限"
+                            },
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
                             color = InkPrimary
@@ -407,8 +411,14 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
             logs = logs,
             onCopy = { raw ->
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("AutoLedgerDump", raw))
-                viewModel.postToast("已复制日志文本到剪贴板")
+                val clip = ClipData.newPlainText("识别日志（脱敏）", raw)
+                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                }
+                cm.setPrimaryClip(clip)
+                viewModel.postToast("已复制脱敏日志")
             },
             onClear = { viewModel.clearLogs() },
             onDismiss = { showLogsDialog = false }
@@ -468,7 +478,7 @@ private fun DynamicRuleManagerDialog(
     var pkgPattern by remember { mutableStateOf("") }
     var triggerKeyword by remember { mutableStateOf("") }
     var isScreenRule by remember { mutableStateOf(false) }
-    var selectedType by remember { mutableStateOf(TransactionType.EXPENSE) }
+    var notificationType by remember { mutableStateOf(TransactionType.EXPENSE) }
     var selectedChannel by remember { mutableStateOf(PaymentChannel.BANK) }
 
     var feedUrl by remember { mutableStateOf(currentFeedUrl.ifBlank { DynamicRuleEngine.DEFAULT_RULE_FEED_URL }) }
@@ -546,8 +556,8 @@ private fun DynamicRuleManagerDialog(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(TransactionType.EXPENSE, TransactionType.INCOME).forEach { tp ->
                                 FilterChip(
-                                    selected = selectedType == tp,
-                                    onClick = { selectedType = tp },
+                                    selected = notificationType == tp,
+                                    onClick = { notificationType = tp },
                                     label = { Text(tp.label, fontSize = 11.sp) }
                                 )
                             }
@@ -593,7 +603,8 @@ private fun DynamicRuleManagerDialog(
                 TextButton(
                     enabled = !busy && canSaveSimple,
                     onClick = {
-                        onAddSimpleRule(ruleName, pkgPattern, triggerKeyword, selectedChannel, selectedType, isScreenRule)
+                        onAddSimpleRule(ruleName, pkgPattern, triggerKeyword, selectedChannel,
+                            if (isScreenRule) TransactionType.EXPENSE else notificationType, isScreenRule)
                     }
                 ) { Text(if (busy) "保存中…" else "保存生效") }
             } else {
@@ -709,7 +720,7 @@ private fun CaptureLogsDialog(
                         ) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 Text("${fmt.format(Date(log.timestamp))} · ${log.status}", fontSize = 11.sp, color = GlassPrimary, fontWeight = FontWeight.SemiBold)
-                                IconButton(onClick = { onCopy("${log.summary}\n---\n${log.rawText}") }, modifier = Modifier.size(28.dp)) {
+                                IconButton(onClick = { onCopy("识别状态：${log.status}；摘要与节点正文已省略") }, modifier = Modifier.size(28.dp)) {
                                     Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", modifier = Modifier.size(16.dp))
                                 }
                             }

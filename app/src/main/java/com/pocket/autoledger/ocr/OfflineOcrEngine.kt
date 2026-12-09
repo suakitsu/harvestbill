@@ -50,8 +50,14 @@ data class OcrLineBox(
  */
 class OfflineOcrEngine {
 
-    private val recognizer by lazy {
+    private val recognizerDelegate = lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    }
+    private val recognizer by recognizerDelegate
+
+    // 所有识别协程结束后由持有者调用；不为关闭操作创建客户端。
+    fun close() {
+        if (recognizerDelegate.isInitialized()) recognizer.close()
     }
 
     suspend fun recognizeBitmap(bitmap: Bitmap): List<String> = withContext(Dispatchers.Default) {
@@ -98,7 +104,6 @@ class OfflineOcrEngine {
         if (origW <= 0 || origH <= 0) return@withContext emptyList()
 
         val uprightW = if (rotationDegrees == 90 || rotationDegrees == 270) origH else origW
-        val uprightH = if (rotationDegrees == 90 || rotationDegrees == 270) origW else origH
 
         // Ultra-tall unrotated screenshot: use BitmapRegionDecoder to stream strips at full crisp width (zero OOM!)
         if (rotationDegrees == 0 && origH > origW * TALL_ASPECT_RATIO && origH > 3200) {
@@ -110,6 +115,11 @@ class OfflineOcrEngine {
         var sampleSize = 1
         while (uprightW / (sampleSize * 2) >= TARGET_MIN_WIDTH) {
             sampleSize *= 2
+        }
+        // Check pixel budget AFTER downsampling so normal 8000x6000 camera photos pass while 1080x100000 OOMs are blocked
+        val decodedPixels = (origW.toLong() / sampleSize) * (origH.toLong() / sampleSize)
+        if (decodedPixels > MAX_FULL_DECODE_PIXELS) {
+            return@withContext emptyList()
         }
 
         val decodeOpts = BitmapFactory.Options().apply {
@@ -162,7 +172,7 @@ class OfflineOcrEngine {
                 appendDeduplicatedTileLines(allLines, stripLines)
             } finally {
                 if (working !== strip && !working.isRecycled) working.recycle()
-                if (!strip.isRecycled) strip.recycle()
+                if (strip !== src && !strip.isRecycled) strip.recycle()
             }
             if (y + h >= src.height) break
             y += step
@@ -176,53 +186,62 @@ class OfflineOcrEngine {
         uri: Uri,
         origW: Int,
         origH: Int
-    ): List<String>? = runCatching {
-        val stream = context.contentResolver.openInputStream(uri) ?: return@runCatching null
-        val decoder = stream.use { s ->
-            @Suppress("DEPRECATION")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                BitmapRegionDecoder.newInstance(s)
-            } else {
-                BitmapRegionDecoder.newInstance(s, false)
-            }
-        } ?: return@runCatching null
-
-        try {
-            var sampleSize = 1
-            while (origW / (sampleSize * 2) >= TARGET_MIN_WIDTH) {
-                sampleSize *= 2
-            }
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val tileH = (origW * 2.0f).toInt().coerceAtLeast(1000)
-            val overlap = (tileH * 0.14f).toInt().coerceAtLeast(120)
-            val step = (tileH - overlap).coerceAtLeast(500)
-            val allLines = mutableListOf<String>()
-            var y = 0
-            var tiles = 0
-            while (y < origH && tiles < MAX_TILES) {
-                val bottom = min(origH, y + tileH)
-                if (bottom - y < 100) break
-                val strip = decoder.decodeRegion(Rect(0, y, origW, bottom), opts) ?: break
-                val working = downscaleByWidthIfNeeded(strip, MAX_READABLE_WIDTH)
-                try {
-                    val stripLines = runSinglePass(working, rotationDegrees = 0)
-                    appendDeduplicatedTileLines(allLines, stripLines)
-                } finally {
-                    if (working !== strip && !working.isRecycled) working.recycle()
-                    if (!strip.isRecycled) strip.recycle()
+    ): List<String>? {
+        return try {
+            val stream = context.contentResolver.openInputStream(uri) ?: return null
+            val decoder = stream.use { s ->
+                @Suppress("DEPRECATION")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    BitmapRegionDecoder.newInstance(s)
+                } else {
+                    BitmapRegionDecoder.newInstance(s, false)
                 }
-                if (bottom >= origH) break
-                y += step
-                tiles++
+            } ?: return null
+
+            try {
+                var sampleSize = 1
+                while (origW / (sampleSize * 2) >= TARGET_MIN_WIDTH) {
+                    sampleSize *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val tileH = (origW * 2.0f).toInt().coerceAtLeast(1000)
+                val overlap = (tileH * 0.14f).toInt().coerceAtLeast(120)
+                val step = (tileH - overlap).coerceAtLeast(500)
+                val allLines = mutableListOf<String>()
+                var y = 0
+                var tiles = 0
+                while (y < origH && tiles < MAX_TILES) {
+                    val bottom = min(origH.toLong(), y.toLong() + tileH).toInt()
+                    if (bottom - y < 100) break
+                    val strip = decoder.decodeRegion(Rect(0, y, origW, bottom), opts) ?: return null
+                    val working = downscaleByWidthIfNeeded(strip, MAX_READABLE_WIDTH)
+                    try {
+                        val stripLines = runSinglePass(working, rotationDegrees = 0)
+                        appendDeduplicatedTileLines(allLines, stripLines)
+                    } finally {
+                        if (working !== strip && !working.isRecycled) working.recycle()
+                        if (!strip.isRecycled) strip.recycle()
+                    }
+                    if (bottom >= origH) break
+                    y += step
+                    tiles++
+                }
+                allLines
+            } finally {
+                decoder.recycle()
             }
-            allLines
-        } finally {
-            runCatching { decoder.recycle() }
+        } catch (_: java.io.IOException) {
+            null
+        } catch (e: RuntimeException) {
+            if (e is java.util.concurrent.CancellationException) throw e
+            null
+        } catch (_: com.google.mlkit.common.MlKitException) {
+            null
         }
-    }.getOrNull()
+    }
 
     private suspend fun runSinglePass(bitmap: Bitmap, rotationDegrees: Int): List<String> {
         val task = recognizer.process(InputImage.fromBitmap(bitmap, rotationDegrees))
@@ -247,7 +266,9 @@ class OfflineOcrEngine {
             // Ensure ML Kit finishes reading native pixel buffers before caller can recycle the bitmap
             if (!task.isComplete) {
                 withContext(NonCancellable) {
-                    runCatching { task.await() }
+                    kotlin.coroutines.suspendCoroutine<Unit> { continuation ->
+                        task.addOnCompleteListener { continuation.resumeWith(Result.success(Unit)) }
+                    }
                 }
             }
         }
@@ -342,13 +363,18 @@ class OfflineOcrEngine {
      * Zero-dependency JPEG EXIF orientation reader (reads first 64KB APP1 TIFF header).
      * Returns 0, 90, 180, or 270 degrees.
      */
-    private fun readJpegExifRotation(context: Context, uri: Uri): Int = runCatching {
+    private fun readJpegExifRotation(context: Context, uri: Uri): Int = try {
         context.contentResolver.openInputStream(uri)?.use { input ->
             parseJpegExifRotationFromStream(input)
         } ?: 0
-    }.getOrDefault(0)
+    } catch (_: java.io.IOException) {
+        0
+    } catch (_: SecurityException) {
+        0
+    }
 
     companion object {
+        private const val MAX_FULL_DECODE_PIXELS = 24_000_000L
         private const val MAX_READABLE_WIDTH = 1440
         private const val TARGET_MIN_WIDTH = 1080
         private const val TALL_ASPECT_RATIO = 2.6f
@@ -505,8 +531,8 @@ class OfflineOcrEngine {
                             (buf[off + 3].toInt() and 0xFF)
                     }
                     val ifdOffset = readU32(tiffStart + 4)
+                    if (ifdOffset < 0 || ifdOffset > total - tiffStart - 2) return 0
                     val ifdStart = tiffStart + ifdOffset
-                    if (ifdStart + 2 > total) return 0
                     val entryCount = readU16(ifdStart)
                     for (i in 0 until entryCount) {
                         val entry = ifdStart + 2 + i * 12

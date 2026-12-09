@@ -41,21 +41,25 @@ class ShakeTriggerManager(
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
-        if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+        if (!isRegistered || event == null ||
+            event.sensor.type != Sensor.TYPE_ACCELEROMETER || event.values.size < 3
+        ) return
         val gx = event.values[0] / SensorManager.GRAVITY_EARTH
         val gy = event.values[1] / SensorManager.GRAVITY_EARTH
         val gz = event.values[2] / SensorManager.GRAVITY_EARTH
         val gForce = sqrt(gx * gx + gy * gy + gz * gz)
+        val now = SystemClock.elapsedRealtime()
 
-        if (gForce > 2.55f) {
-            val now = SystemClock.elapsedRealtime()
-            if (lastTriggerMs != 0L && now - lastTriggerMs < 3_500L) return
-            if (now - lastShakeSpikeMs > 650L) {
-                shakeCount = 0
+        if (lastTriggerMs != 0L && now - lastTriggerMs < 3_500L) return
+        if (shakeCount != 0 && now - lastShakeSpikeMs > 650L) shakeCount = 0
+
+        when (shakeCount) {
+            0 -> if (gForce > 2.55f) {
+                lastShakeSpikeMs = now
+                shakeCount = 1
             }
-            lastShakeSpikeMs = now
-            shakeCount++
-            if (shakeCount >= 2) {
+            1 -> if (gForce < 1.55f) shakeCount = 2
+            2 -> if (gForce > 2.55f) {
                 shakeCount = 0
                 lastTriggerMs = now
                 onShakeDetected()

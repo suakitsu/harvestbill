@@ -74,7 +74,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -152,15 +152,15 @@ fun AiVoiceAssistantSheet(
     val inputFocusRequester = remember { FocusRequester() }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    val mode by viewModel.assistantMode.collectAsState()
-    val messages by viewModel.assistantMessages.collectAsState()
-    val sessions by viewModel.assistantSessions.collectAsState()
-    val activeSessionId by viewModel.activeSessionId.collectAsState()
-    val autoApproveSession by viewModel.autoApproveSession.collectAsState()
-    val isThinking by viewModel.isAssistantThinking.collectAsState()
-    val assistantBanner by viewModel.assistantBanner.collectAsState()
-    val settings by viewModel.settings.collectAsState()
-    val categories by viewModel.categories.collectAsState()
+    val mode by viewModel.assistantMode.collectAsStateWithLifecycle()
+    val messages by viewModel.assistantMessages.collectAsStateWithLifecycle()
+    val sessions by viewModel.assistantSessions.collectAsStateWithLifecycle()
+    val activeSessionId by viewModel.activeSessionId.collectAsStateWithLifecycle()
+    val autoApproveSession by viewModel.autoApproveSession.collectAsStateWithLifecycle()
+    val isThinking by viewModel.isAssistantThinking.collectAsStateWithLifecycle()
+    val assistantBanner by viewModel.assistantBanner.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val categories by viewModel.categories.collectAsStateWithLifecycle()
 
     val aiConfigured = settings.aiEnabled && settings.aiApiKey.isNotBlank()
     val categoryMap = remember(categories) { categories.associateBy { it.id } }
@@ -274,10 +274,12 @@ fun AiVoiceAssistantSheet(
         }
     }
 
+    fun maySend() = inputValue.text.isNotBlank() && !isThinking &&
+        !viewModel.isAssistantThinking.value && !isFingerHolding && voiceState == VoiceListenState.IDLE
+
     fun sendCurrentText() {
         val text = inputValue.text.trim()
-        if (text.isEmpty() || isThinking) return
-        if (voiceState != VoiceListenState.IDLE) voiceHelper.cancel()
+        if (!maySend()) return
         val fromVoice = usedVoiceForInput
         inputValue = TextFieldValue("")
         textBeforeHold = ""
@@ -895,7 +897,7 @@ fun AiVoiceAssistantSheet(
                                     .focusRequester(inputFocusRequester)
                             )
 
-                            val canSend = inputValue.text.isNotBlank() && !isThinking && !isFingerHolding
+                            val canSend = maySend()
                             Box(
                                 modifier = Modifier
                                     .padding(bottom = 4.dp)

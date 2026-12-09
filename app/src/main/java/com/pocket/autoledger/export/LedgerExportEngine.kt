@@ -24,6 +24,10 @@ import com.pocket.autoledger.data.model.TransactionType
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.Writer
+import java.math.BigInteger
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -157,7 +161,7 @@ object LedgerExportEngine {
                     } ?: error("无法打开相册输出流")
                     values.clear()
                     values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
+                    check(resolver.update(uri, values, null, null) > 0) { "相册发布失败" }
                     true
                 } catch (t: Throwable) {
                     runCatching { resolver.delete(uri, null, null) }
@@ -170,67 +174,38 @@ object LedgerExportEngine {
     }
 
     private fun writeCsvFile(outFile: File, transactions: List<TransactionEntity>) {
-        val fmt = dateTimeFmt
-        outFile.bufferedWriter(Charsets.UTF_8).use { w ->
-            w.write("\uFEFF")
-            w.write("时间,类型,分类,商户,金额(元),渠道,付款方式,备注,来源\n")
-            transactions.forEach { tx ->
-                val type = TransactionType.fromName(tx.type)
-                val channel = PaymentChannel.fromName(tx.paymentChannel)
-                val source = CaptureSource.fromName(tx.captureSource)
-                w.write(csvEscape(fmt.format(Date(tx.timestamp))))
-                w.write(",")
-                w.write(csvEscape(type.label))
-                w.write(",")
-                w.write(csvEscape(tx.categoryName))
-                w.write(",")
-                w.write(csvEscape(tx.merchant))
-                w.write(",")
-                w.write(MoneyFormat.centsToYuanString(tx.amountCents))
-                w.write(",")
-                w.write(csvEscape(channel.label))
-                w.write(",")
-                w.write(csvEscape(tx.paymentMethod))
-                w.write(",")
-                w.write(csvEscape(tx.note))
-                w.write(",")
-                w.write(csvEscape(source.label))
-                w.write("\n")
-            }
-        }
+        outFile.bufferedWriter(Charsets.UTF_8).use { writeCsvTo(it, transactions) }
     }
 
     fun buildCsvBytes(transactions: List<TransactionEntity>): ByteArray {
-        val baos = ByteArrayOutputStream()
+        val bytes = ByteArrayOutputStream()
+        bytes.bufferedWriter(Charsets.UTF_8).use { writeCsvTo(it, transactions) }
+        return bytes.toByteArray()
+    }
+
+    private fun writeCsvTo(w: Writer, transactions: List<TransactionEntity>) {
         val fmt = dateTimeFmt
-        baos.bufferedWriter(Charsets.UTF_8).use { w ->
-            w.write("\uFEFF")
-            w.write("时间,类型,分类,商户,金额(元),渠道,付款方式,备注,来源\n")
-            transactions.forEach { tx ->
-                val type = TransactionType.fromName(tx.type)
-                val channel = PaymentChannel.fromName(tx.paymentChannel)
-                val source = CaptureSource.fromName(tx.captureSource)
-                w.write(csvEscape(fmt.format(Date(tx.timestamp))))
-                w.write(",")
-                w.write(csvEscape(type.label))
-                w.write(",")
-                w.write(csvEscape(tx.categoryName))
-                w.write(",")
-                w.write(csvEscape(tx.merchant))
-                w.write(",")
-                w.write(MoneyFormat.centsToYuanString(tx.amountCents))
-                w.write(",")
-                w.write(csvEscape(channel.label))
-                w.write(",")
-                w.write(csvEscape(tx.paymentMethod))
-                w.write(",")
-                w.write(csvEscape(tx.note))
-                w.write(",")
-                w.write(csvEscape(source.label))
-                w.write("\n")
-            }
+        w.write("\uFEFF时间,类型,分类,商户,金额(元),渠道,付款方式,备注,来源\n")
+        for (tx in transactions) {
+            w.write(csvEscape(fmt.format(Date(tx.timestamp))))
+            w.write(",")
+            w.write(csvEscape(TransactionType.fromName(tx.type).label))
+            w.write(",")
+            w.write(csvEscape(tx.categoryName))
+            w.write(",")
+            w.write(csvEscape(tx.merchant))
+            w.write(",")
+            w.write(MoneyFormat.centsToYuanString(tx.amountCents))
+            w.write(",")
+            w.write(csvEscape(PaymentChannel.fromName(tx.paymentChannel).label))
+            w.write(",")
+            w.write(csvEscape(tx.paymentMethod))
+            w.write(",")
+            w.write(csvEscape(tx.note))
+            w.write(",")
+            w.write(csvEscape(CaptureSource.fromName(tx.captureSource).label))
+            w.write("\n")
         }
-        return baos.toByteArray()
     }
 
     private fun writeXlsxFile(outFile: File, title: String, transactions: List<TransactionEntity>) {
@@ -251,6 +226,9 @@ object LedgerExportEngine {
     }
 
     private fun writeXlsxToStream(out: java.io.OutputStream, title: String, transactions: List<TransactionEntity>) {
+        require(transactions.size <= 1_048_575) {
+            "Excel 明细最多支持 1,048,575 条记录，请改用 CSV"
+        }
         ZipOutputStream(out).use { zip ->
             fun addEntry(path: String, xml: String) {
                 zip.putNextEntry(ZipEntry(path))
@@ -357,25 +335,27 @@ object LedgerExportEngine {
             zip.closeEntry()
 
             // Sheet 2: 分类汇总
-            val expenseCents = transactions.filter { it.type == TransactionType.EXPENSE.name }.sumOf { it.amountCents }
-            val incomeCents = transactions.filter { it.type == TransactionType.INCOME.name }.sumOf { it.amountCents }
-            val otherCents = transactions.filter { it.type == TransactionType.TRANSFER.name }.sumOf { it.amountCents }
+            val expenseCents = transactions.filter { it.type == TransactionType.EXPENSE.name }.totalCents()
+            val incomeCents = transactions.filter { it.type == TransactionType.INCOME.name }.totalCents()
+            val otherCents = transactions.filter { it.type == TransactionType.TRANSFER.name }.totalCents()
             val byCategory = transactions
                 .groupBy { it.type to it.categoryName }
-                .map { (key, list) -> Triple(TransactionType.fromName(key.first).label, key.second, list.size to list.sumOf { it.amountCents }) }
+                .map { (key, list) -> Triple(TransactionType.fromName(key.first).label, key.second, list.size to list.totalCents()) }
                 .sortedByDescending { it.third.second }
-
+            require(byCategory.size <= 1_048_576 - 5) {
+                "Excel 分类汇总前 5 行已预留，分类最多 1,048,571 行，请改用 CSV"
+            }
             val s2 = StringBuilder()
             s2.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
             s2.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
             s2.append("""<cols><col min="1" max="1" width="16" customWidth="1"/><col min="2" max="2" width="16" customWidth="1"/><col min="3" max="3" width="12" customWidth="1"/><col min="4" max="4" width="14" customWidth="1"/></cols><sheetData>""")
             s2.append(xlsxStringRow(1, listOf("报表名称", title, "总笔数", "${transactions.size}"), styleId = 1))
-            s2.append("""<row r="2">${xlsxStrCell("A2", "总支出(元)", 0)}${xlsxNumCell("B2", MoneyFormat.centsToYuanString(expenseCents), 2)}${xlsxStrCell("C2", "总收入(元)", 0)}${xlsxNumCell("D2", MoneyFormat.centsToYuanString(incomeCents), 2)}</row>""")
-            s2.append("""<row r="3">${xlsxStrCell("A3", "其他/转账(元)", 0)}${xlsxNumCell("B3", MoneyFormat.centsToYuanString(otherCents), 2)}${xlsxStrCell("C3", "净结余(元)", 0)}${xlsxNumCell("D3", MoneyFormat.centsToYuanString(incomeCents - expenseCents), 2)}</row>""")
+            s2.append("""<row r="2">${xlsxStrCell("A2", "总支出(元)", 0)}${xlsxNumCell("B2", yuan(expenseCents), 2)}${xlsxStrCell("C2", "总收入(元)", 0)}${xlsxNumCell("D2", yuan(incomeCents), 2)}</row>""")
+            s2.append("""<row r="3">${xlsxStrCell("A3", "其他/转账(元)", 0)}${xlsxNumCell("B3", yuan(otherCents), 2)}${xlsxStrCell("C3", "净结余(元)", 0)}${xlsxNumCell("D3", yuan(incomeCents - expenseCents), 2)}</row>""")
             s2.append(xlsxStringRow(5, listOf("类型", "分类", "笔数", "合计金额(元)"), styleId = 1))
             byCategory.forEachIndexed { idx, (typeLabel, catName, stats) ->
                 val r = idx + 6
-                s2.append("""<row r="$r">${xlsxStrCell("A$r", typeLabel, 0)}${xlsxStrCell("B$r", catName, 0)}${xlsxNumCell("C$r", stats.first.toString(), 0)}${xlsxNumCell("D$r", MoneyFormat.centsToYuanString(stats.second), 2)}</row>""")
+                s2.append("""<row r="$r">${xlsxStrCell("A$r", typeLabel, 0)}${xlsxStrCell("B$r", catName, 0)}${xlsxNumCell("C$r", stats.first.toString(), 0)}${xlsxNumCell("D$r", yuan(stats.second), 2)}</row>""")
             }
             s2.append("""</sheetData></worksheet>""")
             addEntry("xl/worksheets/sheet2.xml", s2.toString())
@@ -383,15 +363,17 @@ object LedgerExportEngine {
     }
 
     private fun writePdfFile(outFile: File, title: String, transactions: List<TransactionEntity>) {
+        var openPage: PdfDocument.Page? = null
         val doc = PdfDocument()
+        try {
         val pageWidth = 595
         val pageHeight = 842
         val margin = 36f
         val contentWidth = pageWidth - margin * 2
 
-        val expenseCents = transactions.filter { it.type == TransactionType.EXPENSE.name }.sumOf { it.amountCents }
-        val incomeCents = transactions.filter { it.type == TransactionType.INCOME.name }.sumOf { it.amountCents }
-        val otherCents = transactions.filter { it.type == TransactionType.TRANSFER.name }.sumOf { it.amountCents }
+        val expenseCents = transactions.filter { it.type == TransactionType.EXPENSE.name }.totalCents()
+        val incomeCents = transactions.filter { it.type == TransactionType.INCOME.name }.totalCents()
+        val otherCents = transactions.filter { it.type == TransactionType.TRANSFER.name }.totalCents()
         val balanceCents = incomeCents - expenseCents
 
         val headerBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2563EB") }
@@ -445,7 +427,7 @@ object LedgerExportEngine {
 
         val fmt = shortDateFmt
         var pageNum = 1
-        var page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+        var page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create()).also { openPage = it }
         var canvas = page.canvas
         var y = margin
 
@@ -480,23 +462,23 @@ object LedgerExportEngine {
         val topExpense = transactions
             .filter { it.type == TransactionType.EXPENSE.name }
             .groupBy { it.categoryName }
-            .mapValues { (_, items) -> items.sumOf { it.amountCents } }
+            .mapValues { (_, items) -> items.totalCents() }
             .entries
             .sortedByDescending { it.value }
             .take(6)
 
-        if (topExpense.isNotEmpty() && expenseCents > 0L) {
+        if (topExpense.isNotEmpty() && expenseCents.signum() > 0) {
             canvas.drawText("主要支出分类", margin, y + 10f, sectionPaint)
             y += 20f
             topExpense.forEach { (cat, cents) ->
-                val ratio = (cents.toFloat() / expenseCents.toFloat()).coerceIn(0f, 1f)
-                val pct = (cents * 100 / expenseCents)
+                val ratio = barFraction(cents, expenseCents)
+                val pct = cents.multiply(BigInteger.valueOf(100L)).divide(expenseCents)
                 canvas.drawText(cat, margin, y + 10f, bodyPaint)
                 val barLeft = margin + 92f
                 val barMaxW = contentWidth - 205f
                 canvas.drawRoundRect(RectF(barLeft, y + 2f, barLeft + barMaxW, y + 10f), 4f, 4f, barBgPaint)
                 canvas.drawRoundRect(RectF(barLeft, y + 2f, barLeft + (barMaxW * ratio).coerceAtLeast(4f), y + 10f), 4f, 4f, barFillPaint)
-                canvas.drawText("¥${MoneyFormat.centsToYuanString(cents)} ($pct%)", pageWidth - margin, y + 10f, slateRightPaint)
+                canvas.drawText("¥${yuan(cents)} ($pct%)", pageWidth - margin, y + 10f, slateRightPaint)
                 y += 19f
             }
             y += 10f
@@ -524,8 +506,9 @@ object LedgerExportEngine {
                 if (y > pageHeight - 54f) {
                     canvas.drawText("第 $pageNum 页 · HarvestBill 本地生成", margin, pageHeight - 20f, mutedPaint)
                     doc.finishPage(page)
+                    openPage = null
                     pageNum++
-                    page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+                    page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create()).also { openPage = it }
                     canvas = page.canvas
                     y = margin
                     drawTableHeader()
@@ -557,11 +540,15 @@ object LedgerExportEngine {
 
         canvas.drawText("第 $pageNum 页 · HarvestBill 本地离线导出", margin, pageHeight - 20f, mutedPaint)
         doc.finishPage(page)
+        openPage = null
 
-        try {
             FileOutputStream(outFile).use { fos -> doc.writeTo(fos) }
         } finally {
-            doc.close()
+            try {
+                openPage?.let { doc.finishPage(it) }
+            } finally {
+                doc.close()
+            }
         }
     }
 
@@ -572,7 +559,7 @@ object LedgerExportEngine {
         val topExpense = transactions
             .filter { it.type == TransactionType.EXPENSE.name }
             .groupBy { it.categoryName }
-            .mapValues { (_, items) -> items.sumOf { it.amountCents } }
+            .mapValues { (_, items) -> items.totalCents() }
             .entries
             .sortedByDescending { it.value }
             .take(5)
@@ -584,13 +571,14 @@ object LedgerExportEngine {
         val totalHeight = (headerH + catSectionH + listSectionH + footerH).coerceIn(760, 4800)
 
         val bmp = Bitmap.createBitmap(width, totalHeight, Bitmap.Config.ARGB_8888)
+        try {
         val canvas = Canvas(bmp)
 
         // Background
         canvas.drawColor(Color.parseColor("#F4F7FC"))
 
-        val expenseCents = transactions.filter { it.type == TransactionType.EXPENSE.name }.sumOf { it.amountCents }
-        val incomeCents = transactions.filter { it.type == TransactionType.INCOME.name }.sumOf { it.amountCents }
+        val expenseCents = transactions.filter { it.type == TransactionType.EXPENSE.name }.totalCents()
+        val incomeCents = transactions.filter { it.type == TransactionType.INCOME.name }.totalCents()
         val balanceCents = incomeCents - expenseCents
 
         // Hero Cobalt Card
@@ -631,7 +619,7 @@ object LedgerExportEngine {
         kpis.forEachIndexed { idx, (k, v) ->
             val x = heroRect.left + 44f + idx * colW
             canvas.drawText(k, x, heroRect.top + 195f, whiteSub)
-            canvas.drawText(v, x, heroRect.top + 255f, heroNum)
+            canvas.drawFitted(v, x, heroRect.top + 255f, heroNum, colW - 12f)
         }
 
         val cardBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
@@ -680,7 +668,7 @@ object LedgerExportEngine {
         var y = heroRect.bottom + 36f
 
         // Category Card
-        if (topExpense.isNotEmpty() && expenseCents > 0L) {
+        if (topExpense.isNotEmpty() && expenseCents.signum() > 0) {
             val catRect = RectF(pad, y, width - pad, y + 96f + topExpense.size * 66f)
             canvas.drawRoundRect(catRect, 36f, 36f, cardBg)
             canvas.drawRoundRect(catRect, 36f, 36f, cardBorder)
@@ -689,10 +677,10 @@ object LedgerExportEngine {
             val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E2E8F0") }
             val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2563EB") }
             topExpense.forEach { (cat, cents) ->
-                val pct = (cents * 100 / expenseCents)
-                val ratio = (cents.toFloat() / expenseCents.toFloat()).coerceIn(0f, 1f)
-                canvas.drawText(cat, catRect.left + 38f, cy + 20f, itemTitle)
-                canvas.drawText("¥${MoneyFormat.centsToYuanString(cents)} · $pct%", catRect.right - 38f, cy + 20f, amtSlate)
+                val pct = cents.multiply(BigInteger.valueOf(100L)).divide(expenseCents)
+                val ratio = barFraction(cents, expenseCents)
+                canvas.drawFitted(cat, catRect.left + 38f, cy + 20f, itemTitle, (catRect.width() - 76f) * 0.46f)
+                canvas.drawFitted("¥${yuan(cents)} · $pct%", catRect.right - 38f, cy + 20f, amtSlate, (catRect.width() - 76f) * 0.50f)
                 val barLeft = catRect.left + 38f
                 val barRight = catRect.right - 38f
                 canvas.drawRoundRect(RectF(barLeft, cy + 34f, barRight, cy + 48f), 7f, 7f, trackPaint)
@@ -717,14 +705,14 @@ object LedgerExportEngine {
             shownRows.forEachIndexed { idx, tx ->
                 val type = TransactionType.fromName(tx.type)
                 val ch = PaymentChannel.fromName(tx.paymentChannel)
-                canvas.drawText(tx.merchant.take(18), listRect.left + 38f, ly + 26f, itemTitle)
-                canvas.drawText("${tx.categoryName} · ${ch.shortLabel} · ${fmt.format(Date(tx.timestamp))}", listRect.left + 38f, ly + 60f, itemSub)
+                canvas.drawFitted(tx.merchant.take(18), listRect.left + 38f, ly + 26f, itemTitle, (listRect.width() - 76f) * 0.56f)
+                canvas.drawFitted("${tx.categoryName} · ${ch.shortLabel} · ${fmt.format(Date(tx.timestamp))}", listRect.left + 38f, ly + 60f, itemSub, (listRect.width() - 76f) * 0.56f)
                 val p = when (type) {
                     TransactionType.EXPENSE -> amtRed
                     TransactionType.INCOME -> amtGreen
                     TransactionType.TRANSFER -> amtSlate
                 }
-                canvas.drawText(MoneyFormat.centsToDisplay(tx.amountCents, type), listRect.right - 38f, ly + 44f, p)
+                canvas.drawFitted(MoneyFormat.centsToDisplay(tx.amountCents, type), listRect.right - 38f, ly + 44f, p, (listRect.width() - 76f) * 0.40f)
                 if (idx < shownRows.lastIndex) {
                     canvas.drawLine(listRect.left + 38f, ly + 82f, listRect.right - 38f, ly + 82f, divider)
                 }
@@ -742,7 +730,6 @@ object LedgerExportEngine {
         }
         canvas.drawText("由 HarvestBill 本地离线生成", width / 2f, listRect.bottom + 54f, footPaint)
 
-        try {
             val ok = FileOutputStream(outFile).use { fos ->
                 bmp.compress(Bitmap.CompressFormat.PNG, 95, fos)
             }
@@ -758,10 +745,29 @@ object LedgerExportEngine {
         }
     }
 
-    private fun formatYuan(cents: Long): String = if (cents < 0L) {
-        "-¥${MoneyFormat.centsToYuanString(-cents)}"
-    } else {
-        "¥${MoneyFormat.centsToYuanString(cents)}"
+    private fun List<TransactionEntity>.totalCents(): BigInteger =
+        fold(BigInteger.ZERO) { sum, tx -> sum.add(BigInteger.valueOf(tx.amountCents)) }
+
+    private fun yuan(cents: BigInteger): String = BigDecimal(cents, 2).toPlainString()
+
+    private fun formatYuan(cents: BigInteger): String =
+        (if (cents.signum() < 0) "-¥" else "¥") + yuan(cents.abs())
+
+    private fun barFraction(part: BigInteger, total: BigInteger): Float =
+        BigDecimal(part).divide(BigDecimal(total), 8, RoundingMode.HALF_UP)
+            .toFloat().coerceIn(0f, 1f)
+
+    private fun Canvas.drawFitted(
+        text: String, x: Float, baseline: Float, paint: Paint, maxWidth: Float
+    ) {
+        val size = paint.textSize
+        val measured = paint.measureText(text)
+        try {
+            if (measured > maxWidth) paint.textSize = size * maxWidth / measured
+            drawText(text, x, baseline, paint)
+        } finally {
+            paint.textSize = size
+        }
     }
 
     private fun xlsxStringRow(rowIdx: Int, values: List<String>, styleId: Int): String = buildString {

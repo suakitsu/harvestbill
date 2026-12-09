@@ -1,10 +1,6 @@
 package com.pocket.autoledger.data.model
 
-import java.text.DecimalFormat
 import java.math.BigDecimal
-import java.math.RoundingMode
-import kotlin.math.abs
-import kotlin.math.roundToLong
 
 enum class TransactionType(val label: String) {
     EXPENSE("支出"),
@@ -95,16 +91,18 @@ enum class CaptureStatus(val label: String) {
 }
 
 object MoneyFormat {
-    private val plainFormat = DecimalFormat("0.00")
+    val MAX_YUAN: BigDecimal = BigDecimal("999999999999.99")
+    const val MAX_AMOUNT_CENTS: Long = 99_999_999_999_999L
 
-    fun centsToYuanString(cents: Long): String {
-        val sign = if (cents < 0) "-" else ""
-        val absCents = abs(cents)
-        return "$sign${plainFormat.format(absCents / 100.0)}"
-    }
+    private val yuanPattern = Regex(
+        """[+-]?[ \t]*(?:[¥￥]|(?i:RMB|CNY))?[ \t]*([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,3}(?:，[0-9]{3})+)(\.[0-9]{1,2})?(?:[ \t]*元)?"""
+    )
+
+    fun centsToYuanString(cents: Long): String =
+        BigDecimal.valueOf(cents, 2).toPlainString()
 
     fun centsToDisplay(cents: Long, type: TransactionType): String {
-        val base = "¥${centsToYuanString(abs(cents))}"
+        val base = "¥${BigDecimal.valueOf(cents, 2).abs().toPlainString()}"
         return when (type) {
             TransactionType.EXPENSE -> "-$base"
             TransactionType.INCOME -> "+$base"
@@ -112,26 +110,20 @@ object MoneyFormat {
         }
     }
 
-    val MAX_YUAN: BigDecimal = BigDecimal("999999999999.99")
-    const val MAX_AMOUNT_CENTS: Long = 99_999_999_999_999L
-
     fun parseYuanToCents(raw: String): Long? {
-        val cleaned = raw
+        val trimmed = raw.trim()
+        val match = yuanPattern.matchEntire(trimmed) ?: return null
+        val integer = match.groupValues[1]
             .replace(",", "")
             .replace("，", "")
-            .replace("¥", "")
-            .replace("￥", "")
-            .replace("元", "")
-            .replace("RMB", "", ignoreCase = true)
-            .replace("CNY", "", ignoreCase = true)
-            .replace("+", "")
-            .replace("-", "")
-            .trim()
-        if (cleaned.isEmpty()) return null
-        val bd = runCatching { BigDecimal(cleaned) }.getOrNull() ?: return null
-        if (bd.signum() <= 0 || bd > MAX_YUAN) return null
+            .trimStart('0')
+            .ifEmpty { "0" }
+        if (integer.length > 12) return null
+
         val cents = runCatching {
-            bd.movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()
+            BigDecimal(integer + match.groupValues[2])
+                .movePointRight(2)
+                .longValueExact()
         }.getOrNull() ?: return null
         return cents.takeIf { it in 1L..MAX_AMOUNT_CENTS }
     }

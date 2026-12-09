@@ -106,10 +106,7 @@ object NotificationBillParser {
         "提现", "转入余额宝", "转入零钱通", "信用卡还款", "花呗还款", "借呗还款", "余额宝转入"
     )
 
-    private val ACTUAL_PAID_REGEX = Regex(
-        """(?:实际扣款|实际支付|实付金额|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
-        RegexOption.IGNORE_CASE
-    )
+    private val ACTUAL_PAID_REGEX = CaptureEvidence.actual
 
     private val MERCHANT_PATTERNS = listOf(
         Regex("""(?:收款方|商户|商家|消费商户|对方)[:：\s]*([^\s,，。；;]{2,28})"""),
@@ -120,18 +117,26 @@ object NotificationBillParser {
     private val BANK_NAME_TAIL_REGEX = Regex("""([\u4e00-\u9fa5]{2,6}银行)""")
     private val CARD_TAIL_REGEX = Regex("""(?:尾号|卡号后四位|末四位)[^0-9]{0,2}([0-9]{4})""")
     private val ACTION_AMOUNT_REGEX = Regex(
-        """(?:支出|消费|扣款|扣除|支付|付款|快捷支付|网上支付|交易金额|金额|入账|收入|退款)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*\.[0-9]{1,2})(?![0-9.])""",
+        """(?:支出|消费|扣款|扣除|支付|付款|快捷支付|网上支付|交易金额|金额|入账|收入|退款)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*\.[0-9]{1,2})(?![0-9.,]|\s*[万亿])""",
         RegexOption.IGNORE_CASE
     )
 
     fun isExplicitlyRejected(title: String, text: String, bigText: String = ""): Boolean {
-        val body = listOf(title, bigText.ifBlank { text })
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString(" ")
-        if (body.length < 4) return false
-        return IGNORE_HINTS.any { body.contains(it) } || PROMO_CONDITIONAL_REGEX.containsMatchIn(body)
+        val body = listOf(title, text, bigText).joinToString("\n")
+        // “消费撤销入账”是有资金证据的冲正，不是未完成的支付。
+        val vetoText = body.replace("消费撤销入账", "")
+        val hasExplicitPaid = CaptureEvidence.actual.containsMatchIn(body) && !CaptureEvidence.invalidPaid(body)
+        return IGNORE_HINTS.any { body.contains(it) } || vetoText.contains("撤销") ||
+            body.contains("失败") || CaptureEvidence.negativeScreen(listOf(body)) ||
+            CaptureEvidence.invalidPaid(body) || (!hasExplicitPaid && PROMO_CONDITIONAL_REGEX.containsMatchIn(body))
     }
+
+    fun isKnownBankOrSmsPackage(packageName: String): Boolean =
+        packageName == "com.unionpay" ||
+            packageName in SUPPORTED_BANK_PACKAGES ||
+            packageName in DynamicRuleEngine.extraBankPackages() ||
+            packageName in SMS_PACKAGES ||
+            packageName in DynamicRuleEngine.extraSmsPackages()
 
     fun parse(
         packageName: String,
@@ -140,13 +145,10 @@ object NotificationBillParser {
         bigText: String = "",
         nowMs: Long = System.currentTimeMillis()
     ): BillCandidate? {
-        val primaryCandidates = buildList {
-            if (bigText.isNotBlank()) add(bigText.trim())
-            val t = text.trim()
-            if (t.isNotBlank() && (bigText.isBlank() || !bigText.contains(t))) add(t)
-        }
-        for (rawText in primaryCandidates) {
-            parseSingle(packageName, title, rawText, nowMs)?.let { return it }
+        if (isExplicitlyRejected(title, text, bigText)) return null
+        val candidates = listOf(bigText.trim(), text.trim()).filter { it.isNotEmpty() }.distinct()
+        for (body in candidates) {
+            parseSingle(packageName, title, body, nowMs)?.let { return it }
         }
         return null
     }
@@ -164,7 +166,8 @@ object NotificationBillParser {
         if (body.length < 4) return null
 
         // Strictly reject OTPs, promo thresholds, pre-auth/freeze, failed payments, pending refunds, and bill statements
-        if (IGNORE_HINTS.any { body.contains(it) } || PROMO_CONDITIONAL_REGEX.containsMatchIn(body)) {
+        val hasExplicitPaid = CaptureEvidence.actual.containsMatchIn(body) && !CaptureEvidence.invalidPaid(body)
+        if (IGNORE_HINTS.any { body.contains(it) } || (!hasExplicitPaid && PROMO_CONDITIONAL_REGEX.containsMatchIn(body))) {
             return null
         }
 
@@ -173,7 +176,7 @@ object NotificationBillParser {
             packageName == WeChatScreenParser.PACKAGE_NAME -> PaymentChannel.WECHAT
             packageName == AlipayScreenParser.PACKAGE_NAME -> PaymentChannel.ALIPAY
             QQScreenParser.isSupportedPackage(packageName) -> PaymentChannel.QQ
-            EcommerceScreenParser.isSupportedPackage(packageName) ->
+            packageName in EcommerceScreenParser.SUPPORTED_PACKAGES ->
                 EcommerceScreenParser.resolveChannelForPackage(packageName) ?: PaymentChannel.OTHER
             packageName == "com.unionpay" -> PaymentChannel.UNIONPAY
             packageName in SUPPORTED_BANK_PACKAGES ||
@@ -213,34 +216,42 @@ object NotificationBillParser {
             if (!isQqPayNotif) return null
         }
 
+        if (packageName == "cn.gov.pbc.dcep" && !CaptureEvidence.refundNotice(body) &&
+            listOf("支付成功", "付款成功", "已扣款", "已支付", "消费成功").none { body.contains(it) } &&
+            !Regex("""已向.{1,24}(?:支付|付款)""").containsMatchIn(body)
+        ) return null
         val bodyForDirection = body.replace("收款方", "")
         val isIncome = INCOME_HINTS.any { bodyForDirection.contains(it) }
         val isExpense = EXPENSE_HINTS.any { body.contains(it) }
         val isInternalTransfer = INTERNAL_TRANSFER_HINTS.any { body.contains(it) } &&
             (body.contains("成功") || body.contains("到账") || body.contains("入账") || body.contains("完成") || body.contains("转入") || isExpense)
-        if (!isIncome && !isExpense && !isInternalTransfer) return null
+        val isRefund = CaptureEvidence.refundNotice(body)
+        val isBankTransferIn = body.contains("转账存入") || body.contains("转入存入")
+        if (!isIncome && !isExpense && !isInternalTransfer && !isRefund && !isBankTransferIn) return null
+        val type = when {
+            isRefund || isBankTransferIn -> TransactionType.INCOME
+            isInternalTransfer -> TransactionType.TRANSFER
+            isIncome && listOf("扣款", "消费", "支付成功", "付款成功").none { body.contains(it) } ->
+                TransactionType.INCOME
+            else -> TransactionType.EXPENSE
+        }
 
         // Strip balance mentions like "可用余额为：人民币5200.00元" or "余额为1234.56元"
         val sanitized = body
             .replace(Regex("""(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)(?:\s*为)?\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""), "")
-            .replace(Regex("""(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])"""), "¥$1")
-
-        val amountCents = ACTUAL_PAID_REGEX.find(sanitized)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
-            ?: ParserUtils.extractAmountCentsFromLine(sanitized)
-            ?: ACTION_AMOUNT_REGEX.find(sanitized)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
-            ?: return null
-
-        val isRefund = ((body.contains("退款") || body.contains("原路退回") || body.contains("退货")) &&
-            (body.contains("到账") || body.contains("成功") || body.contains("退回") || body.contains("入账") || body.contains("收到"))) ||
-            (body.contains("消费撤销") && (body.contains("入账") || body.contains("退回")))
-        val isBankTransferIn = body.contains("转账存入") || body.contains("转入存入")
-
-        val type = when {
-            isRefund || isBankTransferIn -> TransactionType.INCOME
-            isInternalTransfer -> TransactionType.TRANSFER
-            isIncome && !body.contains("扣款") && !body.contains("消费") && !body.contains("支付成功") && !body.contains("付款成功") ->
-                TransactionType.INCOME
-            else -> TransactionType.EXPENSE
+            .replace(Regex("""(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.,]|\s*[万亿])"""), "¥$1")
+        val amountCents = if (isRefund) {
+            CaptureEvidence.refund(sanitized) ?: return null
+        } else {
+            val directed = when (type) {
+                TransactionType.INCOME -> CaptureEvidence.income(sanitized)
+                TransactionType.TRANSFER -> CaptureEvidence.transfer(sanitized)
+                else -> ACTUAL_PAID_REGEX.find(sanitized)?.groupValues?.get(1)
+                    ?.let { ParserUtils.parsePlainDecimal(it) }
+            }
+            directed ?: ParserUtils.extractAmountCentsFromLine(sanitized)
+                ?: ACTION_AMOUNT_REGEX.find(sanitized)?.groupValues?.get(1)?.let { ParserUtils.parsePlainDecimal(it) }
+                ?: return null
         }
 
         val extractedMerchant = extractMerchant(body)

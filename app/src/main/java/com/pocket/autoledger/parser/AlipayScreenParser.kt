@@ -46,16 +46,12 @@ object AlipayScreenParser {
         allowBillDetail: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): BillCandidate? {
-        val lines = ParserUtils.cleanTexts(rawTexts)
-        if (lines.size < 2) return null
-
-        // Reject historical transfer record list screen
+        val lines = ParserUtils.cleanTexts(rawTexts).takeWhile { line ->
+            PROMO_CUTOFF_HINTS.none { line.contains(it) }
+        }
+        if (lines.size < 2 || CaptureEvidence.negativeScreen(lines)) return null
         if (lines.any { it == "转账记录" || it == "全部账单" }) return null
-
-        // Truncate bottom promo cards ("支付有礼" / "出行红包 0.1元" / "花呗立减红包 1.08元" / "话费券 0.5元")
-        // FIRST so promo buttons like "去信用卡还款" never flip an EXPENSE into a TRANSFER!
-        val promoCutoff = lines.indexOfFirst { l -> PROMO_CUTOFF_HINTS.any { l.contains(it) } }
-        val coreLines = if (promoCutoff > 1) lines.subList(0, promoCutoff) else lines
+        val coreLines = lines
 
         val hasLivePaySuccess = coreLines.any {
             (it == "付款成功" || it == "支付成功" || (it.contains("付款成功") || it.contains("支付成功")) && it.length <= 12) &&
@@ -63,8 +59,9 @@ object AlipayScreenParser {
         }
 
         // 1. Alipay Bill Detail page (do NOT misclassify a live payment result page that merely shows "订单号"!)
-        val isBillDetail = lines.any { it == "账单详情" || it == "商品说明" } ||
-            (!hasLivePaySuccess && lines.any { it == "订单号" })
+        val standalone = lines.any { it == "支付成功" || it == "付款成功" || it == "转账成功" }
+        val isBillDetail = "账单详情" in lines || (!standalone && "商品说明" in lines) ||
+            (!hasLivePaySuccess && !standalone && "订单号" in lines)
         if (isBillDetail) {
             if (!allowBillDetail) return null
             return parseBillDetail(lines, nowMs)
@@ -132,15 +129,8 @@ object AlipayScreenParser {
         }
         if (hasIncome) {
             val isRedPacket = joined.contains("红包")
-            val amountScope = if (isRedPacket) {
-                val summaryIdx = lines.indexOfFirst { it.contains("已领取") || it.contains("个红包共") }
-                val head = if (summaryIdx > 0) lines.subList(0, summaryIdx) else lines
-                head.filterNot { it.contains("共") || it.contains("剩余") }
-            } else {
-                lines
-            }
             val amountPair = if (isRedPacket) {
-                ParserUtils.extractPrimaryAmountCents(amountScope) ?: return null
+                (CaptureEvidence.receivedAmount(lines) ?: return null) to 0
             } else {
                 ParserUtils.extractPrimaryAmountCents(lines) ?: return null
             }
@@ -165,17 +155,11 @@ object AlipayScreenParser {
         // 5. Alipay Red Packet Sent ("红包已发出" / "发红包成功" / sent red packet detail "已领取0/1个，共xx元")
         // Strictly ignore promo "已领取" + "出行红包"/"花呗立减红包" buttons on payment/transfer screens!
         val missedRedPacketMarkers = listOf("手慢了", "派完了", "已抢完", "抢光了", "已过期", "超过24小时", "看看大家的手气")
-        val hasPromoBanner = lines.any { it.contains("支付有礼") || it.contains("免费领") || it.contains("芭芭农场") }
-        val isSentRedPacket = !hasPromoBanner && lines.any {
-            it == "发红包成功" || it == "红包已发出" ||
-                (joined.contains("红包") && ((it.contains("已领取") && it.contains("/")) || it.contains("个红包共")))
-        } && lines.none { it.contains("已存入余额") } &&
+        val isSentRedPacket = joined.contains("红包") && CaptureEvidence.sent(lines) &&
+            lines.none { it.contains("已存入余额") } &&
             lines.none { l -> missedRedPacketMarkers.any { l.contains(it) } }
         if (isSentRedPacket) {
-            val summaryRegex = Regex("""(?:共|剩余)\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])\s*元?""")
-            val amountCents = lines.firstNotNullOfOrNull { line ->
-                summaryRegex.find(line)?.groupValues?.get(1)?.let { ParserUtils.parsePlainDecimal(it) }
-            } ?: ParserUtils.extractPrimaryAmountCents(lines)?.first ?: return null
+            val amountCents = CaptureEvidence.sentAmount(lines) ?: return null
             return BillCandidate(
                 amountCents = amountCents,
                 type = TransactionType.EXPENSE,

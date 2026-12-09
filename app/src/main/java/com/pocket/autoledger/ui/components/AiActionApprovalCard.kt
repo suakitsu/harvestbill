@@ -74,7 +74,9 @@ fun AiActionApprovalCard(
     val isDelete = card.kind == StewardActionKind.DELETE_BILLS
     val isExport = card.kind == StewardActionKind.EXPORT_BILLS
     val isLargeBatchDelete = isDelete && card.targets.size > 3
-
+val expanded = androidx.compose.runtime.remember(card.id) { androidx.compose.runtime.mutableStateOf(false) }
+val visibleTargets = if (expanded.value) card.targets else card.targets.take(5)
+val visibleAdds = if (expanded.value) card.billsToAdd else card.billsToAdd.take(5)
     val accentColor = when {
         card.status == AssistantActionStatus.REJECTED || card.status == AssistantActionStatus.UNDONE -> InkSecondary
         card.status == AssistantActionStatus.EXECUTED && !isExport -> IncomeGreen
@@ -135,8 +137,6 @@ fun AiActionApprovalCard(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         color = InkPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = when {
@@ -148,8 +148,6 @@ fun AiActionApprovalCard(
                         },
                         fontSize = 11.sp,
                         color = InkSecondary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -185,7 +183,7 @@ fun AiActionApprovalCard(
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    card.targets.take(5).forEachIndexed { idx, t ->
+                    visibleTargets.forEachIndexed { idx, t ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
@@ -200,7 +198,7 @@ fun AiActionApprovalCard(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${t.categoryName} · ${dateFmt.format(Date(t.timestamp))}",
+                                    text = "${t.type.label} · ${t.categoryName} · ${dateFmt.format(Date(t.timestamp))}",
                                     fontSize = 10.sp,
                                     color = InkSecondary
                                 )
@@ -216,16 +214,9 @@ fun AiActionApprovalCard(
                                 }
                             )
                         }
-                        if (idx < minOf(card.targets.lastIndex, 4)) {
+                        if (idx < visibleTargets.lastIndex) {
                             HorizontalDivider(color = GlassStrokeSoft)
                         }
-                    }
-                    if (card.targets.size > 5) {
-                        Text(
-                            text = "… 另有 ${card.targets.size - 5} 笔受影响账单",
-                            fontSize = 10.sp,
-                            color = InkSecondary
-                        )
                     }
                 }
             }
@@ -240,7 +231,7 @@ fun AiActionApprovalCard(
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    card.billsToAdd.take(5).forEach { b ->
+                    visibleAdds.forEach { b ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
@@ -270,7 +261,12 @@ fun AiActionApprovalCard(
                     }
                 }
             }
-
+val count = maxOf(card.targets.size, card.billsToAdd.size)
+if (count > 5) {
+    TextButton(onClick = { expanded.value = !expanded.value }) {
+        Text(if (expanded.value) "收起明细" else "展开全部 $count 笔", color = accentColor)
+    }
+}
             // Export file card details & Save/Share actions
             if (isExport) {
                 val ef = card.exportedFile

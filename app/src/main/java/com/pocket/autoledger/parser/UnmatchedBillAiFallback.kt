@@ -43,24 +43,25 @@ class UnmatchedBillAiFallback(
         source: CaptureSource,
         notificationTitle: String = ""
     ): PreFilterResult {
-        val compact = rawText.replace(Regex("""\s+"""), " ").trim().take(600)
+        val full = maskFullText(rawText)
+        val compact = evidenceWindow(full)
         if (compact.length < 6) {
             return PreFilterResult(false, 0, "文本过短", "")
         }
 
-        val hasCompletedRefund = compact.contains("退款成功") || compact.contains("原路退回") ||
-            (compact.contains("退款") && compact.contains("已到账"))
+        val hasCompletedRefund = full.contains("退款成功") || full.contains("原路退回") ||
+            (full.contains("退款") && full.contains("已到账"))
         val hitHardReject = HARD_REJECT_HINTS.any { hint ->
-            if (!compact.contains(hint, ignoreCase = true)) return@any false
+            if (!full.contains(hint, ignoreCase = true)) return@any false
             if (hasCompletedRefund && (hint == "退款申请" || hint == "申请退款")) return@any false
             true
         }
-        val hasExplicitPaid = EXPLICIT_PAID_AMOUNT_REGEX.containsMatchIn(compact)
-        if (hitHardReject || (PROMO_CONDITIONAL_REGEX.containsMatchIn(compact) && !hasExplicitPaid)) {
+        val hasExplicitPaid = EXPLICIT_PAID_AMOUNT_REGEX.containsMatchIn(full)
+        if (hitHardReject || (PROMO_CONDITIONAL_REGEX.containsMatchIn(full) && !hasExplicitPaid)) {
             return PreFilterResult(false, 0, "命中验证码/营销/未完成支付拦截词", "")
         }
         if ((source == CaptureSource.ACCESSIBILITY || source == CaptureSource.OCR) &&
-            PRE_PAYMENT_SCREEN_GUARDS.any { compact.contains(it) }
+            PRE_PAYMENT_SCREEN_GUARDS.any { full.contains(it) }
         ) {
             return PreFilterResult(false, 0, "处于待付款/输密页而非完成页", "")
         }
@@ -102,7 +103,7 @@ class UnmatchedBillAiFallback(
             score += 15
         }
 
-        val sanitized = sanitizeForAi(compact)
+        val sanitized = compact
         return PreFilterResult(
             qualified = score >= 75,
             score = score.coerceAtMost(100),
@@ -168,8 +169,8 @@ class UnmatchedBillAiFallback(
             RegexOption.IGNORE_CASE
         )
 
-        private val PHONE_MASK_REGEX = Regex("""(?<![\d¥￥])(1[3-9]\d)[\s\-－—]?\d{4}[\s\-－—]?(\d{4})(?![\d.元])""")
-        private val LONG_CARD_MASK_REGEX = Regex("""(?<![\d¥￥])(?:\d[\s\-－—]?){8,15}(\d{4})(?![\d.元])""")
+        private val PHONE_MASK_REGEX = Regex("""(?<![\d¥￥])(1[3-9]\d)[\s\-－—]?\d{4}[\s\-－—]?(\d{4})(?!\d|\.\d)""")
+        private val LONG_CARD_MASK_REGEX = Regex("""(?<![\d¥￥])(?:\d[\s\-－—]?){8,15}(\d{4})(?!\d|\.\d)""")
         private val PROTECTED_CURRENCY_REGEX = Regex("""(?:[¥￥]\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|(?:人民币|RMB|CNY)\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?\s*元)""", RegexOption.IGNORE_CASE)
         private val CARD_TAIL_STRIP_REGEX = Regex("""(?:尾号|卡号后四位|末四位|[（(])\s*[0-9]{4}\s*[)）]?""")
         private val ORDER_TOKEN_STRIP_REGEX = Regex("""(?:订单号|订单编号|交易单号|交易号|商户单号|支付单号|流水号|单号|户号)\s*[:：#]?\s*[A-Za-z0-9_-]{4,64}""")
@@ -202,7 +203,7 @@ class UnmatchedBillAiFallback(
         )
 
         private val COMPLETED_TX_VERBS = listOf(
-            "支付成功", "付款成功", "购买成功", "团购成功", "购券成功", "交易成功",
+            "已支付", "支付成功", "付款成功", "购买成功", "团购成功", "购券成功", "交易成功",
             "扣款成功", "扣费成功", "支付完成", "付款完成", "扣款", "扣费", "扣除", "消费", "支出", "快捷支付",
             "网上支付", "代扣", "自动扣费", "入账", "收款到账", "退款", "原路退回", "动账", "交易提醒"
         )
@@ -230,24 +231,47 @@ class UnmatchedBillAiFallback(
                 pkgLower.contains("jingdong") || pkgLower.contains("pinduoduo")
         }
 
-        fun sanitizeForAi(text: String): String {
-            // Temporarily protect explicit currency amounts (e.g. ¥13812345678.90 / 999999999999.99元) from phone/card masking,
-            // normalize fullwidth dashes (－) so fullwidth phone numbers like 138－1234－5678 are reliably masked!
-            val protected = mutableListOf<String>()
-            val placeholdered = PROTECTED_CURRENCY_REGEX.replace(text) { m ->
-                val idx = protected.size
-                protected += m.value
-                "__AMT_${idx}__"
-            }
-            var masked = placeholdered
+        private val email = Regex("""[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+""")
+        private val identity = Regex("""(?<!\d)\d{17}[\dXx](?!\d)""")
+
+        private fun maskFullText(text: String): String {
+            val clean = text.replace(email, "邮箱已脱敏")
+                .replace(identity, "证件已脱敏")
                 .replace(ORDER_TOKEN_STRIP_REGEX, "单号已脱敏")
-                .replace(PHONE_MASK_REGEX, "$1****$2")
+                .replace(Regex("""\s+"""), " ").trim()
+            fun mask(s: String) = s.replace(PHONE_MASK_REGEX, "$1****$2")
                 .replace(LONG_CARD_MASK_REGEX, "****$1")
-            for (i in protected.indices) {
-                masked = masked.replace("__AMT_${i}__", protected[i])
+            // 分段保护金额，不使用能与用户原文碰撞的占位符。
+            return buildString {
+                var from = 0
+                for (m in PROTECTED_CURRENCY_REGEX.findAll(clean)) {
+                    append(mask(clean.substring(from, m.range.first)))
+                    append(m.value)
+                    from = m.range.last + 1
+                }
+                append(mask(clean.substring(from)))
             }
-            return masked.take(MAX_AI_TEXT_CHARS).trim()
         }
+
+        private fun evidenceWindow(text: String): String {
+            if (text.length <= MAX_AI_TEXT_CHARS) return text
+            val anchor = REFUND_AMOUNT_REGEX.find(text) ?: EXPLICIT_PAID_AMOUNT_REGEX.find(text)
+                ?: MONETARY_CANDIDATE_REGEX.find(text)
+            val center = anchor?.let { it.range.first + it.value.length / 2 } ?: 0
+            var start = (center - MAX_AI_TEXT_CHARS / 2).coerceIn(0, text.length - MAX_AI_TEXT_CHARS)
+            var end = start + MAX_AI_TEXT_CHARS
+            // 边缘遇到另外一笔金额时宁可丢弃该数字，也不能生成一个新的短金额。
+            fun numeric(c: Char) = c.isDigit() || c == '.' || c == ','
+            if (start > 0 && numeric(text[start - 1])) {
+                while (start < end && numeric(text[start])) start++
+            }
+            if (end < text.length && numeric(text[end])) {
+                while (end > start && numeric(text[end - 1])) end--
+            }
+            return text.substring(start, end).trim()
+        }
+
+        fun sanitizeForAi(text: String): String = evidenceWindow(maskFullText(text))
 
         /**
          * Verifies that the AI-reported amount actually matches a real monetary candidate in the sanitized text
@@ -320,7 +344,15 @@ class UnmatchedBillAiFallback(
                 return null
             }
 
-            val type = TransactionType.fromName(obj.optString("type", "EXPENSE").trim().uppercase())
+            val type = TransactionType.values().firstOrNull {
+                it.name == (obj.opt("type") as? String)?.trim()?.uppercase()
+            } ?: return null
+            val refund = listOf("退款", "原路退回", "已退回").any { it in sanitizedText }
+            val income = refund || listOf("收款到账", "实收", "收入到账").any { it in sanitizedText }
+            val expense = listOf("已支付", "支付成功", "付款成功", "实际扣款", "扣款成功")
+                .any { it in sanitizedText }
+            if (income && type != TransactionType.INCOME) return null
+            if (!income && expense && type != TransactionType.EXPENSE) return null
             val channel = PaymentChannel.fromName(obj.optString("channel", "OTHER").trim().uppercase())
             val merchant = obj.optString("merchant", "").trim().ifBlank { channel.label }.take(32)
             val paymentMethod = obj.optString("paymentMethod", "").trim().take(28)

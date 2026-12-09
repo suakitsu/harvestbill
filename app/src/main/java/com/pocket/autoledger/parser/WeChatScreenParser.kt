@@ -50,7 +50,7 @@ object WeChatScreenParser {
         nowMs: Long = System.currentTimeMillis()
     ): BillCandidate? {
         val lines = ParserUtils.cleanTexts(rawTexts)
-        if (lines.size < 2) return null
+        if (lines.size < 2 || CaptureEvidence.negativeScreen(lines)) return null
 
         // Never auto-trigger inside a WeChat chat conversation window (prevents old bubbles & OCR icon misreads)
         val isChatWindow = lines.any { line ->
@@ -117,16 +117,8 @@ object WeChatScreenParser {
             if (!hasOwnDepositAnchor) return null
             val isRedPacket = lines.any { it.contains("红包") || it.contains("大吉大利") }
             // For group red packets ("1.28 / 元 / 已存入零钱 / 已领取3/5个，共20.00元"), cut before "已领取"
-            val amountScope = if (isRedPacket) {
-                val summaryIdx = lines.indexOfFirst { it.contains("已领取") || it.contains("个红包共") }
-                val head = if (summaryIdx > 0) lines.subList(0, summaryIdx) else lines
-                head.filterNot { it.contains("共") || it.contains("剩余") }
-            } else {
-                lines
-            }
             val amountPair = if (isRedPacket) {
-                // Never fall back to full screen on group red packets ("已领取3/5个，共20.00元" is group total, not your share!)
-                ParserUtils.extractPrimaryAmountCents(amountScope) ?: return null
+                (CaptureEvidence.receivedAmount(lines) ?: return null) to 0
             } else {
                 ParserUtils.extractPrimaryAmountCents(lines) ?: return null
             }
@@ -152,15 +144,11 @@ object WeChatScreenParser {
         val missedRedPacketMarkers = listOf("手慢了", "派完了", "已抢完", "抢光了", "已过期", "超过24小时", "看看大家的手气")
         val isReopenedPartiallyClaimed = !allowBillDetail && lines.any { Regex("""已领取\s*[1-9]\d*/""").containsMatchIn(it) }
         val isSentRedPacket = !isReopenedPartiallyClaimed &&
-            lines.any { it.contains("的红包") } &&
-            lines.any { it.contains("已领取") || it.contains("等待对方领取") || it.contains("个红包共") } &&
+            CaptureEvidence.sent(lines) &&
             lines.none { it.contains("已存入零钱") || it.contains("查看零钱") } &&
             lines.none { l -> missedRedPacketMarkers.any { l.contains(it) } }
         if (isSentRedPacket) {
-            val summaryRegex = Regex("""(?:共|剩余)\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])\s*元?""")
-            val amountCents = lines.firstNotNullOfOrNull { line ->
-                summaryRegex.find(line)?.groupValues?.get(1)?.let { ParserUtils.parsePlainDecimal(it) }
-            } ?: ParserUtils.extractPrimaryAmountCents(lines)?.first ?: return null
+            val amountCents = CaptureEvidence.sentAmount(lines) ?: return null
             return BillCandidate(
                 amountCents = amountCents,
                 type = TransactionType.EXPENSE,

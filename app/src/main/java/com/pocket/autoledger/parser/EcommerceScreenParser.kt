@@ -62,11 +62,8 @@ object EcommerceScreenParser {
     )
 
     private val SUCCESS_TRIGGERS = listOf(
-        "支付成功", "付款成功", "订单支付成功", "拼单成功",
-        "购买成功", "团购成功", "购券成功", "抢购成功", "扣款成功",
-        "支付完成", "付款完成", "支付已完成",
-        "白条支付成功", "月付支付成功", "极速支付成功", "先用后付成功",
-        "先用后付下单成功", "已先用后付", "交易成功"
+        "支付成功", "付款成功", "订单支付成功", "扣款成功",
+        "支付完成", "付款完成", "支付已完成", "已支付", "已扣款", "交易成功"
     )
 
     private val NON_PAYMENT_PAGE_GUARDS = listOf(
@@ -136,6 +133,7 @@ object EcommerceScreenParser {
         }
         if (cutoffIndex == 0) return null
         val headerLines = if (cutoffIndex > 0) cleaned.subList(0, cutoffIndex) else cleaned.take(36)
+        if (CaptureEvidence.negativeScreen(headerLines)) return null
 
         // Reject checkout, pending-payment, cancelled, refunding, order-list, and live-stream pages
         if (headerLines.any { line ->
@@ -162,22 +160,29 @@ object EcommerceScreenParser {
                     )
             }
         }
-        val hasPaidOrderPlaced = headerLines.any { it == "下单成功" } &&
-            headerLines.any { line ->
-                EXPLICIT_PAID_HINTS.any { line.contains(it) } ||
-                    CREDIT_METHODS.any { line.contains(it) } ||
-                    BANK_CARD_REGEX.containsMatchIn(line)
-            }
+        val orderResult = headerLines.any {
+            it in setOf("下单成功", "先用后付下单成功", "先用后付成功", "已先用后付",
+                "购买成功", "拼单成功", "团购成功", "购券成功", "抢购成功")
+        }
+        val hasPaidOrderPlaced = orderResult &&
+            extractLabeledAmount(headerLines, EXPLICIT_PAID_HINTS) != null
         if (!hasDirectTrigger && !hasSplitPaySuccess && !hasPaidOrderPlaced) return null
+        val hasOtherSideReceived = headerLines.any { it.contains("对方已收款") || it.contains("商家已收款") }
+        val incoming = !hasOtherSideReceived && headerLines.any { it.contains("交易成功") } && headerLines.any { line ->
+            listOf("我已收款", "收款成功", "收款金额", "转入", "已到账", "入账").any { line.contains(it) }
+        }
 
-        val amountCents = extractPaidAmount(headerLines) ?: return null
+        val amountCents = (if (incoming) {
+            extractLabeledAmount(headerLines, listOf("收款金额", "转入金额", "入账金额", "到账金额"))
+                ?: extractPaidAmount(headerLines)
+        } else extractPaidAmount(headerLines)) ?: return null
         val paymentMethod = extractPaymentMethod(headerLines, channel)
         val effectiveChannel = resolveEffectiveChannel(channel, headerLines, paymentMethod)
         val merchant = extractMerchant(headerLines, effectiveChannel, paymentMethod)
 
         return BillCandidate(
             amountCents = amountCents,
-            type = TransactionType.EXPENSE,
+            type = if (incoming) TransactionType.INCOME else TransactionType.EXPENSE,
             merchant = merchant,
             channel = effectiveChannel,
             paymentMethod = paymentMethod,
@@ -251,7 +256,8 @@ object EcommerceScreenParser {
             if (segment.isNotEmpty() && !ParserUtils.isDiscountLine(segment)) {
                 ParserUtils.extractAmountCentsFromLine(segment)?.let { return it }
                 val bareNum = segment.trimStart(':', '：', ' ').substringBefore(' ')
-                if (bareNum.all { it.isDigit() || it == ',' || it == '.' } && bareNum.any { it.isDigit() } && bareNum.length <= 12) {
+                if (bareNum.matches(Regex("""(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]{1,2})?""")) &&
+                    bareNum.substringBefore('.').count { it.isDigit() } <= 12) {
                     ParserUtils.parsePlainDecimal(bareNum)?.let { return it }
                 }
             }

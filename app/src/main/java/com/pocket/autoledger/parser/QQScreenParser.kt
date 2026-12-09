@@ -24,13 +24,6 @@ object QQScreenParser {
         "按住说话", "按住 说话", "在线 >", "语音通话", "视频通话"
     )
 
-    private val RED_PACKET_TOTAL_REGEX = Regex(
-        """(?:共|总额|金额|¥|￥)\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])\s*元?"""
-    )
-
-    private val RED_PACKET_REMAINING_REGEX = Regex(
-        """剩余\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])\s*元?"""
-    )
 
     private val MISSED_RED_PACKET_MARKERS = listOf(
         "手慢了", "派完了", "已抢完", "抢光了", "已过期", "超过24小时", "已退回", "看看大家的手气"
@@ -48,7 +41,7 @@ object QQScreenParser {
         nowMs: Long = System.currentTimeMillis()
     ): BillCandidate? {
         val lines = ParserUtils.cleanTexts(rawTexts)
-        if (lines.size < 2) return null
+        if (lines.size < 2 || CaptureEvidence.negativeScreen(lines)) return null
 
         // Never auto-trigger inside a QQ chat conversation window
         // Note: "发送" must match EXACT button text so "xxx发送的红包" on the red-packet detail page is never misclassified!
@@ -64,7 +57,8 @@ object QQScreenParser {
         val isRedPacketScreen = lines.any { it == "QQ红包" || it == "红包记录" } &&
             lines.any {
                 it.contains("发送的红包") || it.contains("的红包") ||
-                    it.contains("已领取") || it.contains("已存入") || it.contains("恭喜发财")
+                    it.contains("已领取") || it.contains("已存入") || it.contains("恭喜发财") ||
+                    it == "红包已发出" || it == "发红包成功"
             }
         if (isRedPacketScreen) {
             val isReceived = joined.contains("已存入余额") ||
@@ -80,14 +74,7 @@ object QQScreenParser {
 
             // When NOT received, require explicit self-sent marker ("我发送的红包" / "发出" / "等待对方领取" / "剩余" / "红包总额")
             // so viewing someone else's group red packet progress is NEVER recorded as my expense!
-            if (!isReceived) {
-                val hasSelfSentSignal = lines.any {
-                    it.contains("我发送的红包") || it.contains("我的红包") ||
-                        it.contains("发出") || it.contains("等待对方领取") ||
-                        it.contains("剩余") || it.contains("红包总额")
-                }
-                if (!hasSelfSentSignal) return null
-            }
+            if (!isReceived && !CaptureEvidence.sent(lines)) return null
             // extract YOUR received share BEFORE "已领取"/"已存入", NEVER the group total "共10.00元"!
             val amountCents = if (isReceived) {
                 extractReceivedRedPacketAmount(lines)
@@ -164,29 +151,11 @@ object QQScreenParser {
         return null
     }
 
-    private fun extractReceivedRedPacketAmount(lines: List<String>): Long? {
-        // Cut right before "已领取..." / "已存入..." so group totals like "已领取3/5个，共10.00元" never override your share
-        val summaryIdx = lines.indexOfFirst { it.contains("已领取") || it.contains("个红包共") }
-        val scope = if (summaryIdx > 0) lines.subList(0, summaryIdx) else lines
-        val filtered = scope.filterNot { it.contains("共") || it.contains("剩余") }
-        return ParserUtils.extractPrimaryAmountCents(filtered)?.first
-            ?: ParserUtils.extractPrimaryAmountCents(scope)?.first
-    }
+    private fun extractReceivedRedPacketAmount(lines: List<String>): Long? =
+        CaptureEvidence.receivedAmount(lines)
 
-    private fun extractSentRedPacketAmount(lines: List<String>): Long? {
-        // Prioritize explicit TOTAL sent amount ("红包总额10.00元" / "共10.00元") BEFORE remaining balance ("剩余3.00元")!
-        for (line in lines) {
-            RED_PACKET_TOTAL_REGEX.find(line)?.groupValues?.get(1)?.let { num ->
-                ParserUtils.parsePlainDecimal(num)?.let { return it }
-            }
-        }
-        for (line in lines) {
-            RED_PACKET_REMAINING_REGEX.find(line)?.groupValues?.get(1)?.let { num ->
-                ParserUtils.parsePlainDecimal(num)?.let { return it }
-            }
-        }
-        return ParserUtils.extractPrimaryAmountCents(lines)?.first
-    }
+    private fun extractSentRedPacketAmount(lines: List<String>): Long? =
+        CaptureEvidence.sentAmount(lines)
 
     private fun extractMerchant(lines: List<String>): String? {
         for (i in lines.indices) {

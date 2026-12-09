@@ -17,8 +17,14 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.IOException
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import okhttp3.Call
+import okhttp3.Response
+import okhttp3.ResponseBody
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.ZoneId
@@ -93,7 +99,113 @@ class AiCategoryClient {
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(90, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
         .build()
+
+    private fun readBoundedString(body: ResponseBody?, maxBytes: Int): String {
+        if (body == null) return ""
+        if (body.contentLength() > maxBytes) throw IOException("响应超过大小限制")
+        val input = body.byteStream()
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val n = input.read(buffer, 0, minOf(buffer.size, maxBytes - output.size() + 1))
+            if (n == -1) break
+            if (n > maxBytes - output.size()) throw IOException("响应超过大小限制")
+            output.write(buffer, 0, n)
+        }
+        return output.toString("UTF-8")
+    }
+
+    private fun Response.boundedBody(): String =
+        readBoundedString(body, if (isSuccessful) 512 * 1024 else 64 * 1024)
+
+    // 所有调用点都在 Dispatchers.IO；取消处理器覆盖 execute 和整个响应体消费期。
+    private suspend fun <T> Call.consume(block: (Response) -> T): T =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { cancel() }
+            if (cont.isActive) {
+                try {
+                    val value = execute().use(block)
+                    cont.resume(value)
+                } catch (e: Exception) {
+                    cont.resumeWithException(e)
+                }
+            }
+        }
+
+    private fun consumeEvents(body: ResponseBody, emit: (String) -> Unit): Boolean {
+        val input = body.byteStream().buffered()
+        val event = StringBuilder()
+        var eventBytes = 0
+
+        fun flush(): Boolean {
+            if (event.isEmpty()) return false
+            val data = event.toString()
+            event.setLength(0)
+            eventBytes = 0
+            if (data == "[DONE]") return true
+            emit(data)
+            return false
+        }
+
+        fun looksCompleteJsonObject(s: String): Boolean {
+            val t = s.trim()
+            return t.startsWith("{") && t.endsWith("}")
+        }
+
+        var pendingByte = -2
+        while (true) {
+            val line = ByteArrayOutputStream()
+            var eof = false
+            while (true) {
+                val b = if (pendingByte != -2) {
+                    val v = pendingByte
+                    pendingByte = -2
+                    v
+                } else {
+                    input.read()
+                }
+                if (b == -1) {
+                    eof = true
+                    break
+                }
+                if (b == 10) break
+                if (b == 13) {
+                    val next = input.read()
+                    if (next != 10 && next != -1) pendingByte = next
+                    if (next == -1) eof = true
+                    break
+                }
+                if (line.size() == 64 * 1024) throw IOException("流式响应单行过长")
+                line.write(b)
+            }
+            val text = line.toString("UTF-8")
+            if (text.isEmpty()) {
+                if (flush()) return true
+                if (eof) return false
+            } else if (text.startsWith("data:")) {
+                val data = text.substring(5).removePrefix(" ")
+                if (data == "[DONE]") {
+                    flush()
+                    return true
+                }
+                if (event.isNotEmpty() && looksCompleteJsonObject(event.toString()) && data.trimStart().startsWith("{")) {
+                    flush()
+                }
+                eventBytes += line.size() + 1
+                if (eventBytes > 256 * 1024) throw IOException("流式事件过长")
+                if (event.isNotEmpty()) event.append('\n')
+                event.append(data)
+                if (eof) return flush()
+            } else if (eof) {
+                return flush()
+            }
+        }
+    }
 
     suspend fun fetchModels(baseUrl: String, apiKey: String): Result<List<String>> =
         withContext(Dispatchers.IO) {
@@ -114,6 +226,7 @@ class AiCategoryClient {
 
             var lastError = "无法获取模型列表"
             for (endpoint in candidateEndpoints) {
+                var pathMiss = false
                 val attempt = runCatching {
                     val request = Request.Builder()
                         .url(endpoint)
@@ -121,8 +234,9 @@ class AiCategoryClient {
                         .addHeader("Accept", "application/json")
                         .get()
                         .build()
-                    client.newCall(request).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
+                    client.newCall(request).consume use@{ resp ->
+                        pathMiss = resp.code == 404 || resp.code == 405
+                        val body = resp.boundedBody()
                         if (!resp.isSuccessful) {
                             lastError = "HTTP ${resp.code}: ${extractErrorMessage(body)}"
                             return@use null
@@ -137,6 +251,7 @@ class AiCategoryClient {
                 if (!attempt.isNullOrEmpty()) {
                     return@withContext Result.success(attempt)
                 }
+                if (!pathMiss) break
             }
             Result.failure(RuntimeException(lastError))
         }
@@ -197,6 +312,7 @@ class AiCategoryClient {
         }
 
         for (endpoint in candidateEndpoints) {
+            var pathMiss = false
             var definitiveResponse = false
             val matched = runCatching {
                 val request = Request.Builder()
@@ -205,9 +321,10 @@ class AiCategoryClient {
                     .addHeader("Content-Type", "application/json")
                     .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
-                client.newCall(request).execute().use { resp ->
+                client.newCall(request).consume use@{ resp ->
+                    pathMiss = resp.code == 404 || resp.code == 405
                     if (!resp.isSuccessful) return@use null
-                    val body = resp.body?.string().orEmpty()
+                    val body = resp.boundedBody()
                     val json = JSONObject(body)
                     definitiveResponse = true
                     val content = (json.optJSONArray("choices")
@@ -224,6 +341,7 @@ class AiCategoryClient {
 
             if (matched != null) return@withContext matched
             if (definitiveResponse) return@withContext null
+            if (!pathMiss) break
         }
         null
     }
@@ -283,6 +401,7 @@ class AiCategoryClient {
         }
 
         for (endpoint in endpoints) {
+            var pathMiss = false
             var definitiveResponse = false
             val parsed = runCatching {
                 val request = Request.Builder()
@@ -291,9 +410,10 @@ class AiCategoryClient {
                     .addHeader("Content-Type", "application/json")
                     .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
-                client.newCall(request).execute().use { resp ->
+                client.newCall(request).consume use@{ resp ->
+                    pathMiss = resp.code == 404 || resp.code == 405
                     if (!resp.isSuccessful) return@use null
-                    val body = resp.body?.string().orEmpty()
+                    val body = resp.boundedBody()
                     val json = JSONObject(body)
                     definitiveResponse = true
                     val content = (json.optJSONArray("choices")
@@ -316,6 +436,7 @@ class AiCategoryClient {
             if (parsed != null) return@withContext parsed
             // Valid HTTP 200 JSON (e.g. {"isBill":false} or rejected by grounding) is terminal: never re-query backup endpoint
             if (definitiveResponse) return@withContext null
+            if (!pathMiss) break
         }
         null
     }
@@ -352,6 +473,7 @@ class AiCategoryClient {
 
             var lastError = "请求失败，请检查 Base URL、API Key 与 Model ID"
             for (endpoint in endpoints) {
+                var pathMiss = false
                 var definitiveResponse = false
                 val outcome = runCatching {
                     val request = Request.Builder()
@@ -360,8 +482,9 @@ class AiCategoryClient {
                         .addHeader("Content-Type", "application/json")
                         .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
-                    client.newCall(request).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
+                    client.newCall(request).consume use@{ resp ->
+                        pathMiss = resp.code == 404 || resp.code == 405
+                        val body = resp.boundedBody()
                         if (!resp.isSuccessful) {
                             lastError = "HTTP ${resp.code}: ${extractErrorMessage(body)}"
                             return@use null
@@ -391,6 +514,7 @@ class AiCategoryClient {
                     return@withContext Result.success("连接成功！模型「$modelId」测试「瑞幸咖啡」→ $outcome")
                 }
                 if (definitiveResponse) break
+                if (!pathMiss) break
             }
             Result.failure(RuntimeException(lastError))
         }
@@ -499,6 +623,7 @@ class AiCategoryClient {
 
         var lastError = "AI 流式请求失败"
         for (endpoint in candidateEndpoints) {
+            var pathMiss = false
             currentCoroutineContext().ensureActive()
             var call: okhttp3.Call? = null
             val attempt = runCatching {
@@ -511,9 +636,10 @@ class AiCategoryClient {
                     .build()
 
                 call = streamClient.newCall(request)
-                call!!.execute().use { resp ->
+                call!!.consume use@{ resp ->
+                    pathMiss = resp.code == 404 || resp.code == 405
                     if (!resp.isSuccessful) {
-                        val errBody = resp.body?.string().orEmpty()
+                        val errBody = resp.boundedBody()
                         lastError = "HTTP ${resp.code}: ${extractErrorMessage(errBody)}"
                         return@use null
                     }
@@ -529,13 +655,14 @@ class AiCategoryClient {
                     if (contentType.contains("application/json", ignoreCase = true) &&
                         !contentType.contains("event-stream", ignoreCase = true)
                     ) {
-                        val rawJson = body.string()
-                        val content = (JSONObject(rawJson)
-                            .optJSONArray("choices")
-                            ?.optJSONObject(0)
-                            ?.optJSONObject("message")
-                            ?.opt("content") as? String)
-                            .orEmpty()
+                        val rawJson = readBoundedString(body, 512 * 1024)
+                        val choice0 = JSONObject(rawJson).optJSONArray("choices")?.optJSONObject(0)
+                        val finishReason = (choice0?.opt("finish_reason") as? String)?.trim().orEmpty()
+                        if (finishReason.isNotEmpty() && finishReason != "stop") {
+                            lastError = "模型未完整输出：$finishReason"
+                            return@use null
+                        }
+                        val content = (choice0?.optJSONObject("message")?.opt("content") as? String).orEmpty()
                         if (content.isBlank()) {
                             lastError = "模型返回内容为空"
                             return@use null
@@ -553,10 +680,10 @@ class AiCategoryClient {
                     var lastEmittedVisible = ""
                     var lastUiFlushMs = 0L
                     var finishReason = ""
-                    val eventDataBuf = StringBuilder()
+                    var contentBytes = 0
 
                     fun consumeSseData(dataPayload: String) {
-                        val chunkObj = runCatching { JSONObject(dataPayload) }.getOrNull() ?: return
+                        val chunkObj = JSONObject(dataPayload)
                         val choice = chunkObj.optJSONArray("choices")?.optJSONObject(0) ?: return
                         val fr = choice.opt("finish_reason") as? String
                         if (!fr.isNullOrBlank()) finishReason = fr
@@ -570,6 +697,8 @@ class AiCategoryClient {
 
                         val token = delta.opt("content") as? String ?: ""
                         if (token.isNotEmpty()) {
+                            contentBytes += token.toByteArray(Charsets.UTF_8).size
+                            if (contentBytes > 256 * 1024) throw IOException("流式累计文本过长")
                             fullContent.append(token)
                             if (notifiedBills) return
                             val rawSoFar = fullContent.toString()
@@ -601,45 +730,12 @@ class AiCategoryClient {
                         }
                     }
 
-                    BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val line = reader.readLine() ?: break
-                            val trimmed = line.trim()
-                            if (trimmed.isEmpty()) {
-                                if (eventDataBuf.isNotEmpty()) {
-                                    val payloadStr = eventDataBuf.toString().trim()
-                                    eventDataBuf.setLength(0)
-                                    if (payloadStr == "[DONE]") break
-                                    consumeSseData(payloadStr)
-                                }
-                                continue
-                            }
-                            if (trimmed.startsWith(":")) continue
-                            if (!trimmed.startsWith("data:")) continue
-                            val data = trimmed.removePrefix("data:").trim()
-                            if (data == "[DONE]") {
-                                if (eventDataBuf.isNotEmpty()) {
-                                    consumeSseData(eventDataBuf.toString().trim())
-                                    eventDataBuf.setLength(0)
-                                }
-                                break
-                            }
-                            if (eventDataBuf.isNotEmpty()) eventDataBuf.append('\n')
-                            eventDataBuf.append(data)
-                            // Fast-path single-line complete JSON chunk without waiting for blank line
-                            if (data.startsWith("{") && data.endsWith("}")) {
-                                val candidate = eventDataBuf.toString()
-                                if (runCatching { JSONObject(candidate) }.isSuccess) {
-                                    eventDataBuf.setLength(0)
-                                    consumeSseData(candidate)
-                                }
-                            }
-                        }
-                        if (eventDataBuf.isNotEmpty()) {
-                            val tail = eventDataBuf.toString().trim()
-                            if (tail.isNotEmpty() && tail != "[DONE]") consumeSseData(tail)
-                        }
+                    val sawDone = consumeEvents(body, ::consumeSseData)
+                    if (finishReason.isNotEmpty() && finishReason != "stop") {
+                        throw IOException("模型未完整输出：$finishReason")
+                    }
+                    if (!sawDone && finishReason != "stop") {
+                        throw IOException("流式响应未正常结束")
                     }
 
                     val finalRaw = fullContent.toString().trim()
@@ -669,6 +765,7 @@ class AiCategoryClient {
             if (attempt != null) {
                 return@withContext Result.success(attempt)
             }
+            if (!pathMiss) break
         }
         Result.failure(RuntimeException(lastError))
     }
@@ -688,6 +785,44 @@ class AiCategoryClient {
         incomeCategories: List<String>,
         transferCategories: List<String>,
         detailedLedgerContext: String,
+        nowMillis: Long = System.currentTimeMillis(),
+        onReasoningActive: () -> Unit = {},
+        onReplyUpdate: (visibleReplySoFar: String) -> Unit = {},
+        onParsingActions: () -> Unit = {}
+    ): Result<AiStewardResponse> = streamStewardChatImpl(
+        baseUrl, apiKey, model, userMessage, history, expenseCategories, incomeCategories, transferCategories, detailedLedgerContext, null, nowMillis, onReasoningActive, onReplyUpdate, onParsingActions
+    )
+
+    suspend fun streamStewardChat(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        userMessage: String,
+        history: List<AiChatTurn>,
+        expenseCategories: List<String>,
+        incomeCategories: List<String>,
+        transferCategories: List<String>,
+        detailedLedgerContext: String,
+        allowedTargetIds: Set<Long>,
+        nowMillis: Long = System.currentTimeMillis(),
+        onReasoningActive: () -> Unit = {},
+        onReplyUpdate: (visibleReplySoFar: String) -> Unit = {},
+        onParsingActions: () -> Unit = {}
+    ): Result<AiStewardResponse> = streamStewardChatImpl(
+        baseUrl, apiKey, model, userMessage, history, expenseCategories, incomeCategories, transferCategories, detailedLedgerContext, allowedTargetIds.toSet(), nowMillis, onReasoningActive, onReplyUpdate, onParsingActions
+    )
+
+    private suspend fun streamStewardChatImpl(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        userMessage: String,
+        history: List<AiChatTurn>,
+        expenseCategories: List<String>,
+        incomeCategories: List<String>,
+        transferCategories: List<String>,
+        detailedLedgerContext: String,
+        allowedTargetIds: Set<Long>?,
         nowMillis: Long = System.currentTimeMillis(),
         onReasoningActive: () -> Unit = {},
         onReplyUpdate: (visibleReplySoFar: String) -> Unit = {},
@@ -767,6 +902,7 @@ class AiCategoryClient {
 
         var lastError = "AI 小管家请求失败"
         for (endpoint in candidateEndpoints) {
+            var pathMiss = false
             currentCoroutineContext().ensureActive()
             var call: okhttp3.Call? = null
             val attempt = runCatching {
@@ -779,9 +915,10 @@ class AiCategoryClient {
                     .build()
 
                 call = streamClient.newCall(request)
-                call!!.execute().use { resp ->
+                call!!.consume use@{ resp ->
+                    pathMiss = resp.code == 404 || resp.code == 405
                     if (!resp.isSuccessful) {
-                        val errBody = resp.body?.string().orEmpty()
+                        val errBody = resp.boundedBody()
                         lastError = "HTTP ${resp.code}: ${extractErrorMessage(errBody)}"
                         return@use null
                     }
@@ -795,18 +932,19 @@ class AiCategoryClient {
                     if (contentType.contains("application/json", ignoreCase = true) &&
                         !contentType.contains("event-stream", ignoreCase = true)
                     ) {
-                        val rawJson = body.string()
-                        val content = (JSONObject(rawJson)
-                            .optJSONArray("choices")
-                            ?.optJSONObject(0)
-                            ?.optJSONObject("message")
-                            ?.opt("content") as? String)
-                            .orEmpty()
+                        val rawJson = readBoundedString(body, 512 * 1024)
+                        val choice0 = JSONObject(rawJson).optJSONArray("choices")?.optJSONObject(0)
+                        val finishReason = (choice0?.opt("finish_reason") as? String)?.trim().orEmpty()
+                        if (finishReason.isNotEmpty() && finishReason != "stop") {
+                            lastError = "模型未完整输出：$finishReason"
+                            return@use null
+                        }
+                        val content = (choice0?.optJSONObject("message")?.opt("content") as? String).orEmpty()
                         if (content.isBlank()) {
                             lastError = "模型返回内容为空"
                             return@use null
                         }
-                        val parsed = parseStewardOutputStrict(content, nowMillis).getOrElse { err ->
+                        val parsed = parseStewardOutputStrict(content, nowMillis, allowedTargetIds).getOrElse { err ->
                             lastError = err.message ?: "小管家操作提案解析失败"
                             return@use null
                         }
@@ -819,10 +957,10 @@ class AiCategoryClient {
                     var lastEmittedVisible = ""
                     var lastUiFlushMs = 0L
                     var finishReason = ""
-                    val eventDataBuf = StringBuilder()
+                    var contentBytes = 0
 
                     fun consumeSseData(dataPayload: String) {
-                        val chunkObj = runCatching { JSONObject(dataPayload) }.getOrNull() ?: return
+                        val chunkObj = JSONObject(dataPayload)
                         val choice = chunkObj.optJSONArray("choices")?.optJSONObject(0) ?: return
                         val fr = choice.opt("finish_reason") as? String
                         if (!fr.isNullOrBlank()) finishReason = fr
@@ -836,6 +974,8 @@ class AiCategoryClient {
 
                         val token = delta.opt("content") as? String ?: ""
                         if (token.isNotEmpty()) {
+                            contentBytes += token.toByteArray(Charsets.UTF_8).size
+                            if (contentBytes > 256 * 1024) throw IOException("流式累计文本过长")
                             fullContent.append(token)
                             if (notifiedActions) return
                             val rawSoFar = fullContent.toString()
@@ -867,44 +1007,12 @@ class AiCategoryClient {
                         }
                     }
 
-                    BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val line = reader.readLine() ?: break
-                            val trimmed = line.trim()
-                            if (trimmed.isEmpty()) {
-                                if (eventDataBuf.isNotEmpty()) {
-                                    val payloadStr = eventDataBuf.toString().trim()
-                                    eventDataBuf.setLength(0)
-                                    if (payloadStr == "[DONE]") break
-                                    consumeSseData(payloadStr)
-                                }
-                                continue
-                            }
-                            if (trimmed.startsWith(":")) continue
-                            if (!trimmed.startsWith("data:")) continue
-                            val data = trimmed.removePrefix("data:").trim()
-                            if (data == "[DONE]") {
-                                if (eventDataBuf.isNotEmpty()) {
-                                    consumeSseData(eventDataBuf.toString().trim())
-                                    eventDataBuf.setLength(0)
-                                }
-                                break
-                            }
-                            if (eventDataBuf.isNotEmpty()) eventDataBuf.append('\n')
-                            eventDataBuf.append(data)
-                            if (data.startsWith("{") && data.endsWith("}")) {
-                                val candidate = eventDataBuf.toString()
-                                if (runCatching { JSONObject(candidate) }.isSuccess) {
-                                    eventDataBuf.setLength(0)
-                                    consumeSseData(candidate)
-                                }
-                            }
-                        }
-                        if (eventDataBuf.isNotEmpty()) {
-                            val tail = eventDataBuf.toString().trim()
-                            if (tail.isNotEmpty() && tail != "[DONE]") consumeSseData(tail)
-                        }
+                    val sawDone = consumeEvents(body, ::consumeSseData)
+                    if (finishReason.isNotEmpty() && finishReason != "stop") {
+                        throw IOException("模型未完整输出：$finishReason")
+                    }
+                    if (!sawDone && finishReason != "stop") {
+                        throw IOException("流式响应未正常结束")
                     }
 
                     val finalRaw = fullContent.toString().trim()
@@ -916,7 +1024,7 @@ class AiCategoryClient {
                         lastError = "AI 输出超长被截断，操作提案不完整，请重试"
                         return@use null
                     }
-                    val parsed = parseStewardOutputStrict(finalRaw, nowMillis).getOrElse { err ->
+                    val parsed = parseStewardOutputStrict(finalRaw, nowMillis, allowedTargetIds).getOrElse { err ->
                         lastError = err.message ?: "小管家操作提案结构不完整，请重试"
                         return@use null
                     }
@@ -934,6 +1042,7 @@ class AiCategoryClient {
             if (attempt != null) {
                 return@withContext Result.success(attempt)
             }
+            if (!pathMiss) break
         }
         Result.failure(RuntimeException(lastError))
     }
@@ -1027,6 +1136,7 @@ class AiCategoryClient {
 
         var lastError = "AI 请求失败"
         for (endpoint in candidateEndpoints) {
+            var pathMiss = false
             val attempt = runCatching {
                 val request = Request.Builder()
                     .url(endpoint)
@@ -1034,8 +1144,9 @@ class AiCategoryClient {
                     .addHeader("Content-Type", "application/json")
                     .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
-                chatClient.newCall(request).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
+                chatClient.newCall(request).consume use@{ resp ->
+                    pathMiss = resp.code == 404 || resp.code == 405
+                    val body = resp.boundedBody()
                     if (!resp.isSuccessful) {
                         lastError = "HTTP ${resp.code}: ${extractErrorMessage(body)}"
                         return@use null
@@ -1061,6 +1172,7 @@ class AiCategoryClient {
             if (attempt != null) {
                 return@withContext Result.success(attempt)
             }
+            if (!pathMiss) break
         }
         Result.failure(RuntimeException(lastError))
     }
@@ -1086,7 +1198,8 @@ class AiCategoryClient {
 
         internal fun parseStewardOutput(
             rawOutput: String,
-            nowMillis: Long = System.currentTimeMillis()
+            nowMillis: Long = System.currentTimeMillis(),
+            allowedTargetIds: Set<Long>? = null
         ): AiStewardResponse {
             val delimIdx = rawOutput.indexOf(ACTIONS_DELIMITER)
             if (delimIdx >= 0) {
@@ -1095,7 +1208,7 @@ class AiCategoryClient {
                     .replace(Regex("```json\\s*", RegexOption.IGNORE_CASE), "")
                     .replace("```", "")
                     .trim()
-                val actions = parseStewardActionsArray(actionsRaw, nowMillis)
+                val actions = parseStewardActionsArray(actionsRaw, nowMillis, allowedTargetIds)
                 val finalReply = replyPart.ifBlank {
                     if (actions.isNotEmpty()) {
                         "已整理好 ${actions.size} 项账单操作提案，请核对后决定是否执行。"
@@ -1125,7 +1238,7 @@ class AiCategoryClient {
             val fencedRegex = Regex("```(?:json)?\\s*([\\[{][\\s\\S]*?[\\]}])\\s*```", RegexOption.IGNORE_CASE)
             val fencedMatch = fencedRegex.find(rawOutput)
             if (fencedMatch != null && fencedMatch.groupValues[1].contains("\"action\"")) {
-                val actions = parseStewardActionsArray(fencedMatch.groupValues[1], nowMillis)
+                val actions = parseStewardActionsArray(fencedMatch.groupValues[1], nowMillis, allowedTargetIds)
                 if (actions.isNotEmpty()) {
                     val replyClean = rawOutput.removeRange(fencedMatch.range).trim()
                         .ifBlank { "已整理好 ${actions.size} 项账单操作提案，请核对后决定是否执行。" }
@@ -1138,12 +1251,13 @@ class AiCategoryClient {
 
         internal fun parseStewardOutputStrict(
             rawOutput: String,
-            nowMillis: Long = System.currentTimeMillis()
+            nowMillis: Long = System.currentTimeMillis(),
+            allowedTargetIds: Set<Long>? = null
         ): Result<AiStewardResponse> {
             val delimIdx = rawOutput.indexOf(ACTIONS_DELIMITER)
             if (delimIdx >= 0) {
                 val actionsRaw = stripOuterCodeFence(rawOutput.substring(delimIdx + ACTIONS_DELIMITER.length))
-                if (actionsRaw.isBlank() || parseStewardActionsJsonStrict(actionsRaw, nowMillis) == null) {
+                if (actionsRaw.isBlank() || parseStewardActionsJsonStrict(actionsRaw, nowMillis, allowedTargetIds) == null) {
                     return Result.failure(IllegalStateException("小管家操作 JSON 截断或格式异常，请重试"))
                 }
             } else if (rawOutput.contains(BILLS_DELIMITER)) {
@@ -1151,7 +1265,7 @@ class AiCategoryClient {
                     return Result.failure(it)
                 }
             }
-            return Result.success(parseStewardOutput(rawOutput, nowMillis))
+            return Result.success(parseStewardOutput(rawOutput, nowMillis, allowedTargetIds))
         }
 
         internal fun parseStreamedBookkeepingOutputStrict(
@@ -1161,14 +1275,11 @@ class AiCategoryClient {
             val delimIdx = rawOutput.indexOf(BILLS_DELIMITER)
             if (delimIdx >= 0) {
                 val billsRaw = stripOuterCodeFence(rawOutput.substring(delimIdx + BILLS_DELIMITER.length))
-                val start = billsRaw.indexOf('[')
-                val end = billsRaw.lastIndexOf(']')
-                if (start < 0 || end <= start || runCatching { JSONArray(billsRaw.substring(start, end + 1)) }.isFailure) {
+                if (wholeJson(billsRaw) !is JSONArray) {
                     return Result.failure(IllegalStateException("AI 账单列表被截断或格式异常，请重试"))
                 }
-            } else if (rawOutput.trimStart().startsWith("{") && rawOutput.contains("\"bills\"")) {
-                val candidate = extractFirstJsonObject(stripOuterCodeFence(rawOutput))
-                if (candidate == null || runCatching { JSONObject(candidate) }.isFailure) {
+            } else if (stripOuterCodeFence(rawOutput).startsWith("{")) {
+                if (wholeJson(stripOuterCodeFence(rawOutput)) !is JSONObject) {
                     return Result.failure(IllegalStateException("AI 账单 JSON 截断，请重试"))
                 }
             }
@@ -1186,38 +1297,29 @@ class AiCategoryClient {
             }
             return s.trim()
         }
-
-        private fun parseStewardActionsJsonStrict(raw: String, nowMillis: Long): List<AiStewardActionProposal>? {
-            val trimmed = raw.trim()
-            if (trimmed.isEmpty()) return emptyList()
-            val arrStart = trimmed.indexOf('[')
-            val objStart = trimmed.indexOf('{')
-            val arr: JSONArray = when {
-                arrStart >= 0 && (objStart < 0 || arrStart < objStart) -> {
-                    val arrEnd = trimmed.lastIndexOf(']')
-                    if (arrEnd <= arrStart) return null
-                    runCatching { JSONArray(trimmed.substring(arrStart, arrEnd + 1)) }.getOrNull() ?: return null
-                }
-                objStart >= 0 -> {
-                    val objEnd = trimmed.lastIndexOf('}')
-                    if (objEnd <= objStart) return null
-                    val singleObj = runCatching { JSONObject(trimmed.substring(objStart, objEnd + 1)) }.getOrNull()
-                        ?: return null
-                    JSONArray().put(singleObj)
-                }
+        private fun wholeJson(raw: String): Any? = runCatching {
+            val reader = org.json.JSONTokener(raw.trim())
+            val value = reader.nextValue()
+            value.takeIf { reader.nextClean() == 0.toChar() }
+        }.getOrNull()
+        private fun parseStewardActionsJsonStrict(raw: String, nowMillis: Long, allowedTargetIds: Set<Long>?): List<AiStewardActionProposal>? {
+            val value = wholeJson(raw) ?: return null
+            val arr = when (value) {
+                is JSONObject -> JSONArray().put(value)
+                is JSONArray -> value
                 else -> return null
             }
-            return parseStewardActionsFromArray(arr, nowMillis)
+            return parseStewardActionsFromArray(arr, nowMillis, allowedTargetIds)
         }
 
-        private fun parseStewardActionsArray(raw: String, nowMillis: Long): List<AiStewardActionProposal> {
-            return parseStewardActionsJsonStrict(raw, nowMillis) ?: emptyList()
+        private fun parseStewardActionsArray(raw: String, nowMillis: Long, allowedTargetIds: Set<Long>?): List<AiStewardActionProposal> {
+            return parseStewardActionsJsonStrict(raw, nowMillis, allowedTargetIds) ?: emptyList()
         }
 
         private fun JSONObject.optNonNullString(key: String): String =
             (opt(key) as? String)?.trim().orEmpty()
 
-        private fun parseStewardActionsFromArray(arr: JSONArray, nowMillis: Long): List<AiStewardActionProposal> {
+        private fun parseStewardActionsFromArray(arr: JSONArray, nowMillis: Long, allowedTargetIds: Set<Long>?): List<AiStewardActionProposal> {
             val validScopes = setOf("CURRENT_MONTH", "LAST_MONTH", "ALL")
             val validTypes = setOf("", "EXPENSE", "INCOME", "TRANSFER")
             return runCatching {
@@ -1226,34 +1328,33 @@ class AiCategoryClient {
                     val obj = arr.optJSONObject(i) ?: continue
                     val kind = StewardActionKind.fromName(obj.optNonNullString("action")) ?: continue
                     val summary = obj.optNonNullString("summary").ifBlank { kind.label }
+                    val stringKeys = listOf("summary", "newType", "type", "newCategory", "category",
+                        "newMerchant", "merchant", "newNote", "note", "scope", "typeFilter",
+                        "categoryFilter", "format", "title")
+                    if (stringKeys.any { obj.has(it) && !obj.isNull(it) && obj.opt(it) !is String }) continue
+                    if (obj.has("ids") && obj.has("targetIds")) continue
+                    val idKey = if (obj.has("ids")) "ids" else "targetIds"
                     val ids = mutableListOf<Long>()
-                    val idsArr = obj.optJSONArray("targetIds") ?: obj.optJSONArray("ids")
-                    var hasMalformedId = false
-                    if (idsArr != null) {
-                        for (j in 0 until idsArr.length()) {
-                            val rawId = idsArr.opt(j)
-                            // Allow filtering out non-positive integer sentinels (<=0),
-                            // while rejecting malformed non-integer floats (12.9) or non-numeric strings ("#15")!
-                            if (rawId is Int || rawId is Long) {
-                                val v = (rawId as Number).toLong()
-                                if (v > 0L) ids += v
-                                continue
-                            }
-                            val strictId = parseStrictPositiveLong(rawId)
-                            if (strictId == null) {
-                                hasMalformedId = true
-                                break
-                            }
-                            ids += strictId
+                    if (obj.has(idKey)) {
+                        val array = obj.optJSONArray(idKey) ?: continue
+                        for (j in 0 until array.length()) {
+                            val id = parseStrictPositiveLong(array.opt(j)) ?: break
+                            if (allowedTargetIds != null && id !in allowedTargetIds) break
+                            ids += id
                         }
+                        if (ids.size != array.length()) continue
                     }
-                    if (hasMalformedId) continue
+                    if (kind == StewardActionKind.EXPORT_BILLS &&
+                        obj.has("format") && obj.optNonNullString("format").uppercase() !in
+                        setOf("EXCEL", "PDF", "IMAGE", "CSV")) continue
                     val bills = parseBillsFromJsonArray(obj.optJSONArray("bills"), nowMillis)
                     val newTypeRaw = obj.optNonNullString("newType").ifBlank { obj.optNonNullString("type") }
-                    val newType = if (newTypeRaw.isNotEmpty()) TransactionType.fromName(newTypeRaw.uppercase()) else null
+                    val newType = TransactionType.values().firstOrNull { it.name == newTypeRaw.uppercase() }
+                    if (newTypeRaw.isNotEmpty() && newType == null) continue
                     val newAmountCents = if (obj.has("newAmount") && !obj.isNull("newAmount")) {
                         parseStrictPositiveCents(obj.opt("newAmount"))
                     } else null
+                    if (!obj.isNull("newAmount") && newAmountCents == null) continue
                     val newCat = obj.optNonNullString("newCategory").ifBlank { obj.optNonNullString("category") }
                     val newMerchant = obj.optNonNullString("newMerchant").ifBlank { obj.optNonNullString("merchant") }
                     val newNote = obj.optNonNullString("newNote").ifBlank { obj.optNonNullString("note") }
@@ -1347,12 +1448,25 @@ class AiCategoryClient {
                 val item = billsArr.optJSONObject(i) ?: continue
                 val amountCents = parseStrictPositiveCents(item.opt("amount")) ?: continue
 
-                val type = TransactionType.fromName(item.optString("type", "EXPENSE").uppercase())
-                val merchant = item.optString("merchant").trim().ifBlank { type.label }.take(24)
-                val categoryName = item.optString("category").trim()
-                val channel = PaymentChannel.fromName(item.optString("channel", "MANUAL").uppercase())
-                val note = item.optString("note").trim().take(48)
-                val daysAgo = item.optInt("daysAgo", 0).coerceIn(0, 3650)
+                if (listOf("id", "targetId", "ids", "targetIds").any { item.has(it) }) continue
+                if (listOf("merchant", "category", "note", "channel").any {
+                        item.has(it) && !item.isNull(it) && item.opt(it) !is String
+                    }) continue
+                val type = TransactionType.values().firstOrNull {
+                    it.name == item.optNonNullString("type").uppercase()
+                } ?: continue
+                val merchant = item.optNonNullString("merchant").ifBlank { type.label }.take(24)
+                val categoryName = item.optNonNullString("category")
+                val channel = if (!item.has("channel")) PaymentChannel.MANUAL else
+                    PaymentChannel.values().firstOrNull {
+                        it.name == item.optNonNullString("channel").uppercase()
+                    } ?: continue
+                val note = item.optNonNullString("note").take(48)
+                val daysAgo = if (!item.has("daysAgo")) 0 else when (val d = item.opt("daysAgo")) {
+                    is Int -> d.takeIf { it in 0..3650 } ?: continue
+                    is Long -> d.takeIf { it in 0L..3650L }?.toInt() ?: continue
+                    else -> continue
+                }
                 val ts = if (daysAgo == 0) {
                     nowMillis
                 } else {
@@ -1373,22 +1487,8 @@ class AiCategoryClient {
         }
 
         internal fun matchCandidateCategory(rawContent: String, candidateCategories: List<String>): String? {
-            if (rawContent.isBlank() || candidateCategories.isEmpty()) return null
-            val cleaned = rawContent.trim()
-                .trim('「', '」', '"', '\'', '`', '。', '.', '!', '！', ' ', '\n', '\r')
-                .trim()
-            candidateCategories.firstOrNull { cleaned == it }?.let { return it }
-            // Reject negated/explanatory outputs like "不是餐饮，应选交通" if multiple candidates appear
-            val hits = candidateCategories.filter { cleaned.contains(it) }
-            if (hits.size == 1) {
-                val only = hits.first()
-                val idx = cleaned.indexOf(only)
-                val prefix = cleaned.substring(maxOf(0, idx - 4), idx)
-                if (!prefix.contains("不是") && !prefix.contains("并非") && !prefix.contains("非")) {
-                    return only
-                }
-            }
-            return null
+            val cleaned = rawContent.trim().trim('「', '」', '“', '”', '"', '\'', '`', '。', '.', '!', '！').trim()
+            return candidateCategories.firstOrNull { it.isNotBlank() && it == cleaned }
         }
 
         internal fun parseStrictPositiveLong(raw: Any?): Long? {
@@ -1427,20 +1527,23 @@ class AiCategoryClient {
         }
 
         fun normalizeBaseUrl(raw: String): String {
-            var u = raw.trim().trimEnd('/')
-            if (u.isBlank()) return ""
-            if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
-                val lower = u.lowercase()
-                val scheme = if (lower.startsWith("localhost") || lower.startsWith("127.0.0.1")) "http://" else "https://"
-                u = "$scheme$u"
-            }
-            if (u.endsWith("/chat/completions")) {
-                u = u.removeSuffix("/chat/completions").trimEnd('/')
-            }
-            if (u.endsWith("/models")) {
-                u = u.removeSuffix("/models").trimEnd('/')
-            }
-            return if (u.toHttpUrlOrNull() != null) u else ""
+            val s = raw.trim()
+            if (s.isEmpty() || s.any { it <= ' ' || it == '\\' } ||
+                '?' in s || '#' in s || s.startsWith('/')) return ""
+            val explicit = "://" in s
+            val candidate = if (explicit) s else "https://$s"
+            val authority = candidate.substringAfter("://").substringBefore('/')
+            if (authority.isEmpty() || '@' in authority || '%' in authority) return ""
+            val url = candidate.toHttpUrlOrNull() ?: return ""
+            val local = url.host in setOf("localhost", "127.0.0.1", "::1")
+            if (!local && url.scheme != "https") return ""
+            // 防止把 localhost 的伪装子域当成本地服务，包括省略协议的情况。
+            if (url.host.startsWith("localhost.")) return ""
+            val normalized = if (!explicit && local) {
+                ("http://$s").toHttpUrlOrNull() ?: return ""
+            } else url
+            return normalized.toString().trimEnd('/')
+                .removeSuffix("/chat/completions").removeSuffix("/models").trimEnd('/')
         }
 
         internal fun parseModelIds(jsonBody: String): List<String> {
@@ -1495,38 +1598,7 @@ class AiCategoryClient {
                     val obj = JSONObject(jsonCandidate)
                     val reply = obj.optString("reply").trim()
                     val billsArr = obj.optJSONArray("bills")
-                    val bills = mutableListOf<AiParsedBillItem>()
-                    val zone = ZoneId.systemDefault()
-                    val nowZdt = java.time.Instant.ofEpochMilli(nowMillis).atZone(zone)
-
-                    if (billsArr != null) {
-                        for (i in 0 until billsArr.length()) {
-                            val item = billsArr.optJSONObject(i) ?: continue
-                            val amountCents = parseStrictPositiveCents(item.opt("amount")) ?: continue
-
-                            val type = TransactionType.fromName(item.optString("type", "EXPENSE").uppercase())
-                            val merchant = item.optString("merchant").trim().ifBlank { type.label }.take(24)
-                            val categoryName = item.optString("category").trim()
-                            val channel = PaymentChannel.fromName(item.optString("channel", "MANUAL").uppercase())
-                            val note = item.optString("note").trim().take(48)
-                            val daysAgo = item.optInt("daysAgo", 0).coerceIn(0, 3650)
-                            val ts = if (daysAgo == 0) {
-                                nowMillis
-                            } else {
-                                nowZdt.minusDays(daysAgo.toLong()).toInstant().toEpochMilli()
-                            }
-
-                            bills += AiParsedBillItem(
-                                type = type,
-                                amountCents = amountCents,
-                                merchant = merchant,
-                                categoryName = categoryName,
-                                channel = channel,
-                                note = note,
-                                timestamp = ts
-                            )
-                        }
-                    }
+                    val bills = parseBillsFromJsonArray(billsArr, nowMillis)
 
                     val finalReply = reply.ifBlank {
                         if (bills.isNotEmpty()) {
