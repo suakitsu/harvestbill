@@ -2074,8 +2074,12 @@ class BillParserAndDedupTest {
             UnmatchedBillAiFallback.isAmountGroundedInText(8000L, "支付成功，原价100元，优惠20元，实付80元")
         )
         assertFalse(
-            "Must NOT match 7-digit prefix of 8-digit amount",
-            UnmatchedBillAiFallback.isAmountGroundedInText(123456700L, "支付成功，实付￥12345678.90")
+            "Must NOT match 12-digit prefix of 13-digit over-limit amount",
+            UnmatchedBillAiFallback.isAmountGroundedInText(12345678901200L, "支付成功，实付￥1234567890123.90")
+        )
+        assertTrue(
+            "Must support 8-digit amount like 99999999.99 (Issue #1)",
+            UnmatchedBillAiFallback.isAmountGroundedInText(9_999_999_999L, "支付成功，实付￥99999999.99")
         )
         val fb = UnmatchedBillAiFallback(minCooldownMs = 10_000L)
         assertFalse(fb.evaluatePreFilter("cmb.pb", "明日将从银行卡扣款19.90元", CaptureSource.NOTIFICATION, "招商银行").qualified)
@@ -2094,7 +2098,8 @@ class BillParserAndDedupTest {
             assertEquals(3850L, DynamicRuleEngine.matchNotification("com.android.mms", "招商银行", "您尾号8812的储蓄卡在合众易宝(抖音支付)快捷支付38.50元，余额1200.00元")?.amountCents)
             assertEquals(1990L, DynamicRuleEngine.matchNotification("cn.gov.pbc.dcep", "数字人民币", "您已向春风书店支付19.90元，当前可用余额为：人民币500.00元")?.amountCents)
             assertEquals(9500L, DynamicRuleEngine.matchNotification("com.android.mms", "95555", "合众易宝消费100元立减5元，实际扣款95元")?.amountCents)
-            assertNull(DynamicRuleEngine.matchNotification("com.android.mms", "95555", "合众易宝扣款通知，实际扣款 12345678.90 元"))
+            assertNull(DynamicRuleEngine.matchNotification("com.android.mms", "95555", "合众易宝扣款通知，实际扣款 1234567890123.90 元"))
+            assertEquals(9_999_999_900L, DynamicRuleEngine.matchNotification("com.android.mms", "95555", "合众易宝扣款通知，实际扣款 99999999.00 元")?.amountCents)
             assertTrue(DynamicRuleEngine.parseRulePackJson("""{"error":"unavailable"}""", requireRulePackSchema = true).isFailure)
             assertTrue(DynamicRuleEngine.parseRulePackJson("""{"notificationRules":{}}""", requireRulePackSchema = true).isFailure)
 
@@ -2279,5 +2284,61 @@ class BillParserAndDedupTest {
         assertEquals(1, backfill.bills.size)
         val deltaDays = (now - backfill.bills[0].timestamp) / (24L * 60 * 60 * 1000L)
         assertEquals(516L, deltaDays)
+    }
+
+    @Test
+    fun issue1_twelveDigitAmountsAndHighAccuracyOcrPipeline() {
+        // 1. Issue #1 Part 1: 8-digit ("99999999") to 12-digit ("999999999999.99") exact BigDecimal amounts
+        assertEquals(9_999_999_900L, com.pocket.autoledger.data.model.MoneyFormat.parseYuanToCents("99999999"))
+        assertEquals(9_999_999_999L, com.pocket.autoledger.data.model.MoneyFormat.parseYuanToCents("¥99,999,999.99"))
+        assertEquals(99_999_999_999_999L, com.pocket.autoledger.data.model.MoneyFormat.parseYuanToCents("999999999999.99"))
+        assertNull(com.pocket.autoledger.data.model.MoneyFormat.parseYuanToCents("1000000000000.00"))
+
+        assertEquals(9_999_999_900L, ParserUtils.parsePlainDecimal("99,999,999"))
+        assertEquals(9_999_999_999L, AiCategoryClient.parseStrictPositiveCents("99999999.99"))
+        assertEquals(99_999_999_999_999L, AiCategoryClient.parseStrictPositiveCents("999999999999.99"))
+        assertNull(AiCategoryClient.parseStrictPositiveCents("1000000000000"))
+
+        val nlBigIncome = NaturalLanguageBillParser.parseBills("收到工程尾款99999999元")
+        assertEquals(1, nlBigIncome.size)
+        assertEquals(TransactionType.INCOME, nlBigIncome[0].type)
+        assertEquals(9_999_999_900L, nlBigIncome[0].amountCents)
+
+        val smsBigIncome = NotificationBillParser.parse("com.android.mms", "95555", "您尾号8812储蓄卡收到转账存入人民币99,999,999.00元。")
+        assertEquals(TransactionType.INCOME, smsBigIncome?.type)
+        assertEquals(9_999_999_900L, smsBigIncome?.amountCents)
+
+        // 2. Issue #1 Part 2: Geometric Y-overlap row clustering + currency/label merging + tile dedup + OCR typo repair
+        val boxes = listOf(
+            com.pocket.autoledger.ocr.OcrLineBox("支付成功", 380, 100, 620, 150),
+            com.pocket.autoledger.ocr.OcrLineBox("实付", 60, 210, 180, 250),
+            com.pocket.autoledger.ocr.OcrLineBox("¥", 720, 214, 760, 254),
+            com.pocket.autoledger.ocr.OcrLineBox("18", 765, 212, 830, 252),
+            com.pocket.autoledger.ocr.OcrLineBox(".50", 832, 218, 900, 254),
+            com.pocket.autoledger.ocr.OcrLineBox("收款方", 60, 290, 200, 326),
+            com.pocket.autoledger.ocr.OcrLineBox("瑞幸咖啡", 680, 292, 900, 328)
+        )
+        val reconstructed = com.pocket.autoledger.ocr.OfflineOcrEngine.reconstructReadingOrderLines(boxes)
+        assertEquals(listOf("支付成功", "实付 ¥18.50", "收款方 瑞幸咖啡"), reconstructed)
+
+        val parsedFromBoxes = com.pocket.autoledger.ocr.UniversalOcrBillParser.parse(reconstructed, strictPaymentContext = true)
+        assertNotNull(parsedFromBoxes)
+        assertEquals(1850L, parsedFromBoxes!!.amountCents)
+        assertEquals("瑞幸咖啡", parsedFromBoxes.merchant)
+
+        // Overlapping vertical tile deduplication for tall screenshots
+        val mergedTiles = mutableListOf("支付成功", "实付 ¥18.50", "收款方 瑞幸咖啡")
+        com.pocket.autoledger.ocr.OfflineOcrEngine.appendDeduplicatedTileLines(
+            mergedTiles,
+            listOf("实付 ¥18.50", "收款方 瑞幸咖啡", "支付方式 微信零钱")
+        )
+        assertEquals(listOf("支付成功", "实付 ¥18.50", "收款方 瑞幸咖啡", "支付方式 微信零钱"), mergedTiles)
+
+        // OCR post-correction: spaced decimal, decimal comma, confusable l/O, while keeping thousands comma intact
+        assertEquals("¥18.50", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥ 18 . 50"))
+        assertEquals("¥18.50", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥18,50"))
+        assertEquals("¥18.50", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥l8.50"))
+        assertEquals("¥0.50", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥O.50"))
+        assertEquals("¥1,299.00", com.pocket.autoledger.ocr.UniversalOcrBillParser.normalizeOcrAmountLine("¥1,299.00"))
     }
 }

@@ -164,7 +164,7 @@ class UnmatchedBillAiFallback(
         )
 
         private val ACTION_DECIMAL_REGEX = Regex(
-            """(?:支出|消费|扣款|扣除|支付|付款|快捷支付|网上支付|交易金额|实付|入账|收入|退款)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9]{1,7}(?:,[0-9]{3})*\.[0-9]{1,2}""",
+            """(?:支出|消费|扣款|扣除|支付|付款|快捷支付|网上支付|交易金额|实付|入账|收入|退款)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9]{1,12}(?:,[0-9]{3})*\.[0-9]{1,2}(?![0-9.])""",
             RegexOption.IGNORE_CASE
         )
 
@@ -173,15 +173,15 @@ class UnmatchedBillAiFallback(
         private val CARD_TAIL_STRIP_REGEX = Regex("""(?:尾号|卡号后四位|末四位|[（(])\s*[0-9]{4}\s*[)）]?""")
         private val ORDER_TOKEN_STRIP_REGEX = Regex("""(?:订单号|订单编号|交易单号|交易号|商户单号|支付单号|流水号|单号|户号)\s*[:：#]?\s*[A-Za-z0-9_-]{4,64}""")
         private val REFUND_AMOUNT_REGEX = Regex(
-            """(?:本次退款|退款金额|已原路退回|已退回|退回金额|到账金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])|(?:[¥￥]\s*)?([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?\s*已(?:原路)?退回""",
+            """(?:本次退款|退款金额|已原路退回|已退回|退回金额|到账金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])|(?:[¥￥]\s*)?(?<![0-9.])([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?\s*已(?:原路)?退回""",
             RegexOption.IGNORE_CASE
         )
         private val EXPLICIT_PAID_AMOUNT_REGEX = Regex(
-            """(?:实际支付|实际扣款|实付金额|实付款|实付|已支付|已付款|支付金额|扣款金额|到账金额|退款金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
+            """(?:实际支付|实际扣款|实付金额|实付款|实付|已支付|已付款|支付金额|扣款金额|到账金额|退款金额)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
             RegexOption.IGNORE_CASE
         )
         private val MONETARY_CANDIDATE_REGEX = Regex(
-            """(?:[¥￥]\s*|人民币\s*|RMB\s*|CNY\s*|(?:实付金额|实付款|实付|实际支付|实际扣款|已支付|支付|付款|支出|消费|扣款|扣除|入账|收入|退款|到账金额|金额)[:：为]?\s*[¥￥]?\s*)([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])|(?<![0-9.])([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""",
+            """(?:[¥￥]\s*|人民币\s*|RMB\s*|CNY\s*|(?:实付金额|实付款|实付|实际支付|实际扣款|已支付|支付|付款|支出|消费|扣款|扣除|入账|收入|退款|到账金额|金额)[:：为]?\s*[¥￥]?\s*)([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])|(?<![0-9.])([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""",
             RegexOption.IGNORE_CASE
         )
 
@@ -301,9 +301,8 @@ class UnmatchedBillAiFallback(
             val confidence = obj.optInt("confidence", 0)
             if (confidence < 70) return null
 
-            val amountYuan = obj.optDouble("amountYuan", -1.0)
-            if (amountYuan.isNaN() || amountYuan <= 0.0 || amountYuan > 10_000_000.0) return null
-            val amountCents = (amountYuan * 100.0).roundToLong()
+            val rawAmt = obj.opt("amountYuan")
+            val amountCents = rawAmt?.toString()?.let { ParserUtils.parsePlainDecimal(it) } ?: return null
             if (amountCents <= 0L) return null
 
             if (!isAmountGroundedInText(amountCents, sanitizedText)) {

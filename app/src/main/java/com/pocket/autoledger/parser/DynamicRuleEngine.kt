@@ -868,7 +868,7 @@ object DynamicRuleEngine {
     private val mutationEpoch = AtomicLong(0L)
 
     private val ACTUAL_PAID_NOTIF_REGEX = Regex(
-        """(?:实际扣款|实际支付|实付金额|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
+        """(?:实际扣款|实际支付|实付金额|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -877,7 +877,7 @@ object DynamicRuleEngine {
     )
 
     private val RMB_NORMALIZE_REGEX = Regex(
-        """(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])"""
+        """(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])"""
     )
 
     private val BANK_METHOD_REGEX = Regex(

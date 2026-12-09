@@ -69,7 +69,8 @@ import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
 import com.pocket.autoledger.ui.theme.TransferSlate
 import com.pocket.autoledger.ui.theme.categoryIconForKey
-import kotlin.math.roundToLong
+import java.math.BigDecimal
+import java.math.RoundingMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -136,8 +137,12 @@ fun QuickRecordSheet(
             else -> {
                 val currentNum = expr.substringAfterLast('+').substringAfterLast('-')
                 val dotIdx = currentNum.indexOf('.')
-                if (dotIdx >= 0 && currentNum.length - dotIdx > 2) return
-                if (expr.length < 18) expr += key
+                if (dotIdx >= 0) {
+                    if (currentNum.length - dotIdx > 2) return
+                } else {
+                    if (currentNum.length >= 12) return
+                }
+                if (expr.length < 28) expr += key
             }
         }
     }
@@ -457,14 +462,14 @@ fun QuickRecordSheet(
 private fun evaluateExpressionToCents(expr: String): Long? {
     val clean = expr.trim()
     if (clean.isEmpty()) return null
-    var total = 0.0
-    var currentSign = 1.0
+    var total = BigDecimal.ZERO
+    var currentSign = 1
     val token = StringBuilder()
 
     fun flush() {
         if (token.isNotEmpty()) {
-            val v = token.toString().toDoubleOrNull() ?: return
-            total += currentSign * v
+            val v = runCatching { BigDecimal(token.toString()) }.getOrNull() ?: return
+            total = if (currentSign >= 0) total.add(v) else total.subtract(v)
             token.clear()
         }
     }
@@ -473,16 +478,18 @@ private fun evaluateExpressionToCents(expr: String): Long? {
         when (ch) {
             '+' -> {
                 flush()
-                currentSign = 1.0
+                currentSign = 1
             }
             '-' -> {
                 flush()
-                currentSign = -1.0
+                currentSign = -1
             }
             else -> token.append(ch)
         }
     }
     flush()
-    if (total <= 0.0 || total > 10_000_000.0) return null
-    return (total * 100.0).roundToLong()
+    if (total.signum() <= 0 || total > MoneyFormat.MAX_YUAN) return null
+    return runCatching {
+        total.movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()
+    }.getOrNull()?.takeIf { it in 1L..MoneyFormat.MAX_AMOUNT_CENTS }
 }

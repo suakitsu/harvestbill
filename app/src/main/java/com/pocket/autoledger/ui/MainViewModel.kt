@@ -508,27 +508,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postToast("正在离线 OCR 识别账单截图…")
             runCatching {
                 val lines = app.ocrEngine.recognizeUri(app, uri)
-                val candidate = UniversalOcrBillParser.parse(
+                var candidate = UniversalOcrBillParser.parse(
                     rawOcrLines = lines,
                     sourcePackage = "gallery.ocr",
                     strictPaymentContext = false
                 )
+                var usedAiRescue = false
+                if (candidate == null && lines.isNotEmpty()) {
+                    val s = settingsStore.current()
+                    if (s.aiEnabled && s.aiApiKey.isNotBlank()) {
+                        postToast("本地规则未命中，正在使用脱敏 AI 语义识图兜底…")
+                        val sanitized = com.pocket.autoledger.parser.UnmatchedBillAiFallback.sanitizeForAi(
+                            lines.take(40).joinToString(" | ")
+                        )
+                        if (sanitized.isNotBlank()) {
+                            candidate = app.aiClient.extractStructuredBill(
+                                baseUrl = s.aiBaseUrl,
+                                apiKey = s.aiApiKey,
+                                model = s.aiModel,
+                                source = CaptureSource.OCR,
+                                packageName = "gallery.ocr",
+                                sanitizedText = sanitized
+                            )
+                            usedAiRescue = candidate != null
+                        }
+                    }
+                }
                 if (candidate != null) {
                     app.coordinator.processCandidate(
                         candidate = candidate,
                         sourcePackage = "gallery.ocr",
                         bypassEnabledCheck = true
                     )
-                    postToast("OCR 识图完成：${candidate.merchant} ¥${com.pocket.autoledger.data.model.MoneyFormat.centsToYuanString(candidate.amountCents)}")
+                    val tag = if (usedAiRescue) "AI 辅助识图完成" else "OCR 识图完成"
+                    postToast("$tag：${candidate.merchant} ¥${com.pocket.autoledger.data.model.MoneyFormat.centsToYuanString(candidate.amountCents)}")
                 } else {
                     repository.logCapture(
                         source = CaptureSource.OCR.name,
                         packageName = "gallery.ocr",
                         status = CaptureStatus.UNMATCHED,
                         summary = "相册截图未识别到有效金额 (${lines.size}行)",
-                        rawText = lines.joinToString("\n")
+                        rawText = com.pocket.autoledger.parser.UnmatchedBillAiFallback.sanitizeForAi(lines.joinToString("\n"))
                     )
-                    postToast("未在截图中识别到有效金额，原始文本已记入识别日志")
+                    postToast("未在截图中识别到有效金额，脱敏文本已记入识别日志")
                 }
             }.onFailure { err ->
                 postToast("OCR 识图失败：${err.message}")

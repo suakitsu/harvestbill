@@ -172,7 +172,7 @@ object AlipayScreenParser {
         } && lines.none { it.contains("已存入余额") } &&
             lines.none { l -> missedRedPacketMarkers.any { l.contains(it) } }
         if (isSentRedPacket) {
-            val summaryRegex = Regex("""(?:共|剩余)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?""")
+            val summaryRegex = Regex("""(?:共|剩余)\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])\s*元?""")
             val amountCents = lines.firstNotNullOfOrNull { line ->
                 summaryRegex.find(line)?.groupValues?.get(1)?.let { ParserUtils.parsePlainDecimal(it) }
             } ?: ParserUtils.extractPrimaryAmountCents(lines)?.first ?: return null

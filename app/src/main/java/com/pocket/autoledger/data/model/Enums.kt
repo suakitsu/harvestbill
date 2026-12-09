@@ -1,6 +1,8 @@
 package com.pocket.autoledger.data.model
 
 import java.text.DecimalFormat
+import java.math.BigDecimal
+import java.math.RoundingMode
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -110,6 +112,9 @@ object MoneyFormat {
         }
     }
 
+    val MAX_YUAN: BigDecimal = BigDecimal("999999999999.99")
+    const val MAX_AMOUNT_CENTS: Long = 99_999_999_999_999L
+
     fun parseYuanToCents(raw: String): Long? {
         val cleaned = raw
             .replace(",", "")
@@ -122,8 +127,12 @@ object MoneyFormat {
             .replace("+", "")
             .replace("-", "")
             .trim()
-        val value = cleaned.toDoubleOrNull() ?: return null
-        if (value <= 0.0 || value > 10_000_000.0) return null
-        return (value * 100.0).roundToLong()
+        if (cleaned.isEmpty()) return null
+        val bd = runCatching { BigDecimal(cleaned) }.getOrNull() ?: return null
+        if (bd.signum() <= 0 || bd > MAX_YUAN) return null
+        val cents = runCatching {
+            bd.movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()
+        }.getOrNull() ?: return null
+        return cents.takeIf { it in 1L..MAX_AMOUNT_CENTS }
     }
 }

@@ -107,7 +107,7 @@ object NotificationBillParser {
     )
 
     private val ACTUAL_PAID_REGEX = Regex(
-        """(?:实际扣款|实际支付|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)""",
+        """(?:实际扣款|实际支付|实付金额|实付款|实付|本次扣款|本次支出)\s*(?:为\s*)?[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -120,7 +120,7 @@ object NotificationBillParser {
     private val BANK_NAME_TAIL_REGEX = Regex("""([\u4e00-\u9fa5]{2,6}银行)""")
     private val CARD_TAIL_REGEX = Regex("""(?:尾号|卡号后四位|末四位)[^0-9]{0,2}([0-9]{4})""")
     private val ACTION_AMOUNT_REGEX = Regex(
-        """(?:支出|消费|扣款|扣除|支付|付款|快捷支付|网上支付|交易金额|金额|入账|收入|退款)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*\.[0-9]{1,2})""",
+        """(?:支出|消费|扣款|扣除|支付|付款|快捷支付|网上支付|交易金额|金额|入账|收入|退款)[:：为]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*\.[0-9]{1,2})(?![0-9.])""",
         RegexOption.IGNORE_CASE
     )
 
@@ -223,7 +223,7 @@ object NotificationBillParser {
         // Strip balance mentions like "可用余额为：人民币5200.00元" or "余额为1234.56元"
         val sanitized = body
             .replace(Regex("""(?:可用余额|当前余额|账户余额|活期余额|剩余额度|可用额度|余额)(?:\s*为)?\s*[:：]?\s*(?:人民币|RMB|CNY)?\s*[¥￥]?\s*[0-9,.]+\s*元?"""), "")
-            .replace(Regex("""(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)"""), "¥$1")
+            .replace(Regex("""(?:人民币|RMB|CNY)\s*[+-]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])"""), "¥$1")
 
         val amountCents = ACTUAL_PAID_REGEX.find(sanitized)?.groupValues?.getOrNull(1)?.let { ParserUtils.parsePlainDecimal(it) }
             ?: ParserUtils.extractAmountCentsFromLine(sanitized)

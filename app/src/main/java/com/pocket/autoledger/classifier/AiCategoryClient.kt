@@ -1419,11 +1419,11 @@ class AiCategoryClient {
                 else -> return null
             }
             val bd = runCatching { BigDecimal(str) }.getOrNull() ?: return null
-            if (bd.signum() <= 0 || bd > BigDecimal("10000000")) return null
+            if (bd.signum() <= 0 || bd > com.pocket.autoledger.data.model.MoneyFormat.MAX_YUAN) return null
             val scaled = bd.movePointRight(2)
             if (scaled.stripTrailingZeros().scale() > 0) return null
             val cents = runCatching { scaled.longValueExact() }.getOrNull() ?: return null
-            return cents.takeIf { it in 1L..1_000_000_000L }
+            return cents.takeIf { it in 1L..com.pocket.autoledger.data.model.MoneyFormat.MAX_AMOUNT_CENTS }
         }
 
         fun normalizeBaseUrl(raw: String): String {

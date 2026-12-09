@@ -1,8 +1,11 @@
 package com.pocket.autoledger.parser
 
 import com.pocket.autoledger.data.model.CaptureSource
+import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
+import java.math.BigDecimal
+import java.math.RoundingMode
 
 data class BillCandidate(
     val amountCents: Long,
@@ -26,14 +29,14 @@ data class BillCandidate(
 }
 
 internal object ParserUtils {
-    // Matches ¥12.34, ￥1,234.50, -12.34, +12.34, 12.34元
-    private val CURRENCY_AMOUNT_REGEX = Regex("""[¥￥]\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)""")
-    private val SIGNED_AMOUNT_REGEX = Regex("""^[+-]\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*\.[0-9]{1,2})$""")
-    private val YUAN_AMOUNT_REGEX = Regex("""([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""")
-    private val PURE_DECIMAL_REGEX = Regex("""^([0-9]{1,7}(?:,[0-9]{3})*\.[0-9]{2})$""")
+    // Matches ¥12.34, ￥1,234.50, -12.34, +12.34, 12.34元 (up to 12 integer digits = 9999亿, with trailing digit guard)
+    private val CURRENCY_AMOUNT_REGEX = Regex("""[¥￥]\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""")
+    private val SIGNED_AMOUNT_REGEX = Regex("""^[+-]\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*\.[0-9]{1,2})$""")
+    private val YUAN_AMOUNT_REGEX = Regex("""(?<![0-9.])([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元""")
+    private val PURE_DECIMAL_REGEX = Regex("""^([0-9]{1,12}(?:,[0-9]{3})*\.[0-9]{2})$""")
     private val PROMO_THRESHOLD_REGEX = Regex("""满\s*[0-9,.]+\s*元?\s*减""")
     private val PAID_PREFIX_AMOUNT_REGEX = Regex(
-        """(?:实付款|实际支付|实际扣款|实付)\s*[:：]?\s*[¥￥]?\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?"""
+        """(?:实付款|实际支付|实际扣款|实付)\s*[:：]?\s*[¥￥]?\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])\s*元?"""
     )
     private val PAID_ONLY_LABELS = setOf("实付", "实付款", "实际支付", "实际扣款")
     private val NON_PRIMARY_AMOUNT_LABELS = setOf("运费", "配送费", "账户余额", "可用余额", "当前余额", "原价", "商品原价")
@@ -218,9 +221,13 @@ internal object ParserUtils {
 
     fun parsePlainDecimal(raw: String): Long? {
         val cleaned = raw.replace(",", "").trim()
-        val value = cleaned.toDoubleOrNull() ?: return null
-        if (value <= 0.0 || value > 10_000_000.0) return null
-        return Math.round(value * 100.0)
+        if (cleaned.isEmpty()) return null
+        val bd = runCatching { BigDecimal(cleaned) }.getOrNull() ?: return null
+        if (bd.signum() <= 0 || bd > MoneyFormat.MAX_YUAN) return null
+        val cents = runCatching {
+            bd.movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact()
+        }.getOrNull() ?: return null
+        return cents.takeIf { it in 1L..MoneyFormat.MAX_AMOUNT_CENTS }
     }
 
     fun cleanTexts(rawLines: List<String>): List<String> {

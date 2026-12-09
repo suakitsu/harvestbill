@@ -64,12 +64,12 @@ object NaturalLanguageBillParser {
         Regex("银行卡|信用卡|借记卡|刷卡|招行|工行|建行|农行|中行|交行|平安银行|浦发|民生|广发") to PaymentChannel.BANK
     )
 
-    // Matches colloquial digital amounts like "18块5毛", "18块05", "18.5元", "¥35", "35"
-    private val digitalYuanJiaoFenRegex = Regex("(\\d{1,7})[块元](\\d)[毛角](\\d)分?")
-    private val digitalYuanJiaoRegex = Regex("(\\d{1,7})[块元](\\d{1,2})[毛角]?")
-    private val plainAmountWithUnitRegex = Regex("[¥￥]?\\s*(\\d{1,7}(?:\\.\\d{1,2})?)\\s*(?:块钱|元钱|块|元|rmb|RMB|CNY)")
-    private val currencyPrefixedRegex = Regex("[¥￥]\\s*(\\d{1,7}(?:\\.\\d{1,2})?)")
-    private val bareNumberRegex = Regex("(?<![\\d年月日号:.\\-])(\\d{1,7}(?:\\.\\d{1,2})?)(?![\\d年月日号:.个杯份件次人天点分秒%折瓶盒袋包斤两箱支把张条双套台辆本米里楼层路排座岁度小时])")
+    // Matches colloquial digital amounts like "18块5毛", "18块05", "18.5元", "¥35", "99999999元" (up to 12 digits)
+    private val digitalYuanJiaoFenRegex = Regex("(\\d{1,12})[块元](\\d)[毛角](\\d)分?")
+    private val digitalYuanJiaoRegex = Regex("(\\d{1,12})[块元](\\d{1,2})[毛角]?")
+    private val plainAmountWithUnitRegex = Regex("[¥￥]?\\s*(\\d{1,12}(?:\\.\\d{1,2})?)\\s*(?:块钱|元钱|块|元|rmb|RMB|CNY)")
+    private val currencyPrefixedRegex = Regex("[¥￥]\\s*(\\d{1,12}(?:\\.\\d{1,2})?)")
+    private val bareNumberRegex = Regex("(?<![\\d年月日号:.\\-])(\\d{1,12}(?:\\.\\d{1,2})?)(?![\\d年月日号:.个杯份件次人天点分秒%折瓶盒袋包斤两箱支把张条双套台辆本米里楼层路排座岁度小时])")
 
     // Chinese numeral money expressions
     private const val CN_DIGITS = "零〇一二两三四五六七八九十百千万"
@@ -167,7 +167,7 @@ object NaturalLanguageBillParser {
         val normalized = normalizeSpokenAmounts(clause)
         val amountMatch = extractAmountCentsAndSpan(normalized) ?: return null
         val (amountCents, matchedText) = amountMatch
-        if (amountCents <= 0L || amountCents > 999_999_999L) return null
+        if (amountCents <= 0L || amountCents > com.pocket.autoledger.data.model.MoneyFormat.MAX_AMOUNT_CENTS) return null
 
         val type = detectTransactionType(clause)
         val channel = detectChannel(clause)
@@ -252,13 +252,13 @@ object NaturalLanguageBillParser {
     private fun extractAmountCentsAndSpan(text: String): Pair<Long, String>? {
         val m1 = plainAmountWithUnitRegex.find(text)
         if (m1 != null) {
-            val v = m1.groupValues[1].toDoubleOrNull()
-            if (v != null && v > 0) return (v * 100.0).roundToLong() to m1.value
+            val cents = ParserUtils.parsePlainDecimal(m1.groupValues[1])
+            if (cents != null && cents > 0L) return cents to m1.value
         }
         val m2 = currencyPrefixedRegex.find(text)
         if (m2 != null) {
-            val v = m2.groupValues[1].toDoubleOrNull()
-            if (v != null && v > 0) return (v * 100.0).roundToLong() to m2.value
+            val cents = ParserUtils.parsePlainDecimal(m2.groupValues[1])
+            if (cents != null && cents > 0L) return cents to m2.value
         }
         // Strip dates & clock times before looking for bare numbers
         val withoutDates = text
@@ -269,8 +269,8 @@ object NaturalLanguageBillParser {
         if (bareMatches.isNotEmpty()) {
             // Prefer the last bare number in a spoken clause ("瑞幸拿铁 18.5" / "2号线地铁 4")
             val chosen = bareMatches.last()
-            val v = chosen.groupValues[1].toDoubleOrNull()
-            if (v != null && v > 0) return (v * 100.0).roundToLong() to chosen.value
+            val cents = ParserUtils.parsePlainDecimal(chosen.groupValues[1])
+            if (cents != null && cents > 0L) return cents to chosen.value
         }
         return null
     }

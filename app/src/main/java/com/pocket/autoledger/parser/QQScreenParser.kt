@@ -25,11 +25,11 @@ object QQScreenParser {
     )
 
     private val RED_PACKET_TOTAL_REGEX = Regex(
-        """(?:共|总额|金额|¥|￥)\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?"""
+        """(?:共|总额|金额|¥|￥)\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])\s*元?"""
     )
 
     private val RED_PACKET_REMAINING_REGEX = Regex(
-        """剩余\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*元?"""
+        """剩余\s*([0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])\s*元?"""
     )
 
     private val MISSED_RED_PACKET_MARKERS = listOf(

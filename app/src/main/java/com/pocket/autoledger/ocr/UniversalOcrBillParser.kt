@@ -82,7 +82,7 @@ object UniversalOcrBillParser {
     )
 
     private val QUANTITY_LINE_REGEX = Regex("""^[xX×]\s*\d{1,3}$""")
-    private val ARROW_AMOUNT_REGEX = Regex("""[¥￥]\s*[0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?\s*[>›»]$""")
+    private val ARROW_AMOUNT_REGEX = Regex("""[¥￥]\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?\s*[>›»]$""")
 
     private val NOISE_EXACT = setOf(
         "完成", "已完成", "返回", "关闭", "支付成功", "付款成功", "交易成功", "下单成功", "拼单成功",
@@ -243,17 +243,34 @@ object UniversalOcrBillParser {
     }
 
     /**
-     * Fixes OCR misreads where a checkmark circle icon next to "¥150.00" produces "4¥150.00" or "✓ ¥150.00"
-     * or "|转账". Keeps everything clean before parsing.
+     * Fixes common ML Kit Chinese v2 OCR misreads on payment receipts:
+     * - Checkmark / circle icons glued onto amounts ("4¥150.00", "✓ ¥150.00", "|转账")
+     * - Spaces around decimal points ("¥ 18 . 50" -> "¥18.50")
+     * - Decimal comma misread on 2-digit cents ("¥18,50" -> "¥18.50", preserving thousands "¥1,299.00")
+     * - Confusable letters inside currency numbers ("¥l8.50" -> "¥18.50", "¥O.50" -> "¥0.50")
      */
     internal fun normalizeOcrAmountLine(line: String): String {
-        val trimmed = line.trim()
+        var s = line.trim()
+        // Fix spaced decimal dot around currency/digits: "¥ 18 . 50" -> "¥18.50"
+        s = s.replace(Regex("""([¥￥])\s+([0-9IlOo])"""), "$1$2")
+        s = s.replace(Regex("""([0-9])\s*\.\s*([0-9]{1,2})(?![0-9])"""), "$1.$2")
+        // Fix letter-for-digit confusables immediately after ¥/￥ (e.g. "¥l8.50" -> "¥18.50", "¥O.50" -> "¥0.50")
+        s = s.replace(Regex("""([¥￥])([0-9IlOo,.]+)""")) { m ->
+            val fixedNum = m.groupValues[2]
+                .replace('l', '1')
+                .replace('I', '1')
+                .replace('O', '0')
+                .replace('o', '0')
+            "${m.groupValues[1]}$fixedNum"
+        }
+        // Fix comma misread for decimal dot when followed by exactly 2 digits at end (e.g. "¥18,50" -> "¥18.50", NOT "¥1,299.00")
+        s = s.replace(Regex("""([¥￥][0-9]{1,12}),([0-9]{2})(?![0-9.])"""), "$1.$2")
         // If there is a currency symbol preceded by 1-2 stray icon-misread chars (e.g. "4¥150.00", "✓¥150.00", "O¥150.00")
-        val strayPrefixBeforeYuan = Regex("""^[0-9A-Za-z✓✔√○●|丨\[\]()]{1,2}\s*([¥￥]\s*[0-9]{1,7}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)""")
-        strayPrefixBeforeYuan.find(trimmed)?.let { m ->
+        val strayPrefixBeforeYuan = Regex("""^[0-9A-Za-z✓✔√○●|丨\[\]()]{1,2}\s*([¥￥]\s*[0-9]{1,12}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)(?![0-9.])""")
+        strayPrefixBeforeYuan.find(s)?.let { m ->
             return m.groupValues[1]
         }
-        return ParserUtils.stripOcrArtifacts(trimmed)
+        return ParserUtils.stripOcrArtifacts(s)
     }
 
     private fun extractLatestBubbleAmountWithIndex(lines: List<String>): Pair<Long, Int>? {
@@ -401,6 +418,9 @@ object UniversalOcrBillParser {
                     if (isPlausibleMerchant(next, method)) return next
                 } else if (l.startsWith("$label:") || l.startsWith("$label：")) {
                     val v = l.substringAfter(':').substringAfter('：').trim()
+                    if (isPlausibleMerchant(v, method)) return v
+                } else if (l.startsWith("$label ")) {
+                    val v = l.removePrefix("$label").trim()
                     if (isPlausibleMerchant(v, method)) return v
                 }
             }
