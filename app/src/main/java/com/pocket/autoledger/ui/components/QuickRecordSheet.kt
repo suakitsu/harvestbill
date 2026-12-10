@@ -30,6 +30,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -89,7 +91,8 @@ fun QuickRecordSheet(
         timestamp: Long
     ) -> Unit,
     onDelete: (() -> Unit)?,
-    onSwitchToVoiceAi: (() -> Unit)? = null
+    onSwitchToVoiceAi: (() -> Unit)? = null,
+    onSwitchToOcr: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -167,6 +170,79 @@ fun QuickRecordSheet(
                 .padding(start = 16.dp, end = 16.dp, bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Unified entry mode switcher (shown only when creating a new bill from the single "+" button)
+            if (initialTx == null && (onSwitchToVoiceAi != null || onSwitchToOcr != null)) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xFFE2ECF8),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = GlassCardSolid,
+                            shadowElevation = 1.dp,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(Icons.Rounded.Edit, contentDescription = null, tint = GlassPrimary, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("手动记账", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = GlassPrimary, maxLines = 1)
+                            }
+                        }
+                        if (onSwitchToVoiceAi != null) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.Transparent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onSwitchToVoiceAi)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Rounded.Mic, contentDescription = null, tint = InkSecondary, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("语音 / AI", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary, maxLines = 1)
+                                }
+                            }
+                        }
+                        if (onSwitchToOcr != null) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.Transparent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onSwitchToOcr)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Rounded.DocumentScanner, contentDescription = null, tint = InkSecondary, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("相册识图", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -194,33 +270,6 @@ fun QuickRecordSheet(
                 if (onDelete != null) {
                     IconButton(onClick = onDelete) {
                         Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = ExpenseRed)
-                    }
-                } else if (onSwitchToVoiceAi != null) {
-                    Spacer(Modifier.width(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(GlassPrimarySoft)
-                            .border(0.9.dp, GlassPrimary.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
-                            .clickable(onClick = onSwitchToVoiceAi)
-                            .padding(horizontal = 9.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Mic,
-                            contentDescription = "语音/AI记账",
-                            tint = GlassPrimary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = "语音/AI",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = GlassPrimary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
                     }
                 }
             }

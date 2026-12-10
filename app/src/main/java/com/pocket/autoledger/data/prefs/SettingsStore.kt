@@ -125,7 +125,7 @@ data class AppSettings(
     val aiBaseUrl: String = AiCategoryClient.DEFAULT_BASE_URL,
     val aiApiKey: String = "",
     val aiModel: String = AiCategoryClient.DEFAULT_MODEL,
-    val floatingAiOrbEnabled: Boolean = true,
+    val floatingAiOrbEnabled: Boolean = false,
     val floatingOrbRightSide: Boolean = true,
     val floatingOrbYFraction: Float = 0.72f,
     val farmEnabled: Boolean = true
@@ -202,7 +202,7 @@ class SettingsStore(private val context: Context) {
             } else {
                 savedModel
             },
-            floatingAiOrbEnabled = prefs[Keys.FLOATING_AI_ORB_ENABLED] ?: true,
+            floatingAiOrbEnabled = prefs[Keys.FLOATING_AI_ORB_ENABLED] ?: false,
             floatingOrbRightSide = prefs[Keys.FLOATING_ORB_RIGHT_SIDE] ?: true,
             floatingOrbYFraction = orbFraction(prefs[Keys.FLOATING_ORB_Y_FRACTION] ?: 0.72f),
             farmEnabled = prefs[Keys.FARM_ENABLED] ?: true

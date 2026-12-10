@@ -461,9 +461,25 @@ fun AutoCenterScreen(viewModel: MainViewModel) {
     }
 }
 
+internal fun countRequiredAutoPermissionsTotal(settings: com.pocket.autoledger.data.prefs.AppSettings): Int =
+    if (settings.recordMode == RecordMode.FLOATING_CONFIRM) 4 else 3
+
+internal fun countMissingRequiredAutoPermissions(
+    settings: com.pocket.autoledger.data.prefs.AppSettings,
+    health: com.pocket.autoledger.util.PermissionHealth
+): Int {
+    if (!settings.autoLedgerEnabled) return 0
+    var missing = 0
+    if (!health.accessibilityConnected) missing++
+    if (!health.notificationListenerEnabled) missing++
+    if (!health.batteryOptimizationIgnored) missing++
+    if (settings.recordMode == RecordMode.FLOATING_CONFIRM && !health.overlayGranted) missing++
+    return missing
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DynamicRuleManagerDialog(
+internal fun DynamicRuleManagerDialog(
     currentFeedUrl: String,
     busy: Boolean,
     onExportJson: () -> Unit,
@@ -642,7 +658,7 @@ private fun PermissionRow(title: String, subtitle: String, granted: Boolean, act
 }
 
 @Composable
-private fun HyperOsStepItem(
+internal fun HyperOsStepItem(
     step: String,
     title: String,
     desc: String,
@@ -678,7 +694,7 @@ private fun HyperOsStepItem(
 }
 
 @Composable
-private fun SettingSwitchRow(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+internal fun SettingSwitchRow(title: String, subtitle: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
             Text(title, fontWeight = FontWeight.Medium, fontSize = 14.sp, color = InkPrimary)
@@ -690,7 +706,7 @@ private fun SettingSwitchRow(title: String, subtitle: String, checked: Boolean, 
 }
 
 @Composable
-private fun CaptureLogsDialog(
+internal fun CaptureLogsDialog(
     logs: List<CaptureLogEntity>,
     onCopy: (String) -> Unit,
     onClear: () -> Unit,

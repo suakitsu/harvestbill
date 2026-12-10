@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -95,10 +96,10 @@ import com.pocket.autoledger.ui.components.AiVoiceAssistantSheet
 import com.pocket.autoledger.ui.components.InAppFloatingAiOrb
 import com.pocket.autoledger.ui.components.MinimalPlusIcon
 import com.pocket.autoledger.ui.components.QuickRecordSheet
-import com.pocket.autoledger.ui.screens.AutoCenterScreen
 import com.pocket.autoledger.ui.screens.LedgerScreen
 import com.pocket.autoledger.ui.screens.SettingsScreen
 import com.pocket.autoledger.ui.screens.StatsScreen
+import com.pocket.autoledger.ui.screens.countMissingRequiredAutoPermissions
 import com.pocket.autoledger.ui.theme.AutoLedgerTheme
 import com.pocket.autoledger.ui.theme.GlassAccent
 import com.pocket.autoledger.ui.theme.GlassCanvasBg
@@ -156,29 +157,34 @@ private fun AutoLedgerRoot(
     viewModel: MainViewModel,
     farmViewModel: FarmViewModel
 ) {
-    val leftTabs = remember {
+    val tabs = remember {
         listOf(
             NavTab("账单", Icons.AutoMirrored.Rounded.ReceiptLong, 0),
-            NavTab("统计", Icons.Rounded.PieChart, 1)
-        )
-    }
-    val rightTabs = remember {
-        listOf(
-            NavTab("自动", Icons.Rounded.AutoAwesome, 2),
-            NavTab("设置", Icons.Rounded.Settings, 3)
+            NavTab("统计", Icons.Rounded.PieChart, 1),
+            NavTab("设置", Icons.Rounded.Settings, 2)
         )
     }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val visitedTabs = remember { mutableStateListOf(*listOf(0, selectedTab).distinct().toTypedArray()) }
+    val safeSelectedTab = selectedTab.coerceIn(0, 2)
+    if (safeSelectedTab != selectedTab) selectedTab = safeSelectedTab
+    val visitedTabs = remember { mutableStateListOf(*listOf(0, safeSelectedTab).distinct().toTypedArray()) }
     var showQuickAdd by rememberSaveable { mutableStateOf(false) }
     var showVoiceAiSheet by rememberSaveable { mutableStateOf(false) }
     var editingAssistantDraft by remember { mutableStateOf<Pair<String, AssistantBillDraft>?>(null) }
     var showFarm by rememberSaveable { mutableStateOf(false) }
 
+    val ocrImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) viewModel.recognizeScreenshotUri(uri)
+    }
+
     val snackbarHostState = remember { SnackbarHostState() }
     val toastMsg by viewModel.toastMessage.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
+    val missingMustCount = countMissingRequiredAutoPermissions(settings, health)
     val farmState by farmViewModel.uiState.collectAsState()
     val density = LocalDensity.current
 
@@ -281,14 +287,13 @@ private fun AutoLedgerRoot(
                                     farmViewModel.refreshBudgets()
                                     showFarm = true
                                 },
-                                onNavigateToTab = { switchTab(it) },
+                                onNavigateToTab = { switchTab(it.coerceIn(0, 2)) },
                                 onOpenQuickAdd = { showQuickAdd = true },
                                 onOpenVoiceAi = { openVoiceAi() },
-                                showHeaderAiShortcut = !settings.floatingAiOrbEnabled
+                                showHeaderAiShortcut = false
                             )
                             1 -> StatsScreen(viewModel)
-                            2 -> AutoCenterScreen(viewModel)
-                            3 -> SettingsScreen(viewModel)
+                            2 -> SettingsScreen(viewModel)
                         }
                     }
                 }
@@ -336,12 +341,12 @@ private fun AutoLedgerRoot(
                 .padding(horizontal = 24.dp, vertical = 10.dp)
         ) {
             SlimFrostedFloatingDock(
-                leftTabs = leftTabs,
-                rightTabs = rightTabs,
+                tabs = tabs,
                 selectedIndex = selectedTab,
+                showSettingsBadge = missingMustCount > 0,
                 onSelect = { switchTab(it) },
-                onCenterAddClick = { showQuickAdd = true },
-                onCenterAddLongClick = { openVoiceAi(AiAssistantMode.BOOKKEEPING) }
+                onAddClick = { showQuickAdd = true },
+                onAddLongClick = { openVoiceAi(AiAssistantMode.BOOKKEEPING) }
             )
         }
 
@@ -380,6 +385,10 @@ private fun AutoLedgerRoot(
             onSwitchToVoiceAi = {
                 showQuickAdd = false
                 openVoiceAi()
+            },
+            onSwitchToOcr = {
+                showQuickAdd = false
+                ocrImagePicker.launch("image/*")
             }
         )
     }
@@ -395,7 +404,7 @@ private fun AutoLedgerRoot(
                 showVoiceAiSheet = false
             },
             onOpenAiSettings = {
-                switchTab(3)
+                switchTab(2)
             }
         )
     }
@@ -450,17 +459,16 @@ private fun AutoLedgerRoot(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SlimFrostedFloatingDock(
-    leftTabs: List<NavTab>,
-    rightTabs: List<NavTab>,
+    tabs: List<NavTab>,
     selectedIndex: Int,
+    showSettingsBadge: Boolean,
     onSelect: (Int) -> Unit,
-    onCenterAddClick: () -> Unit,
-    onCenterAddLongClick: () -> Unit,
+    onAddClick: () -> Unit,
+    onAddLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
-    val dockShape = RoundedCornerShape(27.dp)
-    val centerSlotWidth = 50.dp
+    val dockShape = RoundedCornerShape(28.dp)
     val addInteraction = remember { MutableInteractionSource() }
     val addPressed by addInteraction.collectIsPressedAsState()
     val addScale by animateFloatAsState(
@@ -469,132 +477,115 @@ private fun SlimFrostedFloatingDock(
         label = "addScale"
     )
 
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(54.dp)
-            .shadow(
-                elevation = 8.dp,
-                shape = dockShape,
-                ambientColor = Color(0x180F172A),
-                spotColor = Color(0x1C2563EB)
-            )
-            .clip(dockShape)
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color(0xEEFFFFFF), Color(0xD8F8FAFC))
-                )
-            )
-            .border(
-                width = 0.9.dp,
-                brush = Brush.verticalGradient(listOf(Color.White, Color(0x88CBD5E1))),
-                shape = dockShape
-            )
-            .padding(horizontal = 5.dp, vertical = 4.dp)
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val density = LocalDensity.current
-            val tabWidth = (maxWidth - centerSlotWidth) / 4f
-            val targetXDp = when (selectedIndex) {
-                0 -> 0.dp
-                1 -> tabWidth
-                2 -> tabWidth * 2 + centerSlotWidth
-                else -> tabWidth * 3 + centerSlotWidth
-            }
-            val targetXPx = with(density) { targetXDp.toPx() }
-            // Pure GPU critically-damped glide (NO overshoot / NO jelly bounce!)
-            val animatedXPx by animateFloatAsState(
-                targetValue = targetXPx,
-                animationSpec = tween(durationMillis = 250, easing = SilkyOutEasing),
-                label = "pillSlideXPx"
-            )
-
-            // Shared sliding pill behind tab items
-            Box(
-                modifier = Modifier
-                    .graphicsLayer { translationX = animatedXPx }
-                    .width(tabWidth)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(23.dp))
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                GlassPrimarySoft.copy(alpha = 0.95f),
-                                GlassPrimarySoft.copy(alpha = 0.65f)
-                            )
-                        )
+        // Left: Clean 3-Tab Frosted Capsule
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(56.dp)
+                .shadow(
+                    elevation = 8.dp,
+                    shape = dockShape,
+                    ambientColor = Color(0x180F172A),
+                    spotColor = Color(0x1C2563EB)
+                )
+                .clip(dockShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xEEFFFFFF), Color(0xD8F8FAFC))
                     )
-                    .border(
-                        width = 0.6.dp,
-                        color = Color.White.copy(alpha = 0.9f),
-                        shape = RoundedCornerShape(23.dp)
-                    )
-            )
+                )
+                .border(
+                    width = 0.9.dp,
+                    brush = Brush.verticalGradient(listOf(Color.White, Color(0x88CBD5E1))),
+                    shape = dockShape
+                )
+                .padding(horizontal = 5.dp, vertical = 4.dp)
+        ) {
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val density = LocalDensity.current
+                val tabCount = tabs.size.coerceAtLeast(1)
+                val tabWidth = maxWidth / tabCount
+                val targetXDp = tabWidth * selectedIndex.coerceIn(0, tabCount - 1)
+                val targetXPx = with(density) { targetXDp.toPx() }
+                val animatedXPx by animateFloatAsState(
+                    targetValue = targetXPx,
+                    animationSpec = tween(durationMillis = 250, easing = SilkyOutEasing),
+                    label = "pillSlideXPx"
+                )
 
-            // Foreground tabs + integrated slim center "+" button
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                leftTabs.forEach { tab ->
-                    SlimDockTabItem(
-                        tab = tab,
-                        selected = selectedIndex == tab.tabIndex,
-                        onClick = { onSelect(tab.tabIndex) },
-                        modifier = Modifier
-                            .width(tabWidth)
-                            .fillMaxHeight()
-                    )
-                }
-
-                // Integrated sleek 40dp cobalt orb
                 Box(
                     modifier = Modifier
-                        .width(centerSlotWidth)
-                        .fillMaxHeight(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .graphicsLayer {
-                                scaleX = addScale
-                                scaleY = addScale
-                            }
-                            .shadow(
-                                elevation = 5.dp,
-                                shape = CircleShape,
-                                ambientColor = GlassPrimary.copy(alpha = 0.30f),
-                                spotColor = GlassPrimary.copy(alpha = 0.30f)
+                        .graphicsLayer { translationX = animatedXPx }
+                        .width(tabWidth)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    GlassPrimarySoft.copy(alpha = 0.95f),
+                                    GlassPrimarySoft.copy(alpha = 0.65f)
+                                )
                             )
-                            .clip(CircleShape)
-                            .background(Brush.linearGradient(listOf(GlassAccent, GlassPrimary)))
-                            .combinedClickable(
-                                interactionSource = addInteraction,
-                                indication = null,
-                                onClick = onCenterAddClick,
-                                onLongClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onCenterAddLongClick()
-                                }
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        MinimalPlusIcon(tint = Color.White, modifier = Modifier.size(20.dp))
+                        )
+                        .border(
+                            width = 0.6.dp,
+                            color = Color.White.copy(alpha = 0.9f),
+                            shape = RoundedCornerShape(24.dp)
+                        )
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    tabs.forEach { tab ->
+                        SlimDockTabItem(
+                            tab = tab,
+                            selected = selectedIndex == tab.tabIndex,
+                            showDot = tab.tabIndex == 2 && showSettingsBadge,
+                            onClick = { onSelect(tab.tabIndex) },
+                            modifier = Modifier
+                                .width(tabWidth)
+                                .fillMaxHeight()
+                        )
                     }
                 }
-
-                rightTabs.forEach { tab ->
-                    SlimDockTabItem(
-                        tab = tab,
-                        selected = selectedIndex == tab.tabIndex,
-                        onClick = { onSelect(tab.tabIndex) },
-                        modifier = Modifier
-                            .width(tabWidth)
-                            .fillMaxHeight()
-                    )
-                }
             }
+        }
+
+        // Right: Standalone Single Primary Bookkeeping Button (Tap = Unified Sheet, Long Press = Voice AI)
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .graphicsLayer {
+                    scaleX = addScale
+                    scaleY = addScale
+                }
+                .shadow(
+                    elevation = 10.dp,
+                    shape = CircleShape,
+                    ambientColor = GlassPrimary.copy(alpha = 0.34f),
+                    spotColor = GlassPrimary.copy(alpha = 0.34f)
+                )
+                .clip(CircleShape)
+                .background(Brush.linearGradient(listOf(GlassAccent, GlassPrimary)))
+                .combinedClickable(
+                    interactionSource = addInteraction,
+                    indication = null,
+                    onClick = onAddClick,
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onAddLongClick()
+                    }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            MinimalPlusIcon(tint = Color.White, modifier = Modifier.size(24.dp))
         }
     }
 }
@@ -603,6 +594,7 @@ private fun SlimFrostedFloatingDock(
 private fun SlimDockTabItem(
     tab: NavTab,
     selected: Boolean,
+    showDot: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -617,33 +609,48 @@ private fun SlimDockTabItem(
         label = "scale"
     )
 
-    Column(
+    Box(
         modifier = modifier
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = onClick
             ),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+        contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = tab.icon,
-            contentDescription = tab.title,
-            tint = tintColor,
-            modifier = Modifier
-                .size(19.dp)
-                .graphicsLayer {
-                    scaleX = iconScale
-                    scaleY = iconScale
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Box {
+                Icon(
+                    imageVector = tab.icon,
+                    contentDescription = tab.title,
+                    tint = tintColor,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer {
+                            scaleX = iconScale
+                            scaleY = iconScale
+                        }
+                )
+                if (showDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFDC2626))
+                    )
                 }
-        )
-        Text(
-            text = tab.title,
-            fontSize = 10.sp,
-            lineHeight = 12.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = tintColor
-        )
+            }
+            Text(
+                text = tab.title,
+                fontSize = 10.5.sp,
+                lineHeight = 12.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = tintColor
+            )
+        }
     }
 }

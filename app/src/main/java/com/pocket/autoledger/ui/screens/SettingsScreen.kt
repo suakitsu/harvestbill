@@ -1,12 +1,23 @@
 package com.pocket.autoledger.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,16 +31,24 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Eco
+import androidx.compose.material.icons.rounded.Error
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
-import androidx.compose.material.icons.rounded.SmartToy
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -37,15 +56,18 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,36 +80,60 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pocket.autoledger.classifier.AiCategoryClient
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.MerchantRuleEntity
+import com.pocket.autoledger.data.model.PaymentChannel
+import com.pocket.autoledger.data.model.RecordMode
 import com.pocket.autoledger.data.model.RuleMatchMode
 import com.pocket.autoledger.data.model.RuleSource
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.ui.MainViewModel
+import com.pocket.autoledger.ui.components.GlassBrandLogo
 import com.pocket.autoledger.ui.theme.ExpenseRed
 import com.pocket.autoledger.ui.theme.GlassCanvasBg
 import com.pocket.autoledger.ui.theme.GlassCardBg
 import com.pocket.autoledger.ui.theme.GlassCardBorder
 import com.pocket.autoledger.ui.theme.GlassPrimary
 import com.pocket.autoledger.ui.theme.GlassPrimarySoft
+import com.pocket.autoledger.ui.theme.GlassStrokeSoft
 import com.pocket.autoledger.ui.theme.IncomeGreen
 import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
-import kotlinx.coroutines.launch
+import com.pocket.autoledger.util.HyperOsHelper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private val BadgeMustBg = Color(0xFFFEF2F2)
+private val BadgeMustBorder = Color(0xFFFECACA)
+private val BadgeMustInk = Color(0xFFDC2626)
+private val BadgeReadyBg = Color(0xFFECFDF5)
+private val BadgeReadyInk = Color(0xFF047857)
+private val WarnCardBg = Color(0xFFFFFBEB)
+private val WarnAmberInk = Color(0xFFB45309)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
+    val logs by viewModel.captureLogs.collectAsStateWithLifecycle()
+    val ruleStatus by viewModel.ruleEngineStatus.collectAsStateWithLifecycle()
+    val ruleUpdating by viewModel.ruleUpdating.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val rules by viewModel.rules.collectAsStateWithLifecycle()
     val fetchedModels by viewModel.fetchedModels.collectAsStateWithLifecycle()
@@ -100,20 +146,37 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var apiKey by remember(settings.aiApiKey) { mutableStateOf(settings.aiApiKey) }
     var modelName by remember(settings.aiModel) { mutableStateOf(settings.aiModel) }
 
+    val totalMust = countRequiredAutoPermissionsTotal(settings)
+    val missingMust = countMissingRequiredAutoPermissions(settings, health)
+    val readyMust = (totalMust - missingMust).coerceIn(0, totalMust)
+    val allMustReady = settings.autoLedgerEnabled && missingMust == 0
+
+    // Core permissions default open; HyperOS 4-step guide auto-expands only when missing required permissions
+    var permsExpanded by remember { mutableStateOf(true) }
+    var hyperOsExpanded by remember(missingMust > 0) { mutableStateOf(missingMust > 0) }
+    // Secondary setting groups default collapsed with live status summary subtitles
+    var captureExpanded by remember { mutableStateOf(false) }
+    var aiExpanded by remember { mutableStateOf(false) }
+    var rulesExpanded by remember { mutableStateOf(false) }
+    var backupExpanded by remember { mutableStateOf(false) }
+    var advancedExpanded by remember { mutableStateOf(false) }
+
     var showModelPickerDialog by remember { mutableStateOf(false) }
     var showAddCategoryDialog by remember { mutableStateOf(false) }
     var showAddRuleDialog by remember { mutableStateOf(false) }
     var showRulesDialog by remember { mutableStateOf(false) }
+    var showLogsDialog by remember { mutableStateOf(false) }
+    var showRuleManagerDialog by remember { mutableStateOf(false) }
 
-    fun writeBackup(uri: android.net.Uri, csv: Boolean) {
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+    fun writeBackup(uri: Uri, csv: Boolean) {
+        scope.launch(Dispatchers.IO) {
             try {
                 val text = if (csv) viewModel.exportCsv() else viewModel.exportJson()
                 val stream = context.contentResolver.openOutputStream(uri)
                     ?: error("无法打开目标文件")
                 stream.bufferedWriter(Charsets.UTF_8).use { it.write(text) }
                 viewModel.postToast(if (csv) "CSV 账单导出成功" else "JSON 完整备份已保存")
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 viewModel.postToast("导出失败：${e.message}")
@@ -130,14 +193,14 @@ fun SettingsScreen(viewModel: MainViewModel) {
     ) { uri -> uri?.let { writeBackup(it, false) } }
 
     val jsonImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        if (uri != null) scope.launch(Dispatchers.IO) {
             try {
                 val text = (context.contentResolver.openInputStream(uri)
                     ?: error("无法打开备份文件")).use { input ->
-                    val out = java.io.ByteArrayOutputStream()
+                    val out = ByteArrayOutputStream()
                     val buf = ByteArray(8192)
                     while (true) {
-                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        currentCoroutineContext().ensureActive()
                         val n = input.read(buf)
                         if (n < 0) break
                         require(out.size() + n <= 64 * 1024 * 1024) { "备份超过 64 MB" }
@@ -147,7 +210,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 }
                 require(text.isNotBlank()) { "备份文件为空" }
                 viewModel.importJson(text)
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 viewModel.postToast("读取备份失败：${e.message}")
@@ -166,284 +229,682 @@ fun SettingsScreen(viewModel: MainViewModel) {
 
     val userLearnedCount = remember(rules) { rules.count { it.source != RuleSource.BUILTIN.name } }
 
+    val captureSummary = remember(settings) {
+        val modeLabel = if (settings.recordMode == RecordMode.FLOATING_CONFIRM) {
+            val sec = if (settings.overlayCountdownSeconds == 0) "手动" else "${settings.overlayCountdownSeconds}秒"
+            "悬浮确认($sec)"
+        } else {
+            "静默自动入账"
+        }
+        val channels = buildList {
+            if (settings.listenWechat) add("微信")
+            if (settings.listenAlipay) add("支付宝")
+            if (settings.listenEcommerce) add("电商")
+            if (settings.listenNotifications) add("通知")
+        }.joinToString("/").ifEmpty { "未选渠道" }
+        "$modeLabel · $channels"
+    }
+
+    val aiSummary = remember(settings) {
+        val orbText = if (settings.floatingAiOrbEnabled) "悬浮球开" else "悬浮球关"
+        if (!settings.aiEnabled) {
+            "未开启 · $orbText"
+        } else {
+            val provider = if (settings.aiUseCustomProvider) "自定义渠道" else "DeepSeek 官方"
+            val fallback = if (settings.aiFallbackBillParseEnabled) "兜底开" else "兜底关"
+            "已开启 · $provider · $fallback · $orbText"
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 122.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // AI classifier configuration: DeepSeek Official (2026 V4) default + User Custom Third-Party
+        // 1. Pinned Top Master Health Dashboard
         item {
+            val cardColor = when {
+                !settings.autoLedgerEnabled -> Color(0xFFF1F5F9)
+                allMustReady -> GlassPrimarySoft
+                else -> WarnCardBg
+            }
+            val progressColor = when {
+                !settings.autoLedgerEnabled -> InkSecondary
+                allMustReady -> IncomeGreen
+                else -> WarnAmberInk
+            }
             Card(
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+                colors = CardDefaults.cardColors(containerColor = cardColor),
                 border = BorderStroke(1.dp, GlassCardBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.SmartToy, contentDescription = null, tint = GlassPrimary)
-                        Spacer(Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("AI 智能分类与对话管家（可选）", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
-                            Text("开启后同时驱动冷门商户自动分类、记账助手与账单小管家（流式对话），默认 DeepSeek 官方，支持自定义三方渠道", fontSize = 11.sp, color = InkSecondary)
-                        }
-                        Switch(checked = settings.aiEnabled, onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(aiEnabled = enabled) } })
-                    }
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        GlassBrandLogo(size = 42.dp)
+                        Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("显示 App 内 AI 悬浮球", fontWeight = FontWeight.Medium, fontSize = 13.sp, color = InkPrimary)
-                            Text("仅在应用内贴边显示（0 后台耗电），关闭后可从首页右上角入口打开", fontSize = 11.sp, color = InkSecondary)
+                            Text(
+                                text = when {
+                                    !settings.autoLedgerEnabled -> "无感自动记账已暂停"
+                                    allMustReady -> "无感记账已完全就绪"
+                                    else -> "还差 $missingMust 项必开权限未完成"
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = InkPrimary
+                            )
+                            Text(
+                                text = when {
+                                    !settings.autoLedgerEnabled -> "总开关已关闭，当前仅支持手动 / 识图 / AI 记账"
+                                    allMustReady -> "$totalMust 项核心权限全部就绪，付款后自动记账"
+                                    else -> "请开启下方标红的「无感必开」权限，避免支付漏记"
+                                },
+                                fontSize = 11.5.sp,
+                                color = InkSecondary
+                            )
+                        }
+                        IconButton(onClick = { viewModel.refreshPermissions() }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "刷新权限状态", tint = InkPrimary, modifier = Modifier.size(19.dp))
                         }
                         Switch(
-                            checked = settings.floatingAiOrbEnabled,
-                            onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(floatingAiOrbEnabled = enabled) } }
+                            checked = settings.autoLedgerEnabled,
+                            onCheckedChange = { v -> viewModel.updateSettings { it.copy(autoLedgerEnabled = v) } }
                         )
                     }
-
-                    if (settings.aiEnabled) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            FilterChip(
-                                selected = !useCustomProvider,
-                                onClick = {
-                                    useCustomProvider = false
-                                    changeBaseUrl(AiCategoryClient.DEEPSEEK_BASE_URL)
-                                    if (modelName.isBlank() || modelName == "deepseek-flash" || modelName == "deepseek-v4-pro") {
-                                        modelName = AiCategoryClient.DEFAULT_MODEL
-                                    }
-                                },
-                                label = { Text("DeepSeek 官方（默认）", fontSize = 12.sp) }
-                            )
-                            FilterChip(
-                                selected = useCustomProvider,
-                                onClick = { useCustomProvider = true },
-                                label = { Text("自定义三方渠道", fontSize = 12.sp) }
-                            )
-                        }
-
-                        if (!useCustomProvider) {
-                            Text("官方接口：https://api.deepseek.com（推荐 deepseek-chat，深度推理可选 deepseek-reasoner）", fontSize = 11.sp, color = InkSecondary)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                AiCategoryClient.DEEPSEEK_RECOMMENDED_MODELS.forEach { dsModel ->
-                                    FilterChip(selected = modelName == dsModel, onClick = { modelName = dsModel }, label = { Text(dsModel, fontSize = 12.sp) })
-                                }
-                            }
-                        } else {
-                            OutlinedTextField(
-                                value = baseUrl,
-                                onValueChange = { changeBaseUrl(it) },
-                                label = { Text("自定义 Base URL（OpenAI 兼容）") },
-                                placeholder = { Text("https://你的中转或三方域名/v1") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-
-                        OutlinedTextField(
-                            value = apiKey,
-                            onValueChange = { apiKey = it },
-                            label = { Text("API Key（仅保存在本机）") },
-                            placeholder = { Text("sk-...") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        OutlinedTextField(
-                            value = modelName,
-                            onValueChange = { modelName = it },
-                            label = { Text("Model ID（可手填或下方自动拉取）") },
-                            placeholder = { Text(if (!useCustomProvider) "deepseek-chat" else "输入模型 ID") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        val effectiveUrl = if (!useCustomProvider) AiCategoryClient.DEEPSEEK_BASE_URL else baseUrl
-
-                        OutlinedButton(
-                            onClick = { viewModel.fetchAiModels(effectiveUrl, apiKey) { showModelPickerDialog = true } },
-                            enabled = !isFetchingModels,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            if (isFetchingModels) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = GlassPrimary)
-                                Spacer(Modifier.width(8.dp))
-                                Text("正在拉取模型列表…")
-                            } else {
-                                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(if (fetchedModels.isNotEmpty()) "刷新模型列表（已获取 ${fetchedModels.size} 个）" else "自动获取模型列表并选择（GET /models）")
-                            }
-                        }
-
-                        if (fetchedModels.isNotEmpty()) {
-                            TextButton(onClick = { showModelPickerDialog = true }, modifier = Modifier.align(Alignment.End)) {
-                                Text("打开模型列表选择 (${fetchedModels.size}) →", color = GlassPrimary)
-                            }
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    viewModel.updateSettings {
-                                        it.copy(
-                                            aiUseCustomProvider = useCustomProvider,
-                                            aiBaseUrl = AiCategoryClient.normalizeBaseUrl(effectiveUrl),
-                                            aiApiKey = apiKey,
-                                            aiModel = modelName.ifBlank { AiCategoryClient.DEFAULT_MODEL }
-                                        )
-                                    }
-                                    viewModel.postToast("已保存 AI 接口配置")
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
-                                modifier = Modifier.weight(1f)
-                            ) { Text("保存配置") }
-                            OutlinedButton(onClick = { viewModel.testAiConnection(effectiveUrl, apiKey, modelName) }, modifier = Modifier.weight(1f)) {
-                                Text("测试分类")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = GlassCardBg),
-                border = BorderStroke(1.dp, GlassCardBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("自动分类规则库", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
-                    Text("当前共有 ${rules.size} 条规则（含 $userLearnedCount 条手动/AI学习的商户记忆）", fontSize = 12.sp, color = InkSecondary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { showRulesDialog = true }, modifier = Modifier.weight(1f)) { Text("管理规则库") }
-                        Button(onClick = { showAddRuleDialog = true }, colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White), modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("新增规则")
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = GlassCardBg),
-                border = BorderStroke(1.dp, GlassCardBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("收支分类管理", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
-                        TextButton(onClick = { showAddCategoryDialog = true }) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Text("新建分类")
-                        }
-                    }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        categories.forEach { cat ->
-                            FilterChip(
-                                selected = false,
-                                onClick = {
-                                    if (!cat.isSystem) viewModel.deleteCategory(cat)
-                                    else viewModel.postToast("系统预置分类不可删除，可新建自定义分类")
-                                },
-                                label = { Text(if (cat.isSystem) cat.name else "${cat.name} ×", fontSize = 12.sp) }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = GlassCardBg),
-                border = BorderStroke(1.dp, GlassCardBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("数据导出与本地备份", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = InkPrimary)
-                    Text("所有账单数据 100% 存储在手机本地数据库，支持随时导出 Excel (CSV) 或 JSON 换机恢复。", fontSize = 12.sp, color = InkSecondary)
-                    val dateStamp = remember { SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(Date()) }
-                    OutlinedButton(onClick = { csvExporter.launch("HarvestBill_账单_$dateStamp.csv") }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("导出 CSV 表格（Excel 直接打开）")
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { jsonExporter.launch("HarvestBill_备份_$dateStamp.json") }, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("JSON 备份", fontSize = 13.sp)
-                        }
-                        OutlinedButton(onClick = { jsonImporter.launch(arrayOf("application/json", "*/*")) }, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("JSON 恢复", fontSize = 13.sp)
-                        }
-                    }
-                }
-            }
-        }
-
-        // Harvest Farm Gameplay Toggle & Open-Source Art Credits
-        item {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = GlassCardBg),
-                border = BorderStroke(1.dp, GlassCardBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Rounded.Eco, contentDescription = null, tint = IncomeGreen, modifier = Modifier.size(20.dp))
-                            Column {
-                                Text("丰收农场（2.5D 省钱种田）", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = InkPrimary)
-                                Text("在账单首页展示「前往农场」入口，联动记账与预算省钱", fontSize = 11.sp, color = InkSecondary)
-                            }
-                        }
-                        Switch(
-                            checked = settings.farmEnabled,
-                            onCheckedChange = { enabled ->
-                                viewModel.updateSettings { it.copy(farmEnabled = enabled) }
-                            }
-                        )
-                    }
-                    Text(
-                        text = "农场 2.5D 等距建筑与景观素材致谢：Kenney — Sketch Town & Sketch Town Expansion（CC0 1.0 Public Domain）。",
-                        fontSize = 11.sp,
-                        color = InkSecondary,
-                        lineHeight = 16.sp
+                    LinearProgressIndicator(
+                        progress = { if (!settings.autoLedgerEnabled) 0f else readyMust.toFloat() / totalMust.toFloat() },
+                        color = progressColor,
+                        trackColor = Color(0x140F172A),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp))
                     )
                 }
             }
         }
+
+        // 2. Layer 1: Core Required Permissions for Frictionless Auto-Bookkeeping
+        item {
+            CollapsibleSettingsCard(
+                title = "无感记账核心权限",
+                badgeText = if (allMustReady) "$readyMust/$totalMust 必开就绪" else "缺 $missingMust 项必开",
+                badgeUrgent = settings.autoLedgerEnabled && !allMustReady,
+                summary = "标红项为实现「付款后自动记账」的必须权限",
+                expanded = permsExpanded,
+                onToggle = { permsExpanded = !permsExpanded }
+            ) {
+                RequiredPermissionRow(
+                    title = "无障碍服务",
+                    badgeText = "无感必开",
+                    badgeRequired = true,
+                    subtitle = "识别微信、支付宝、抖音、淘宝、美团等支付成功页",
+                    granted = health.accessibilityConnected,
+                    actionText = if (health.accessibilityConnected) "已开启" else "去开启",
+                    onClick = { HyperOsHelper.openAccessibilitySettings(context) }
+                )
+                HorizontalDivider(color = GlassStrokeSoft)
+                RequiredPermissionRow(
+                    title = "通知使用权",
+                    badgeText = "无感必开",
+                    badgeRequired = true,
+                    subtitle = "捕获银行动账短信、微信/支付宝推送与息屏免密代扣",
+                    granted = health.notificationListenerEnabled,
+                    actionText = if (health.notificationListenerEnabled) "已开启" else "去开启",
+                    onClick = { HyperOsHelper.openNotificationListenerSettings(context) }
+                )
+                HorizontalDivider(color = GlassStrokeSoft)
+                RequiredPermissionRow(
+                    title = "忽略电池优化",
+                    badgeText = "无感必开",
+                    badgeRequired = true,
+                    subtitle = "防止锁屏休眠后无障碍服务被系统杀掉导致漏记",
+                    granted = health.batteryOptimizationIgnored,
+                    actionText = if (health.batteryOptimizationIgnored) "已设置" else "去设置",
+                    onClick = { HyperOsHelper.openIgnoreBatteryOptimization(context) }
+                )
+                HorizontalDivider(color = GlassStrokeSoft)
+                val overlayRequired = settings.recordMode == RecordMode.FLOATING_CONFIRM
+                RequiredPermissionRow(
+                    title = "悬浮窗权限",
+                    badgeText = if (overlayRequired) "悬浮确认必开" else "可选",
+                    badgeRequired = overlayRequired,
+                    subtitle = if (overlayRequired) {
+                        "付款后弹出轻浮层核对分类（当前为悬浮确认模式）"
+                    } else {
+                        "当前为静默自动入账模式，可不开启悬浮窗"
+                    },
+                    granted = health.overlayGranted,
+                    actionText = if (health.overlayGranted) "已开启" else "去授权",
+                    onClick = { HyperOsHelper.openOverlayPermissionSettings(context) }
+                )
+
+                // Nested Xiaomi HyperOS 4-Step Guide
+                Spacer(Modifier.height(4.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = GlassPrimarySoft,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { hyperOsExpanded = !hyperOsExpanded }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "小米 HyperOS 专属解锁与防掉线 4 步向导",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = GlassPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = if (hyperOsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = GlassPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                AnimatedVisibility(visible = hyperOsExpanded) {
+                    Column(
+                        modifier = Modifier.padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        HyperOsStepItem(
+                            "步骤 1",
+                            "解除 Android 13+ 受限制的设置",
+                            "若无障碍开关灰显：打开「应用信息」→ 右上角更多 → 选择「允许受限制的设置」，再返回开无障碍。",
+                            "打开应用信息",
+                            onClick = { HyperOsHelper.openAppDetails(context) }
+                        )
+                        HyperOsStepItem(
+                            "步骤 2",
+                            "开启小米「后台弹出界面」+「显示悬浮窗」",
+                            "HyperOS 需在小米权限管理中打开「后台弹出界面」，否则付款后浮窗会被拦截。",
+                            "打开小米权限管理",
+                            onClick = { HyperOsHelper.openXiaomiPermissionEditor(context) }
+                        )
+                        HyperOsStepItem(
+                            "步骤 3",
+                            "开启「自启动」与省电策略「无限制」",
+                            "防止锁屏后无障碍服务掉线，建议两项都开启。",
+                            "去设自启动",
+                            "设省电无限制",
+                            onClick = { HyperOsHelper.openXiaomiAutoStart(context) },
+                            onSecondaryClick = { HyperOsHelper.openXiaomiBatterySaver(context) }
+                        )
+                        HyperOsStepItem(
+                            "步骤 4",
+                            "多任务卡片加锁",
+                            "上滑进入最近任务 → 长按 HarvestBill 卡片 → 点击锁头图标，防止一键清理误杀。",
+                            null,
+                            onClick = {}
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Collapsible Group A: Capture Mode & Listening Channels
+        item {
+            CollapsibleSettingsCard(
+                title = "记账交互与监听渠道",
+                summary = captureSummary,
+                expanded = captureExpanded,
+                onToggle = { captureExpanded = !captureExpanded }
+            ) {
+                Text("自动入账交互模式", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = InkPrimary)
+                RecordMode.entries.forEach { mode ->
+                    val selected = settings.recordMode == mode
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (selected) GlassPrimarySoft else GlassCanvasBg)
+                            .clickable { viewModel.updateSettings { it.copy(recordMode = mode) } }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(15.dp)
+                                .clip(CircleShape)
+                                .background(if (selected) GlassPrimary else GlassStrokeSoft)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(mode.label, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = InkPrimary)
+                            Text(mode.description, fontSize = 11.5.sp, color = InkSecondary)
+                        }
+                    }
+                }
+
+                if (settings.recordMode == RecordMode.FLOATING_CONFIRM) {
+                    Text("悬浮窗自动保存倒计时", fontSize = 12.sp, color = InkSecondary)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(3 to "3秒", 5 to "5秒", 8 to "8秒", 0 to "不自动").forEach { (sec, label) ->
+                            FilterChip(
+                                selected = settings.overlayCountdownSeconds == sec,
+                                onClick = { viewModel.updateSettings { it.copy(overlayCountdownSeconds = sec) } },
+                                label = { Text(label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = Color.White,
+                                    labelColor = InkPrimary,
+                                    selectedContainerColor = GlassPrimary,
+                                    selectedLabelColor = Color.White
+                                )
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = GlassStrokeSoft)
+                SettingSwitchRow("监听微信支付", "识别支付成功、收款、红包与扫码转账", settings.listenWechat) { v ->
+                    viewModel.updateSettings { it.copy(listenWechat = v) }
+                }
+                SettingSwitchRow("监听支付宝", "识别付款成功、个人收款码、花呗与余额宝", settings.listenAlipay) { v ->
+                    viewModel.updateSettings { it.copy(listenAlipay = v) }
+                }
+                SettingSwitchRow("监听电商与银行快捷支付", "京东、淘宝、美团、抖音/抖省省、拼多多、小红书、云闪付等", settings.listenEcommerce) { v ->
+                    viewModel.updateSettings { it.copy(listenEcommerce = v) }
+                }
+                SettingSwitchRow("通知栏 & 银行动账短信兜底", "捕获免密代扣、银行 App 推送与短信扣款并跨渠道去重", settings.listenNotifications) { v ->
+                    viewModel.updateSettings { it.copy(listenNotifications = v) }
+                }
+                SettingSwitchRow("常驻通知栏直达「识图记账」", "静音不响铃，下拉直接展示按钮不折叠（推荐开启）", settings.keepAliveNotification) { v ->
+                    viewModel.updateSettings { it.copy(keepAliveNotification = v) }
+                }
+                SettingSwitchRow("离线轻量 OCR 自动兜底", "遇到小程序/WebView 读不到文字时本地截屏离线识别", settings.autoOcrFallbackEnabled) { v ->
+                    viewModel.updateSettings { it.copy(autoOcrFallbackEnabled = v) }
+                }
+                SettingSwitchRow("摇一摇立即 OCR 识屏补记", "在冷门 App/停车缴费付款后轻摇手机识屏记账", settings.shakeToOcrEnabled) { v ->
+                    viewModel.updateSettings { it.copy(shakeToOcrEnabled = v) }
+                }
+                SettingSwitchRow("记录内部转账类账单", "关闭则忽略提现/还款类内部划转", settings.recordTransfers) { v ->
+                    viewModel.updateSettings { it.copy(recordTransfers = v) }
+                }
+                SettingSwitchRow("账单详情页补录（按需开启）", "查看历史账单详情页时触发识别，用于补记漏单", settings.recordBillDetailPage) { v ->
+                    viewModel.updateSettings { it.copy(recordBillDetailPage = v) }
+                }
+            }
+        }
+
+        // 4. Collapsible Group B: Unified AI Classification, Fallback & Assistant
+        item {
+            CollapsibleSettingsCard(
+                title = "AI 智能分类与对话管家",
+                summary = aiSummary,
+                expanded = aiExpanded,
+                onToggle = { aiExpanded = !aiExpanded }
+            ) {
+                SettingSwitchRow(
+                    "启用 AI 智能分类与账单小管家",
+                    "驱动冷门商户分类、自然语言语音记账与账单分析",
+                    settings.aiEnabled
+                ) { enabled -> viewModel.updateSettings { it.copy(aiEnabled = enabled) } }
+
+                SettingSwitchRow(
+                    "未知账单脱敏 AI 兜底",
+                    if (settings.aiEnabled && settings.aiApiKey.isNotBlank()) {
+                        "本地规则未命中且疑似交易时，脱敏交由 AI 补全提取（带冷却防发热）"
+                    } else {
+                        "开启上方 AI 并填写 API Key 后生效"
+                    },
+                    settings.aiFallbackBillParseEnabled
+                ) { v -> viewModel.updateSettings { it.copy(aiFallbackBillParseEnabled = v) } }
+
+                SettingSwitchRow(
+                    "显示 App 内贴边 AI 悬浮球",
+                    "默认关闭防滑屏误触；关闭时统一从底部「+」面板切换语音 AI",
+                    settings.floatingAiOrbEnabled
+                ) { enabled -> viewModel.updateSettings { it.copy(floatingAiOrbEnabled = enabled) } }
+
+                if (settings.aiEnabled) {
+                    HorizontalDivider(color = GlassStrokeSoft)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = !useCustomProvider,
+                            onClick = {
+                                useCustomProvider = false
+                                changeBaseUrl(AiCategoryClient.DEEPSEEK_BASE_URL)
+                                if (modelName.isBlank() || modelName == "deepseek-flash" || modelName == "deepseek-v4-pro") {
+                                    modelName = AiCategoryClient.DEFAULT_MODEL
+                                }
+                            },
+                            label = { Text("DeepSeek 官方（默认）", fontSize = 12.sp) }
+                        )
+                        FilterChip(
+                            selected = useCustomProvider,
+                            onClick = { useCustomProvider = true },
+                            label = { Text("自定义三方渠道", fontSize = 12.sp) }
+                        )
+                    }
+
+                    if (!useCustomProvider) {
+                        Text(
+                            "官方接口：https://api.deepseek.com（推荐 deepseek-chat，深度推理可选 deepseek-reasoner）",
+                            fontSize = 11.sp,
+                            color = InkSecondary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            AiCategoryClient.DEEPSEEK_RECOMMENDED_MODELS.forEach { dsModel ->
+                                FilterChip(
+                                    selected = modelName == dsModel,
+                                    onClick = { modelName = dsModel },
+                                    label = { Text(dsModel, fontSize = 12.sp) }
+                                )
+                            }
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = baseUrl,
+                            onValueChange = { changeBaseUrl(it) },
+                            label = { Text("自定义 Base URL（OpenAI 兼容 HTTPS）") },
+                            placeholder = { Text("https://你的中转或三方域名/v1") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it },
+                        label = { Text("API Key（Keystore 加密仅存本机）") },
+                        placeholder = { Text("sk-...") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = modelName,
+                        onValueChange = { modelName = it },
+                        label = { Text("Model ID（可手填或自动拉取）") },
+                        placeholder = { Text(if (!useCustomProvider) "deepseek-chat" else "输入模型 ID") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    val effectiveUrl = if (!useCustomProvider) AiCategoryClient.DEEPSEEK_BASE_URL else baseUrl
+
+                    OutlinedButton(
+                        onClick = { viewModel.fetchAiModels(effectiveUrl, apiKey) { showModelPickerDialog = true } },
+                        enabled = !isFetchingModels,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (isFetchingModels) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = GlassPrimary)
+                            Spacer(Modifier.width(8.dp))
+                            Text("正在拉取模型列表…")
+                        } else {
+                            Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (fetchedModels.isNotEmpty()) "刷新模型列表（已获取 ${fetchedModels.size} 个）" else "自动获取模型列表并选择")
+                        }
+                    }
+
+                    if (fetchedModels.isNotEmpty()) {
+                        TextButton(onClick = { showModelPickerDialog = true }, modifier = Modifier.align(Alignment.End)) {
+                            Text("打开模型列表选择 (${fetchedModels.size}) →", color = GlassPrimary)
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                viewModel.updateSettings {
+                                    it.copy(
+                                        aiUseCustomProvider = useCustomProvider,
+                                        aiBaseUrl = AiCategoryClient.normalizeBaseUrl(effectiveUrl),
+                                        aiApiKey = apiKey,
+                                        aiModel = modelName.ifBlank { AiCategoryClient.DEFAULT_MODEL }
+                                    )
+                                }
+                                viewModel.postToast("已保存 AI 接口配置")
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
+                            modifier = Modifier.weight(1f)
+                        ) { Text("保存配置") }
+                        OutlinedButton(
+                            onClick = { viewModel.testAiConnection(effectiveUrl, apiKey, modelName) },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("测试分类") }
+                    }
+                }
+            }
+        }
+
+        // 5. Collapsible Group C: Dynamic Capture Rules + Merchant Classification Rules + Categories
+        item {
+            CollapsibleSettingsCard(
+                title = "规则引擎与收支分类",
+                summary = "动态规则 v${ruleStatus.version} · 商户记忆 ${rules.size} 条 · ${categories.size} 个分类",
+                expanded = rulesExpanded,
+                onToggle = { rulesExpanded = !rulesExpanded }
+            ) {
+                Text(
+                    "动态抓取规则（${ruleStatus.sourceLabel} · 通知 ${ruleStatus.notificationRuleCount} 条 · 识屏 ${ruleStatus.screenRuleCount} 条）",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                    color = InkPrimary
+                )
+                Text(
+                    "外置 JSON 规则支持免发版热更新或自定义小众银行/支付页面。",
+                    fontSize = 11.5.sp,
+                    color = InkSecondary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { viewModel.hotUpdateCaptureRules() },
+                        enabled = !ruleUpdating,
+                        colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (ruleUpdating) {
+                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = Color.White)
+                        } else {
+                            Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (ruleUpdating) "更新中…" else "检查热更新", fontSize = 12.5.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { showRuleManagerDialog = true },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("管理抓取规则", fontSize = 12.5.sp)
+                    }
+                }
+
+                HorizontalDivider(color = GlassStrokeSoft)
+                Text(
+                    "自动分类规则库（共 ${rules.size} 条，含 $userLearnedCount 条自定义/学习记忆）",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                    color = InkPrimary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { showRulesDialog = true }, modifier = Modifier.weight(1f)) {
+                        Text("管理分类规则", fontSize = 12.5.sp)
+                    }
+                    Button(
+                        onClick = { showAddRuleDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("新增规则", fontSize = 12.5.sp)
+                    }
+                }
+
+                HorizontalDivider(color = GlassStrokeSoft)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("收支分类管理", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = InkPrimary)
+                    TextButton(onClick = { showAddCategoryDialog = true }) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text("新建分类")
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    categories.forEach { cat ->
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                if (!cat.isSystem) viewModel.deleteCategory(cat)
+                                else viewModel.postToast("系统预置分类不可删除，可新建自定义分类")
+                            },
+                            label = { Text(if (cat.isSystem) cat.name else "${cat.name} ×", fontSize = 12.sp) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 6. Collapsible Group D: Local Export & Backup
+        item {
+            CollapsibleSettingsCard(
+                title = "数据导出与本地备份",
+                summary = "100% 本机存储 · 支持 CSV 表格与 JSON 完整换机备份",
+                expanded = backupExpanded,
+                onToggle = { backupExpanded = !backupExpanded }
+            ) {
+                val dateStamp = remember { SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(Date()) }
+                OutlinedButton(
+                    onClick = { csvExporter.launch("HarvestBill_账单_$dateStamp.csv") },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("导出 CSV 表格（Excel 直接打开）")
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { jsonExporter.launch("HarvestBill_备份_$dateStamp.json") },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("JSON 备份", fontSize = 13.sp)
+                    }
+                    OutlinedButton(
+                        onClick = { jsonImporter.launch(arrayOf("application/json", "*/*")) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("JSON 恢复", fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        // 7. Collapsible Group E: Advanced Diagnostics, Simulation & Farm Display Toggle
+        item {
+            CollapsibleSettingsCard(
+                title = "高级排查、模拟测试与扩展",
+                summary = "捕获日志 ${logs.size} 条 · 模拟支付验证 · 调试浮球 · 农场入口开关",
+                expanded = advancedExpanded,
+                onToggle = { advancedExpanded = !advancedExpanded }
+            ) {
+                Text("一键模拟支付链路测试", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = InkPrimary)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { viewModel.simulatePayment(PaymentChannel.WECHAT) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A), contentColor = Color.White),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("模拟微信", fontSize = 12.5.sp)
+                    }
+                    Button(
+                        onClick = { viewModel.simulatePayment(PaymentChannel.ALIPAY) },
+                        colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("模拟支付宝", fontSize = 12.5.sp)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { viewModel.simulatePayment(PaymentChannel.JD) }, modifier = Modifier.weight(1f)) {
+                        Text("模拟京东快捷", fontSize = 12.sp)
+                    }
+                    OutlinedButton(onClick = { viewModel.simulatePayment(PaymentChannel.MEITUAN) }, modifier = Modifier.weight(1f)) {
+                        Text("模拟美团月付", fontSize = 12.sp)
+                    }
+                }
+
+                HorizontalDivider(color = GlassStrokeSoft)
+                SettingSwitchRow(
+                    "显示「OCR识屏 / 抓节点」调试浮球",
+                    "用于手动截屏识图或导出页面节点适配新支付页",
+                    settings.debugDumpOverlayEnabled
+                ) { v -> viewModel.updateSettings { it.copy(debugDumpOverlayEnabled = v) } }
+
+                OutlinedButton(onClick = { showLogsDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("查看识别与节点抓包日志 (${logs.size})")
+                }
+
+                HorizontalDivider(color = GlassStrokeSoft)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Eco, contentDescription = null, tint = IncomeGreen, modifier = Modifier.size(20.dp))
+                        Column {
+                            Text("丰收农场入口", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+                            Text("在账单首页展示「前往农场」入口，联动记账与省钱", fontSize = 11.sp, color = InkSecondary)
+                        }
+                    }
+                    Switch(
+                        checked = settings.farmEnabled,
+                        onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(farmEnabled = enabled) } }
+                    )
+                }
+                Text(
+                    text = "农场 2.5D 等距建筑与景观素材致谢：Kenney — Sketch Town & Sketch Town Expansion（CC0 1.0 Public Domain）。",
+                    fontSize = 11.sp,
+                    color = InkSecondary,
+                    lineHeight = 16.sp
+                )
+            }
+        }
     }
 
+    // All preserved dialogs
     if (showModelPickerDialog) {
         val effectiveUrl = if (!useCustomProvider) AiCategoryClient.DEEPSEEK_BASE_URL else baseUrl
         ModelPickerDialog(
@@ -494,6 +955,227 @@ fun SettingsScreen(viewModel: MainViewModel) {
             onDismiss = { showRulesDialog = false }
         )
     }
+
+    if (showLogsDialog) {
+        CaptureLogsDialog(
+            logs = logs,
+            onCopy = { raw ->
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = ClipData.newPlainText("识别日志（脱敏）", raw)
+                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                }
+                cm.setPrimaryClip(clip)
+                viewModel.postToast("已复制脱敏日志")
+            },
+            onClear = { viewModel.clearLogs() },
+            onDismiss = { showLogsDialog = false }
+        )
+    }
+
+    if (showRuleManagerDialog) {
+        DynamicRuleManagerDialog(
+            currentFeedUrl = settings.customRuleFeedUrl,
+            busy = ruleUpdating,
+            onExportJson = {
+                viewModel.exportCaptureRulesJsonAsync { raw ->
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("HarvestBillRules", raw))
+                    viewModel.postToast("已复制当前规则 JSON 到剪贴板")
+                }
+            },
+            onAddSimpleRule = { name, pkg, trigger, channel, type, isScreen ->
+                viewModel.addSimpleCaptureRule(name, pkg, trigger, channel, type, isScreen) { ok ->
+                    if (ok) showRuleManagerDialog = false
+                }
+            },
+            onHotUpdateFromUrl = { url ->
+                viewModel.hotUpdateCaptureRules(url) { ok ->
+                    if (ok) showRuleManagerDialog = false
+                }
+            },
+            onImportJson = { raw ->
+                viewModel.importCaptureRulesJson(raw) { ok ->
+                    if (ok) showRuleManagerDialog = false
+                }
+            },
+            onReset = {
+                viewModel.resetCaptureRules { ok ->
+                    if (ok) showRuleManagerDialog = false
+                }
+            },
+            onDismiss = { if (!ruleUpdating) showRuleManagerDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun CollapsibleSettingsCard(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    badgeText: String? = null,
+    badgeUrgent: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+        border = BorderStroke(1.dp, GlassCardBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = title,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp,
+                            color = InkPrimary
+                        )
+                        if (badgeText != null) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (badgeUrgent) BadgeMustBg else BadgeReadyBg,
+                                border = BorderStroke(
+                                    0.7.dp,
+                                    if (badgeUrgent) BadgeMustBorder else Color(0xFFA7F3D0)
+                                )
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (badgeUrgent) BadgeMustInk else BadgeReadyInk,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = summary,
+                        fontSize = 11.5.sp,
+                        color = InkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = CircleShape,
+                    color = if (expanded) GlassPrimarySoft else Color(0xFFF1F5F9),
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (expanded) "收起" else "展开",
+                            tint = if (expanded) GlassPrimary else InkSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    HorizontalDivider(color = GlassStrokeSoft)
+                    content()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RequiredPermissionRow(
+    title: String,
+    badgeText: String,
+    badgeRequired: Boolean,
+    subtitle: String,
+    granted: Boolean,
+    actionText: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = if (granted) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
+            contentDescription = null,
+            tint = if (granted) IncomeGreen else if (badgeRequired) ExpenseRed else InkSecondary,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(title, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = InkPrimary)
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (badgeRequired) BadgeMustBg else GlassPrimarySoft,
+                    border = BorderStroke(
+                        0.7.dp,
+                        if (badgeRequired) BadgeMustBorder else Color(0xFFBFDBFE)
+                    )
+                ) {
+                    Text(
+                        text = badgeText,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (badgeRequired) BadgeMustInk else GlassPrimary,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, fontSize = 11.sp, color = InkSecondary, lineHeight = 15.sp)
+        }
+        Spacer(Modifier.width(6.dp))
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = if (granted) BadgeReadyBg else GlassPrimary,
+            border = if (granted) BorderStroke(0.8.dp, Color(0xFFA7F3D0)) else null,
+            modifier = Modifier.clickable(onClick = onClick)
+        ) {
+            Text(
+                text = actionText,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (granted) BadgeReadyInk else Color.White,
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+            )
+        }
+    }
 }
 
 @Composable
@@ -514,7 +1196,13 @@ private fun ModelPickerDialog(
         title = { Text("选择模型 (${filtered.size})", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = query, onValueChange = { query = it }, placeholder = { Text("搜索模型 ID…") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索模型 ID…") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 if (filtered.isEmpty()) {
                     Text("没有匹配的模型 ID", color = InkSecondary)
                 } else {
@@ -530,7 +1218,13 @@ private fun ModelPickerDialog(
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(id, fontSize = 13.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, color = if (selected) GlassPrimary else InkPrimary, modifier = Modifier.weight(1f))
+                                Text(
+                                    id,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (selected) GlassPrimary else InkPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 if (selected) Icon(Icons.Rounded.Check, contentDescription = null, tint = GlassPrimary, modifier = Modifier.size(18.dp))
                             }
                         }
@@ -556,11 +1250,21 @@ private fun AddCategoryDialog(onDismiss: () -> Unit, onConfirm: (String, Transac
                         FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t.label) })
                     }
                 }
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("分类名称") }, placeholder = { Text("如：宠物开销、数码硬件") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("分类名称") },
+                    placeholder = { Text("如：宠物开销、数码硬件") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
-            Button(onClick = { if (name.isNotBlank()) onConfirm(name.trim(), type) }, colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White)) { Text("添加") }
+            Button(
+                onClick = { if (name.isNotBlank()) onConfirm(name.trim(), type) },
+                colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White)
+            ) { Text("添加") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
@@ -568,17 +1272,29 @@ private fun AddCategoryDialog(onDismiss: () -> Unit, onConfirm: (String, Transac
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddRuleDialog(categories: List<CategoryEntity>, onDismiss: () -> Unit, onConfirm: (String, RuleMatchMode, CategoryEntity) -> Unit) {
+private fun AddRuleDialog(
+    categories: List<CategoryEntity>,
+    onDismiss: () -> Unit,
+    onConfirm: (String, RuleMatchMode, CategoryEntity) -> Unit
+) {
     var keyword by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf(RuleMatchMode.CONTAINS_KEYWORD) }
-    var selectedCat by remember { mutableStateOf(categories.firstOrNull()) }
+    var selectedCatId by remember { mutableStateOf(categories.firstOrNull()?.id) }
+    val selectedCat = categories.firstOrNull { it.id == selectedCatId } ?: categories.firstOrNull()
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("新增自动分类规则") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = keyword, onValueChange = { keyword = it }, label = { Text("商户名或关键词") }, placeholder = { Text("如：山姆、楼下包子铺") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = keyword,
+                    onValueChange = { keyword = it },
+                    label = { Text("商户名或关键词") },
+                    placeholder = { Text("如：山姆、楼下包子铺") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(RuleMatchMode.EXACT_MERCHANT, RuleMatchMode.CONTAINS_KEYWORD).forEach { m ->
                         FilterChip(selected = mode == m, onClick = { mode = m }, label = { Text(m.label, fontSize = 12.sp) })
@@ -587,7 +1303,11 @@ private fun AddRuleDialog(categories: List<CategoryEntity>, onDismiss: () -> Uni
                 Text("命中后归入分类", fontSize = 12.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     categories.forEach { cat ->
-                        FilterChip(selected = selectedCat?.id == cat.id, onClick = { selectedCat = cat }, label = { Text(cat.name, fontSize = 11.sp) })
+                        FilterChip(
+                            selected = selectedCat?.id == cat.id,
+                            onClick = { selectedCatId = cat.id },
+                            label = { Text(cat.name, fontSize = 11.sp) }
+                        )
                     }
                 }
             }
@@ -606,7 +1326,11 @@ private fun AddRuleDialog(categories: List<CategoryEntity>, onDismiss: () -> Uni
 }
 
 @Composable
-private fun RulesListDialog(rules: List<MerchantRuleEntity>, onDelete: (MerchantRuleEntity) -> Unit, onDismiss: () -> Unit) {
+private fun RulesListDialog(
+    rules: List<MerchantRuleEntity>,
+    onDelete: (MerchantRuleEntity) -> Unit,
+    onDismiss: () -> Unit
+) {
     var onlyCustom by remember { mutableStateOf(true) }
     val shown = remember(rules, onlyCustom) {
         if (onlyCustom) rules.filter { it.source != RuleSource.BUILTIN.name } else rules

@@ -23,7 +23,8 @@ import com.pocket.autoledger.service.KeepAliveForegroundService
 object NotificationHelper {
 
     private const val LEGACY_CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive"
-    const val CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive_v2"
+    private const val LEGACY_CHANNEL_KEEP_ALIVE_V2 = "auto_ledger_keep_alive_v2"
+    const val CHANNEL_KEEP_ALIVE = "auto_ledger_keep_alive_v3"
     const val CHANNEL_AUTO_RECORD = "auto_ledger_records"
     const val KEEP_ALIVE_NOTIF_ID = 1001
 
@@ -35,16 +36,22 @@ object NotificationHelper {
         if (channelsReady || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_KEEP_ALIVE) }
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_KEEP_ALIVE_V2) }
 
+        // IMPORTANCE_DEFAULT with null sound & no vibration stays 100% silent while preventing
+        // Android 12+/HyperOS from auto-collapsing the persistent notification into the minimized silent tray,
+        // so the "识图记账" button is immediately visible and tappable on pull-down without expanding first!
         val keepAlive = NotificationChannel(
             CHANNEL_KEEP_ALIVE,
             "自动记账运行守护",
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "保持后台自动记账稳定运行，并提供下拉栏一键「识别当前页」快捷入口"
+            description = "保持后台自动记账稳定运行，并在下拉通知栏直接展示「识图记账」快捷按钮（全程静音）"
             setShowBadge(false)
             setSound(null, null)
             enableVibration(false)
+            enableLights(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
 
         val records = NotificationChannel(
@@ -97,9 +104,12 @@ object NotificationHelper {
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(compactView)
             .setCustomBigContentView(compactView)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(openPi)
             .build()
     }

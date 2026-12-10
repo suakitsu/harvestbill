@@ -248,15 +248,36 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val alive = settings.autoLedgerEnabled && health.accessibilityConnected
+                    val missingMust = countMissingRequiredAutoPermissions(settings, health)
+                    val allReady = settings.autoLedgerEnabled && missingMust == 0
+                    val pillBg = when {
+                        !settings.autoLedgerEnabled -> Color(0xFFF1F5F9)
+                        allReady -> Color(0xFFECFDF5)
+                        else -> Color(0xFFFFFBEB)
+                    }
+                    val pillBorder = when {
+                        !settings.autoLedgerEnabled -> Color(0xFFCBD5E1)
+                        allReady -> Color(0xFFA7F3D0)
+                        else -> Color(0xFFFDE68A)
+                    }
+                    val pillInk = when {
+                        !settings.autoLedgerEnabled -> InkSecondary
+                        allReady -> Color(0xFF047857)
+                        else -> Color(0xFFB45309)
+                    }
+                    val dotColor = when {
+                        !settings.autoLedgerEnabled -> InkSecondary
+                        allReady -> IncomeGreen
+                        else -> Color(0xFFD97706)
+                    }
                     Surface(
                         shape = RoundedCornerShape(20.dp),
-                        color = if (alive) Color(0xFFECFDF5) else GlassPrimarySoft,
-                        border = BorderStroke(0.9.dp, if (alive) Color(0xFFA7F3D0) else GlassCardBorder),
+                        color = pillBg,
+                        border = BorderStroke(0.9.dp, pillBorder),
                         modifier = Modifier.clickable { onNavigateToTab(2) }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = if (showHeaderAiShortcut) 8.dp else 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -264,42 +285,20 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(if (alive) IncomeGreen else GlassPrimary)
+                                    .background(dotColor)
                             )
                             Text(
                                 text = when {
                                     !settings.autoLedgerEnabled -> "已暂停"
-                                    alive && showHeaderAiShortcut -> "守护中"
-                                    alive -> "自动守护中"
-                                    showHeaderAiShortcut -> "开自动"
-                                    else -> "去开启自动"
+                                    allReady -> "无感守护中"
+                                    else -> "缺 $missingMust 项必开"
                                 },
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (alive) Color(0xFF047857) else GlassPrimary,
+                                color = pillInk,
                                 maxLines = 1,
                                 softWrap = false
                             )
-                        }
-                    }
-
-                    if (showHeaderAiShortcut) {
-                        Surface(
-                            shape = CircleShape,
-                            color = GlassPrimarySoft,
-                            border = BorderStroke(1.dp, GlassPrimary.copy(alpha = 0.25f)),
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clickable(onClick = onOpenVoiceAi)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    Icons.Rounded.AutoAwesome,
-                                    contentDescription = "AI 助手",
-                                    modifier = Modifier.size(17.dp),
-                                    tint = GlassPrimary
-                                )
-                            }
                         }
                     }
 
@@ -353,74 +352,13 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
             )
         }
 
-        // Frosted Harvest Estate Gateway Banner ("前往农场")
+        // Frosted Harvest Estate Gateway Banner ("前往农场") — preserved untouched
         if (farmEnabled && farmState != null) {
             item {
                 FarmEntryBanner(
                     farmState = farmState,
                     onOpenFarm = onOpenFarm
                 )
-            }
-        }
-
-        // Clean Dual Action Strip: Offline Screenshot OCR + Manual Quick Record
-        // (In-app draggable AI Floating Orb handles Bookkeeping & Steward modes from any tab!)
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = GlassCardBg,
-                    border = BorderStroke(1.dp, GlassCardBorder),
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { imagePicker.launch("image/*") }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Icon(Icons.Rounded.DocumentScanner, contentDescription = null, tint = GlassPrimary, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "识图记账",
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp,
-                            color = InkPrimary,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = GlassPrimary,
-                    shadowElevation = 4.dp,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable(onClick = onOpenQuickAdd)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = "快速记一笔",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            color = Color.White,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
             }
         }
 
