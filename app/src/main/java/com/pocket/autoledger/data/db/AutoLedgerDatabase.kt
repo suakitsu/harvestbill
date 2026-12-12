@@ -34,9 +34,10 @@ import kotlinx.coroutines.sync.withLock
         FarmPlotEntity::class,
         FarmInventoryEntity::class,
         FarmRewardLedgerEntity::class,
-        FarmSavingRecordEntity::class
+        FarmSavingRecordEntity::class,
+        ScheduledBillEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AutoLedgerDatabase : RoomDatabase() {
@@ -50,6 +51,7 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
     abstract fun farmInventoryDao(): FarmInventoryDao
     abstract fun farmRewardLedgerDao(): FarmRewardLedgerDao
     abstract fun farmSavingRecordDao(): FarmSavingRecordDao
+    abstract fun scheduledBillDao(): ScheduledBillDao
 
     companion object {
         private fun ensureTransactionsIsPinned(db: SupportSQLiteDatabase) {
@@ -193,6 +195,52 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
             )
         }
 
+        private fun ensureScheduledBillsTable(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `scheduled_bills` (
+                    `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                    `title` TEXT NOT NULL,
+                    `amountCents` INTEGER NOT NULL,
+                    `type` TEXT NOT NULL,
+                    `categoryId` INTEGER NOT NULL,
+                    `categoryName` TEXT NOT NULL,
+                    `paymentChannel` TEXT NOT NULL,
+                    `note` TEXT NOT NULL,
+                    `frequency` TEXT NOT NULL,
+                    `weekdaysMask` INTEGER NOT NULL,
+                    `dayOfMonth` INTEGER NOT NULL,
+                    `hour` INTEGER NOT NULL,
+                    `minute` INTEGER NOT NULL,
+                    `enabled` INTEGER NOT NULL,
+                    `nextTriggerDate` TEXT NOT NULL,
+                    `lastExecutedDate` TEXT NOT NULL,
+                    `createdAt` INTEGER NOT NULL,
+                    `updatedAt` INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            val cols = mutableSetOf<String>()
+            db.query("PRAGMA table_info(scheduled_bills)").use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIdx >= 0) cols += cursor.getString(nameIdx)
+                }
+            }
+            if ("frequency" !in cols) {
+                db.execSQL("ALTER TABLE scheduled_bills ADD COLUMN frequency TEXT NOT NULL DEFAULT 'DAILY'")
+            }
+            if ("weekdaysMask" !in cols) {
+                db.execSQL("ALTER TABLE scheduled_bills ADD COLUMN weekdaysMask INTEGER NOT NULL DEFAULT 1")
+            }
+            if ("dayOfMonth" !in cols) {
+                db.execSQL("ALTER TABLE scheduled_bills ADD COLUMN dayOfMonth INTEGER NOT NULL DEFAULT 1")
+            }
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_scheduled_bills_enabled_hour_minute` ON `scheduled_bills` (`enabled`, `hour`, `minute`)"
+            )
+        }
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 ensureTransactionsIsPinned(db)
@@ -220,6 +268,15 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                ensureTransactionsIsPinned(db)
+                ensureAiChatTables(db)
+                ensureFarmTables(db)
+                ensureScheduledBillsTable(db)
+            }
+        }
+
         @Volatile
         private var INSTANCE: AutoLedgerDatabase? = null
         private val seedMutex = Mutex()
@@ -233,7 +290,7 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                     AutoLedgerDatabase::class.java,
                     "auto_ledger.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { INSTANCE = it }
             }

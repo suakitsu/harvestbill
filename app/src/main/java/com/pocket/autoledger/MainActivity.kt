@@ -145,6 +145,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshPermissions()
+        viewModel.syncScheduledBills()
         farmViewModel.refreshBudgets()
     }
 

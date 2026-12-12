@@ -196,4 +196,83 @@ object NotificationHelper {
             NotificationManagerCompat.from(context).notify("overlay_pending", 2099, notif)
         }
     }
+
+    fun showScheduledRecordedNotification(
+        context: Context,
+        txId: Long,
+        amountCents: Long,
+        type: TransactionType,
+        categoryName: String,
+        merchant: String,
+        channel: PaymentChannel,
+        scheduleLabel: String
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("open_tx_id", txId)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            (3000 + (txId % 1000)).toInt(),
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val amountStr = MoneyFormat.centsToDisplay(amountCents, type)
+        val notif = NotificationCompat.Builder(context, CHANNEL_AUTO_RECORD)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("定时记账已完成 $amountStr · $categoryName")
+            .setContentText("${channel.shortLabel} | $merchant（$scheduleLabel 自动入账）")
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify("scheduled_$txId", 3001, notif)
+        }
+    }
+
+    fun showScheduledSummaryNotification(
+        context: Context,
+        count: Int,
+        latestTxId: Long,
+        sampleTitle: String
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra("open_tx_id", latestTxId)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            3099,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(context, CHANNEL_AUTO_RECORD)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("已完成 $count 笔定时记账")
+            .setContentText("包含「$sampleTitle」等每日定时账单，点击查看明细")
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify("scheduled_summary", 3099, notif)
+        }
+    }
 }

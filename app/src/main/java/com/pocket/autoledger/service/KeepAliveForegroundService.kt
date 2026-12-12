@@ -78,19 +78,27 @@ class KeepAliveForegroundService : Service() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent?.action ?: return
+        val supported = action == Intent.ACTION_BOOT_COMPLETED ||
+            action == Intent.ACTION_TIME_CHANGED ||
+            action == Intent.ACTION_TIMEZONE_CHANGED ||
+            action == Intent.ACTION_MY_PACKAGE_REPLACED
+        if (!supported) return
         val app = context.applicationContext as? AutoLedgerApp ?: return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val settings = app.settingsStore.current()
-                if (settings.keepAliveNotification && settings.autoLedgerEnabled) {
-                    KeepAliveForegroundService.syncState(app, true)
+                if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                    val settings = app.settingsStore.current()
+                    if (settings.keepAliveNotification && settings.autoLedgerEnabled) {
+                        KeepAliveForegroundService.syncState(app, true)
+                    }
                 }
+                ScheduledBillScheduler.runDueAndReschedule(app)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                android.util.Log.w("BootReceiver", "恢复守护服务失败：${e.javaClass.simpleName}")
+                android.util.Log.w("BootReceiver", "恢复守护或定时记账失败：${e.javaClass.simpleName}")
             } finally {
                 pending.finish()
             }

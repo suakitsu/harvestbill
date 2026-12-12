@@ -15,6 +15,7 @@ import com.pocket.autoledger.data.db.CaptureLogEntity
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.CategoryTotal
 import com.pocket.autoledger.data.db.MerchantRuleEntity
+import com.pocket.autoledger.data.db.ScheduledBillEntity
 import com.pocket.autoledger.data.db.TransactionEntity
 import com.pocket.autoledger.data.model.CaptureSource
 import com.pocket.autoledger.data.model.CaptureStatus
@@ -22,6 +23,7 @@ import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.RuleMatchMode
 import com.pocket.autoledger.data.model.RuleSource
+import com.pocket.autoledger.data.model.ScheduleFrequency
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.data.prefs.AppSettings
 import com.pocket.autoledger.export.ExportFormat
@@ -32,6 +34,8 @@ import com.pocket.autoledger.parser.NaturalLanguageBillParser
 import com.pocket.autoledger.parser.RuleEngineStatus
 import com.pocket.autoledger.service.AutoLedgerAccessibilityService
 import com.pocket.autoledger.service.KeepAliveForegroundService
+import com.pocket.autoledger.service.ScheduledBillPlanner
+import com.pocket.autoledger.service.ScheduledBillScheduler
 import com.pocket.autoledger.util.HyperOsHelper
 import com.pocket.autoledger.util.PermissionHealth
 import kotlinx.coroutines.CancellationException
@@ -141,6 +145,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _permissionHealth = MutableStateFlow(HyperOsHelper.inspectHealth(application))
     val permissionHealth: StateFlow<PermissionHealth> = _permissionHealth.asStateFlow()
 
+    private val _canScheduleExactAlarms = MutableStateFlow(ScheduledBillScheduler.canScheduleExactAlarms(application))
+    val canScheduleExactAlarms: StateFlow<Boolean> = _canScheduleExactAlarms.asStateFlow()
+
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
@@ -186,6 +193,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val captureLogs: StateFlow<List<CaptureLogEntity>> = repository.observeCaptureLogs()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val scheduledBills: StateFlow<List<ScheduledBillEntity>> = repository.observeScheduledBills()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val ruleEngineStatus: StateFlow<RuleEngineStatus> = DynamicRuleEngine.status
@@ -283,6 +293,82 @@ private fun launchChecked(
     fun refreshPermissions() {
         viewModelScope.launch(Dispatchers.IO) {
             _permissionHealth.value = HyperOsHelper.inspectHealth(app)
+            _canScheduleExactAlarms.value = ScheduledBillScheduler.canScheduleExactAlarms(app)
+        }
+    }
+
+    fun syncScheduledBills() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { ScheduledBillScheduler.runDueAndReschedule(app) }
+            _canScheduleExactAlarms.value = ScheduledBillScheduler.canScheduleExactAlarms(app)
+        }
+    }
+
+    fun saveScheduledBill(
+        existingId: Long?,
+        title: String,
+        amountCents: Long,
+        type: TransactionType,
+        category: CategoryEntity,
+        channel: PaymentChannel,
+        note: String,
+        frequency: ScheduleFrequency,
+        weekdaysMask: Int,
+        dayOfMonth: Int,
+        hour: Int,
+        minute: Int,
+        enabled: Boolean
+    ) {
+        launchChecked(Dispatchers.IO) {
+            val saved = repository.saveScheduledBill(
+                existingId = existingId,
+                title = title,
+                amountCents = amountCents,
+                type = type,
+                category = category,
+                channel = channel,
+                note = note,
+                frequency = frequency,
+                weekdaysMask = weekdaysMask,
+                dayOfMonth = dayOfMonth,
+                hour = hour,
+                minute = minute,
+                enabled = enabled
+            )
+            ScheduledBillScheduler.rescheduleOnly(app)
+            _canScheduleExactAlarms.value = ScheduledBillScheduler.canScheduleExactAlarms(app)
+            val nextDesc = ScheduledBillPlanner.describeNextRun(saved)
+            postToast(if (saved.enabled) "已保存定时记账，下次执行：$nextDesc" else "已保存定时记账（当前已暂停）")
+        }
+    }
+
+    fun toggleScheduledBill(item: ScheduledBillEntity, enabled: Boolean) {
+        launchChecked(Dispatchers.IO) {
+            val updated = repository.setScheduledBillEnabled(item.id, enabled) ?: return@launchChecked
+            ScheduledBillScheduler.rescheduleOnly(app)
+            val nextDesc = ScheduledBillPlanner.describeNextRun(updated)
+            postToast(if (updated.enabled) "已启用「${updated.title}」，下次：$nextDesc" else "已暂停「${updated.title}」")
+        }
+    }
+
+    fun deleteScheduledBill(item: ScheduledBillEntity) {
+        launchChecked(Dispatchers.IO) {
+            repository.deleteScheduledBill(item)
+            ScheduledBillScheduler.rescheduleOnly(app)
+            postToast("已删除定时记账「${item.title}」")
+        }
+    }
+
+    fun triggerScheduledBillNow(item: ScheduledBillEntity) {
+        launchChecked(Dispatchers.IO) {
+            val result = repository.executeScheduledBillNow(item.id)
+            if (result != null) {
+                ScheduledBillScheduler.rescheduleOnly(app)
+                val nextDesc = ScheduledBillPlanner.describeNextRun(result.task)
+                postToast("已立即入账「${result.task.title}」${MoneyFormat.centsToDisplay(result.transaction.amountCents, TransactionType.fromName(result.transaction.type))}，下次：$nextDesc")
+            } else {
+                postToast("该定时任务不存在")
+            }
         }
     }
 
@@ -657,6 +743,7 @@ private fun launchChecked(
         launchChecked(Dispatchers.IO) {
             runCatching { repository.importBackupJson(json) }
                 .onSuccess { (txCount, ruleCount) ->
+                    runCatching { ScheduledBillScheduler.rescheduleOnly(app) }
                     postToast("恢复成功：导入 $txCount 条账单、$ruleCount 条自定义规则")
                 }
                 .onFailure {

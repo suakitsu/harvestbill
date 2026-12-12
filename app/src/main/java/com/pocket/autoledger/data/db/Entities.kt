@@ -72,3 +72,28 @@ data class CaptureLogEntity(
     val summary: String,
     val rawText: String
 )
+
+@Entity(
+    tableName = "scheduled_bills",
+    indices = [Index(value = ["enabled", "hour", "minute"])]
+)
+data class ScheduledBillEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val title: String,
+    val amountCents: Long,
+    val type: String,               // TransactionType.name
+    val categoryId: Long,
+    val categoryName: String,
+    val paymentChannel: String,     // PaymentChannel.name
+    val note: String = "",
+    val frequency: String = "DAILY", // ScheduleFrequency.name: DAILY / WEEKLY / MONTHLY
+    val weekdaysMask: Int = 1,       // Bitmask for WEEKLY: bit 0=Mon .. bit 6=Sun
+    val dayOfMonth: Int = 1,         // 1..31 for MONTHLY (clamped to month length on short months)
+    val hour: Int,                   // 0..23
+    val minute: Int,                 // 0..59
+    val enabled: Boolean = true,
+    val nextTriggerDate: String,     // yyyy-MM-dd
+    val lastExecutedDate: String = "", // yyyy-MM-dd
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)

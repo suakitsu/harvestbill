@@ -41,11 +41,23 @@ enum class CaptureSource(val label: String) {
     NOTIFICATION("通知栏识别"),
     OCR("离线OCR识图"),
     VOICE("语音记账"),
-    AI_CHAT("AI对话记账");
+    AI_CHAT("AI对话记账"),
+    SCHEDULED("定时记账");
 
     companion object {
         fun fromName(name: String): CaptureSource =
             entries.firstOrNull { it.name == name } ?: MANUAL
+    }
+}
+
+enum class ScheduleFrequency(val label: String) {
+    DAILY("每天"),
+    WEEKLY("每周"),
+    MONTHLY("每月");
+
+    companion object {
+        fun fromName(name: String): ScheduleFrequency =
+            entries.firstOrNull { it.name == name } ?: DAILY
     }
 }
 

@@ -180,6 +180,9 @@ interface TransactionDao {
     @Query("UPDATE transactions SET isPinned = :pinned WHERE id = :id")
     suspend fun setPinned(id: Long, pinned: Boolean)
 
+    @Query("SELECT EXISTS(SELECT 1 FROM transactions WHERE fingerprint = :fingerprint)")
+    suspend fun existsByFingerprint(fingerprint: String): Boolean
+
     @Delete
     suspend fun delete(transaction: TransactionEntity)
 }
@@ -248,4 +251,28 @@ interface CaptureLogDao {
         """
     )
     suspend fun trimOld()
+}
+
+@Dao
+interface ScheduledBillDao {
+    @Query("SELECT * FROM scheduled_bills ORDER BY enabled DESC, hour ASC, minute ASC, id ASC")
+    fun observeAll(): Flow<List<ScheduledBillEntity>>
+
+    @Query("SELECT * FROM scheduled_bills ORDER BY hour ASC, minute ASC, id ASC")
+    suspend fun getAll(): List<ScheduledBillEntity>
+
+    @Query("SELECT * FROM scheduled_bills WHERE enabled = 1 ORDER BY hour ASC, minute ASC, id ASC")
+    suspend fun getEnabled(): List<ScheduledBillEntity>
+
+    @Query("SELECT * FROM scheduled_bills WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): ScheduledBillEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insert(item: ScheduledBillEntity): Long
+
+    @Update
+    suspend fun update(item: ScheduledBillEntity)
+
+    @Delete
+    suspend fun delete(item: ScheduledBillEntity)
 }

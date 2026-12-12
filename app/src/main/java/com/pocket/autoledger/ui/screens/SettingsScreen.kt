@@ -87,13 +87,21 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pocket.autoledger.classifier.AiCategoryClient
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.MerchantRuleEntity
+import com.pocket.autoledger.data.db.ScheduledBillEntity
+import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.RecordMode
 import com.pocket.autoledger.data.model.RuleMatchMode
 import com.pocket.autoledger.data.model.RuleSource
+import com.pocket.autoledger.data.model.ScheduleFrequency
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.service.ScheduledBillPlanner
+import com.pocket.autoledger.service.ScheduledBillScheduler
 import com.pocket.autoledger.ui.MainViewModel
+import com.pocket.autoledger.ui.components.DEFAULT_SCHEDULED_PRESETS
 import com.pocket.autoledger.ui.components.GlassBrandLogo
+import com.pocket.autoledger.ui.components.ScheduledBillEditorSheet
+import com.pocket.autoledger.ui.components.ScheduledBillPreset
 import com.pocket.autoledger.ui.theme.ExpenseRed
 import com.pocket.autoledger.ui.theme.GlassCanvasBg
 import com.pocket.autoledger.ui.theme.GlassCardBg
@@ -104,6 +112,7 @@ import com.pocket.autoledger.ui.theme.GlassStrokeSoft
 import com.pocket.autoledger.ui.theme.IncomeGreen
 import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
+import com.pocket.autoledger.ui.theme.TransferSlate
 import com.pocket.autoledger.util.HyperOsHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -136,6 +145,8 @@ fun SettingsScreen(viewModel: MainViewModel) {
     val ruleUpdating by viewModel.ruleUpdating.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val rules by viewModel.rules.collectAsStateWithLifecycle()
+    val scheduledBills by viewModel.scheduledBills.collectAsStateWithLifecycle()
+    val canScheduleExactAlarms by viewModel.canScheduleExactAlarms.collectAsStateWithLifecycle()
     val fetchedModels by viewModel.fetchedModels.collectAsStateWithLifecycle()
     val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
 
@@ -155,12 +166,16 @@ fun SettingsScreen(viewModel: MainViewModel) {
     var permsExpanded by remember { mutableStateOf(true) }
     var hyperOsExpanded by remember(missingMust > 0) { mutableStateOf(missingMust > 0) }
     // Secondary setting groups default collapsed with live status summary subtitles
+    var scheduledExpanded by remember { mutableStateOf(false) }
     var captureExpanded by remember { mutableStateOf(false) }
     var aiExpanded by remember { mutableStateOf(false) }
     var rulesExpanded by remember { mutableStateOf(false) }
     var backupExpanded by remember { mutableStateOf(false) }
     var advancedExpanded by remember { mutableStateOf(false) }
 
+    var showScheduledEditor by remember { mutableStateOf(false) }
+    var editingScheduledBill by remember { mutableStateOf<ScheduledBillEntity?>(null) }
+    var pendingScheduledPreset by remember { mutableStateOf<ScheduledBillPreset?>(null) }
     var showModelPickerDialog by remember { mutableStateOf(false) }
     var showAddCategoryDialog by remember { mutableStateOf(false) }
     var showAddRuleDialog by remember { mutableStateOf(false) }
@@ -228,6 +243,28 @@ fun SettingsScreen(viewModel: MainViewModel) {
     }
 
     val userLearnedCount = remember(rules) { rules.count { it.source != RuleSource.BUILTIN.name } }
+
+    val enabledScheduledCount = remember(scheduledBills) { scheduledBills.count { it.enabled } }
+    val scheduledSummary = remember(scheduledBills) {
+        if (scheduledBills.isEmpty()) {
+            "未设置 · 支持每天 / 每周 / 每月自动记账（可设多项）"
+        } else {
+            val active = scheduledBills.filter { it.enabled }
+            if (active.isEmpty()) {
+                "共 ${scheduledBills.size} 项定时任务（全部已暂停）"
+            } else {
+                val dailyCount = active.count { ScheduleFrequency.fromName(it.frequency) == ScheduleFrequency.DAILY }
+                val weeklyCount = active.count { ScheduleFrequency.fromName(it.frequency) == ScheduleFrequency.WEEKLY }
+                val monthlyCount = active.count { ScheduleFrequency.fromName(it.frequency) == ScheduleFrequency.MONTHLY }
+                val parts = buildList {
+                    if (dailyCount > 0) add("每天 $dailyCount")
+                    if (weeklyCount > 0) add("每周 $weeklyCount")
+                    if (monthlyCount > 0) add("每月 $monthlyCount")
+                }.joinToString(" · ")
+                "运行中 ${active.size}/${scheduledBills.size} 项 · $parts"
+            }
+        }
+    }
 
     val captureSummary = remember(settings) {
         val modeLabel = if (settings.recordMode == RecordMode.FLOATING_CONFIRM) {
@@ -448,6 +485,124 @@ fun SettingsScreen(viewModel: MainViewModel) {
                             onClick = {}
                         )
                     }
+                }
+            }
+        }
+
+        // 2.5. Collapsible Group: Scheduled Bookkeeping (Daily / Weekly / Monthly, Multiple Tasks)
+        item {
+            CollapsibleSettingsCard(
+                title = "定时记账",
+                badgeText = if (enabledScheduledCount > 0) "${enabledScheduledCount} 项运行中" else null,
+                badgeUrgent = false,
+                summary = scheduledSummary,
+                expanded = scheduledExpanded,
+                onToggle = { scheduledExpanded = !scheduledExpanded }
+            ) {
+                Text(
+                    text = "支持按每天、每周（可多选星期）或每月（1-31日）同时设置多个定时入账或扣款，如小荷包定投、工作日通勤、每月房租与工资。到点自动入账，同日防重，重启或关机错过自动补录。",
+                    fontSize = 11.5.sp,
+                    color = InkSecondary,
+                    lineHeight = 17.sp
+                )
+
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                    enabledScheduledCount > 0 &&
+                    !canScheduleExactAlarms
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = WarnCardBg,
+                        border = BorderStroke(0.8.dp, Color(0xFFFDE68A)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "建议开启「闹钟和提醒」精准权限",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = WarnAmberInk
+                                )
+                                Text(
+                                    "未开启时系统可能延迟数分钟执行；开启后可准点入账。",
+                                    fontSize = 11.sp,
+                                    color = InkSecondary
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            TextButton(
+                                onClick = { ScheduledBillScheduler.openExactAlarmSettings(context) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("去开启", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = WarnAmberInk)
+                            }
+                        }
+                    }
+                }
+
+                if (scheduledBills.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = GlassCanvasBg,
+                        border = BorderStroke(0.8.dp, GlassStrokeSoft),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("快捷模板一键创建", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkPrimary)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                DEFAULT_SCHEDULED_PRESETS.forEach { preset ->
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            editingScheduledBill = null
+                                            pendingScheduledPreset = preset
+                                            showScheduledEditor = true
+                                        },
+                                        label = { Text("+ ${preset.label}", fontSize = 12.sp) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        scheduledBills.forEach { item ->
+                            ScheduledBillItemRow(
+                                item = item,
+                                onEdit = {
+                                    editingScheduledBill = item
+                                    pendingScheduledPreset = null
+                                    showScheduledEditor = true
+                                },
+                                onToggle = { checked -> viewModel.toggleScheduledBill(item, checked) }
+                            )
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        editingScheduledBill = null
+                        pendingScheduledPreset = null
+                        showScheduledEditor = true
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("新增定时记账", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -905,6 +1060,51 @@ fun SettingsScreen(viewModel: MainViewModel) {
     }
 
     // All preserved dialogs
+    if (showScheduledEditor) {
+        ScheduledBillEditorSheet(
+            initialItem = editingScheduledBill,
+            initialPreset = pendingScheduledPreset,
+            categories = categories,
+            onDismiss = {
+                showScheduledEditor = false
+                editingScheduledBill = null
+                pendingScheduledPreset = null
+            },
+            onSave = { existingId, title, amountCents, type, cat, channel, note, frequency, weekdaysMask, dayOfMonth, hour, minute, enabled ->
+                viewModel.saveScheduledBill(
+                    existingId = existingId,
+                    title = title,
+                    amountCents = amountCents,
+                    type = type,
+                    category = cat,
+                    channel = channel,
+                    note = note,
+                    frequency = frequency,
+                    weekdaysMask = weekdaysMask,
+                    dayOfMonth = dayOfMonth,
+                    hour = hour,
+                    minute = minute,
+                    enabled = enabled
+                )
+                showScheduledEditor = false
+                editingScheduledBill = null
+                pendingScheduledPreset = null
+            },
+            onRunNow = { item ->
+                viewModel.triggerScheduledBillNow(item)
+                showScheduledEditor = false
+                editingScheduledBill = null
+                pendingScheduledPreset = null
+            },
+            onDelete = { item ->
+                viewModel.deleteScheduledBill(item)
+                showScheduledEditor = false
+                editingScheduledBill = null
+                pendingScheduledPreset = null
+            }
+        )
+    }
+
     if (showModelPickerDialog) {
         val effectiveUrl = if (!useCustomProvider) AiCategoryClient.DEEPSEEK_BASE_URL else baseUrl
         ModelPickerDialog(
@@ -1374,4 +1574,106 @@ private fun RulesListDialog(
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
     )
+}
+
+@Composable
+private fun ScheduledBillItemRow(
+    item: ScheduledBillEntity,
+    onEdit: () -> Unit,
+    onToggle: (Boolean) -> Unit
+) {
+    val txType = TransactionType.fromName(item.type)
+    val channel = PaymentChannel.fromName(item.paymentChannel)
+    val freq = ScheduleFrequency.fromName(item.frequency)
+    val cycleBadge = ScheduledBillPlanner.formatCycleBadge(freq, item.weekdaysMask, item.dayOfMonth)
+    val timeText = ScheduledBillPlanner.formatTime(item.hour, item.minute)
+    val nextDesc = ScheduledBillPlanner.describeNextRun(item)
+    val amountText = MoneyFormat.centsToDisplay(item.amountCents, txType)
+    val amountColor = when {
+        !item.enabled -> InkSecondary
+        txType == TransactionType.EXPENSE -> ExpenseRed
+        txType == TransactionType.INCOME -> IncomeGreen
+        else -> TransferSlate
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (item.enabled) GlassCanvasBg else Color(0xFFF1F5F9),
+        border = BorderStroke(0.9.dp, if (item.enabled) GlassStrokeSoft else Color(0xFFE2E8F0)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onEdit)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = RoundedCornerShape(11.dp),
+                color = if (item.enabled) GlassPrimarySoft else Color(0xFFE2E8F0)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = cycleBadge,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (item.enabled) GlassPrimary else InkSecondary,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = timeText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (item.enabled) GlassPrimary else InkSecondary
+                    )
+                }
+            }
+
+            Spacer(Modifier.width(10.dp))
+
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = item.title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (item.enabled) InkPrimary else InkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${item.categoryName} · ${channel.shortLabel} · $amountText",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = amountColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = buildString {
+                        append("下次：$nextDesc")
+                        if (item.lastExecutedDate.isNotBlank()) {
+                            append(" · 上次：${item.lastExecutedDate}")
+                        }
+                    },
+                    fontSize = 11.sp,
+                    color = InkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(Modifier.width(6.dp))
+
+            Switch(
+                checked = item.enabled,
+                onCheckedChange = onToggle
+            )
+        }
+    }
 }

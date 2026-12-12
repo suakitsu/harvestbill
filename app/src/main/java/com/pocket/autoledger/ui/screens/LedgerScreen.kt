@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -1172,6 +1173,7 @@ private fun TransactionRowCard(
     val txType = TransactionType.fromName(tx.type)
     val channel = PaymentChannel.fromName(tx.paymentChannel)
     val isOcr = tx.captureSource == CaptureSource.OCR.name
+    val isScheduled = tx.captureSource == CaptureSource.SCHEDULED.name
     val isAuto = tx.captureSource != CaptureSource.MANUAL.name
     val iconColor = Color(category?.colorHex ?: 0xFF2563EB)
 
@@ -1232,8 +1234,12 @@ private fun TransactionRowCard(
                     if (isAuto) {
                         Spacer(Modifier.width(5.dp))
                         Icon(
-                            if (isOcr) Icons.Rounded.DocumentScanner else Icons.Rounded.AutoAwesome,
-                            contentDescription = "自动记账",
+                            when {
+                                isScheduled -> Icons.Rounded.Schedule
+                                isOcr -> Icons.Rounded.DocumentScanner
+                                else -> Icons.Rounded.AutoAwesome
+                            },
+                            contentDescription = if (isScheduled) "定时记账" else "自动记账",
                             tint = GlassPrimary,
                             modifier = Modifier.size(13.dp)
                         )

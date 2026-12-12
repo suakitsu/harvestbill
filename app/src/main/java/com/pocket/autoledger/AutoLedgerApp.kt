@@ -12,6 +12,7 @@ import com.pocket.autoledger.overlay.DebugDumpOverlayManager
 import com.pocket.autoledger.parser.DynamicRuleEngine
 import com.pocket.autoledger.service.BillCaptureCoordinator
 import com.pocket.autoledger.service.KeepAliveForegroundService
+import com.pocket.autoledger.service.ScheduledBillScheduler
 import com.pocket.autoledger.util.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +78,12 @@ class AutoLedgerApp : Application() {
                 settingsStore.current()
             } ?: return@launch
 
+            if (dbReady) {
+                startupStep("每日定时记账调度") {
+                    ScheduledBillScheduler.runDueAndReschedule(this@AutoLedgerApp)
+                    Unit
+                }
+            }
             if (dbReady && captureReady && channelsReady &&
                 settings.keepAliveNotification && settings.autoLedgerEnabled
             ) {
