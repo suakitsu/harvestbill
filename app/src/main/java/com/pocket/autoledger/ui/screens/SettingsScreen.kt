@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -68,6 +69,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -134,7 +136,11 @@ private val WarnAmberInk = Color(0xFFB45309)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SettingsScreen(viewModel: MainViewModel) {
+fun SettingsScreen(
+    viewModel: MainViewModel,
+    autoExpandScheduledSignal: Int = 0,
+    onScheduledNavigationConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -162,10 +168,9 @@ fun SettingsScreen(viewModel: MainViewModel) {
     val readyMust = (totalMust - missingMust).coerceIn(0, totalMust)
     val allMustReady = settings.autoLedgerEnabled && missingMust == 0
 
-    // Core permissions default open; HyperOS 4-step guide auto-expands only when missing required permissions
-    var permsExpanded by remember { mutableStateOf(true) }
+    // Core permissions auto-expand only when required permissions are missing; one-shot nav signal expands scheduled card
+    var permsExpanded by remember(missingMust > 0) { mutableStateOf(missingMust > 0) }
     var hyperOsExpanded by remember(missingMust > 0) { mutableStateOf(missingMust > 0) }
-    // Secondary setting groups default collapsed with live status summary subtitles
     var scheduledExpanded by remember { mutableStateOf(false) }
     var captureExpanded by remember { mutableStateOf(false) }
     var aiExpanded by remember { mutableStateOf(false) }
@@ -247,17 +252,19 @@ fun SettingsScreen(viewModel: MainViewModel) {
     val enabledScheduledCount = remember(scheduledBills) { scheduledBills.count { it.enabled } }
     val scheduledSummary = remember(scheduledBills) {
         if (scheduledBills.isEmpty()) {
-            "未设置 · 支持每天 / 每周 / 每月自动记账（可设多项）"
+            "未设置 · 支持每天 / 每隔几天 / 每周 / 每月（可设多项）"
         } else {
             val active = scheduledBills.filter { it.enabled }
             if (active.isEmpty()) {
                 "共 ${scheduledBills.size} 项定时任务（全部已暂停）"
             } else {
                 val dailyCount = active.count { ScheduleFrequency.fromName(it.frequency) == ScheduleFrequency.DAILY }
+                val intervalCount = active.count { ScheduleFrequency.fromName(it.frequency) == ScheduleFrequency.INTERVAL }
                 val weeklyCount = active.count { ScheduleFrequency.fromName(it.frequency) == ScheduleFrequency.WEEKLY }
                 val monthlyCount = active.count { ScheduleFrequency.fromName(it.frequency) == ScheduleFrequency.MONTHLY }
                 val parts = buildList {
                     if (dailyCount > 0) add("每天 $dailyCount")
+                    if (intervalCount > 0) add("每N天 $intervalCount")
                     if (weeklyCount > 0) add("每周 $weeklyCount")
                     if (monthlyCount > 0) add("每月 $monthlyCount")
                 }.joinToString(" · ")
@@ -293,7 +300,18 @@ fun SettingsScreen(viewModel: MainViewModel) {
         }
     }
 
+    val listState = rememberLazyListState()
+    LaunchedEffect(autoExpandScheduledSignal) {
+        if (autoExpandScheduledSignal > 0) {
+            permsExpanded = false
+            scheduledExpanded = true
+            listState.animateScrollToItem(2)
+            onScheduledNavigationConsumed()
+        }
+    }
+
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 122.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -500,7 +518,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 onToggle = { scheduledExpanded = !scheduledExpanded }
             ) {
                 Text(
-                    text = "支持按每天、每周（可多选星期）或每月（1-31日）同时设置多个定时入账或扣款，如小荷包定投、工作日通勤、每月房租与工资。到点自动入账，同日防重，重启或关机错过自动补录。",
+                    text = "支持按每天、每隔几天（2-365天）、每周（可多选星期）或每月（1-31日）同时设置多个定时入账或扣款。到点自动入账，同日防重，重启或关机错过自动补录。",
                     fontSize = 11.5.sp,
                     color = InkSecondary,
                     lineHeight = 17.sp
@@ -1070,7 +1088,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                 editingScheduledBill = null
                 pendingScheduledPreset = null
             },
-            onSave = { existingId, title, amountCents, type, cat, channel, note, frequency, weekdaysMask, dayOfMonth, hour, minute, enabled ->
+            onSave = { existingId, title, amountCents, type, cat, channel, note, frequency, weekdaysMask, dayOfMonth, intervalDays, hour, minute, enabled ->
                 viewModel.saveScheduledBill(
                     existingId = existingId,
                     title = title,
@@ -1082,6 +1100,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     frequency = frequency,
                     weekdaysMask = weekdaysMask,
                     dayOfMonth = dayOfMonth,
+                    intervalDays = intervalDays,
                     hour = hour,
                     minute = minute,
                     enabled = enabled
@@ -1584,8 +1603,7 @@ private fun ScheduledBillItemRow(
 ) {
     val txType = TransactionType.fromName(item.type)
     val channel = PaymentChannel.fromName(item.paymentChannel)
-    val freq = ScheduleFrequency.fromName(item.frequency)
-    val cycleBadge = ScheduledBillPlanner.formatCycleBadge(freq, item.weekdaysMask, item.dayOfMonth)
+    val cycleBadge = ScheduledBillPlanner.formatCycleBadge(item)
     val timeText = ScheduledBillPlanner.formatTime(item.hour, item.minute)
     val nextDesc = ScheduledBillPlanner.describeNextRun(item)
     val amountText = MoneyFormat.centsToDisplay(item.amountCents, txType)

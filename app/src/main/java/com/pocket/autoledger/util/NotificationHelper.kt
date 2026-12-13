@@ -215,12 +215,14 @@ object NotificationHelper {
         }
         ensureChannels(context)
         val openIntent = Intent(context, MainActivity::class.java).apply {
+            action = "com.pocket.autoledger.OPEN_SCHEDULED_TX"
+            data = android.net.Uri.parse("harvestbill://scheduled/transaction/$txId")
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("open_tx_id", txId)
         }
         val pi = PendingIntent.getActivity(
             context,
-            (3000 + (txId % 1000)).toInt(),
+            0,
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -253,6 +255,8 @@ object NotificationHelper {
         }
         ensureChannels(context)
         val openIntent = Intent(context, MainActivity::class.java).apply {
+            action = "com.pocket.autoledger.OPEN_SCHEDULED_SUMMARY"
+            data = android.net.Uri.parse("harvestbill://scheduled/summary")
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("open_tx_id", latestTxId)
         }
@@ -265,7 +269,7 @@ object NotificationHelper {
         val notif = NotificationCompat.Builder(context, CHANNEL_AUTO_RECORD)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("已完成 $count 笔定时记账")
-            .setContentText("包含「$sampleTitle」等每日定时账单，点击查看明细")
+            .setContentText("包含「$sampleTitle」等定时账单，点击查看明细")
             .setSilent(true)
             .setAutoCancel(true)
             .setContentIntent(pi)

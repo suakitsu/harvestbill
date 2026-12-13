@@ -36,6 +36,12 @@ data class ExecutedScheduledBill(
     val transaction: TransactionEntity
 )
 
+data class ScheduledExecutionReport(
+    val executed: List<ExecutedScheduledBill>,
+    val failedTaskIds: List<Long>,
+    val hasMoreDue: Boolean
+)
+
 interface LedgerChangeListener {
     suspend fun onTransactionInserted(transaction: TransactionEntity)
     suspend fun onTransactionUpdated(previous: TransactionEntity?, updated: TransactionEntity)
@@ -104,6 +110,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         frequency: ScheduleFrequency,
         weekdaysMask: Int,
         dayOfMonth: Int,
+        intervalDays: Int,
         hour: Int,
         minute: Int,
         enabled: Boolean,
@@ -115,6 +122,7 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         require(hour in 0..23 && minute in 0..59) { "定时时间无效" }
         val safeMask = ScheduledBillPlanner.sanitizeWeekdaysMask(weekdaysMask)
         val safeDay = ScheduledBillPlanner.sanitizeDayOfMonth(dayOfMonth)
+        val safeInterval = ScheduledBillPlanner.sanitizeIntervalDays(intervalDays)
         val nowMs = now.toInstant().toEpochMilli()
 
         return if (existingId == null || existingId == 0L) {
@@ -124,7 +132,8 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                 dayOfMonth = safeDay,
                 hour = hour,
                 minute = minute,
-                now = now
+                now = now,
+                intervalDays = safeInterval
             ).toString()
             val entity = ScheduledBillEntity(
                 title = cleanTitle,
@@ -137,6 +146,8 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                 frequency = frequency.name,
                 weekdaysMask = safeMask,
                 dayOfMonth = safeDay,
+                intervalDays = safeInterval,
+                anchorDate = if (frequency == ScheduleFrequency.INTERVAL) nextDate else "",
                 hour = hour,
                 minute = minute,
                 enabled = enabled,
@@ -148,46 +159,69 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
             val newId = scheduledBillDao.insert(entity)
             entity.copy(id = newId)
         } else {
-            val old = scheduledBillDao.getById(existingId)
-                ?: throw IllegalArgumentException("该定时任务已被删除")
-            val scheduleChanged = old.frequency != frequency.name ||
-                old.weekdaysMask != safeMask ||
-                old.dayOfMonth != safeDay ||
-                old.hour != hour ||
-                old.minute != minute
-            val nextDate = when {
-                !enabled -> old.nextTriggerDate
-                !old.enabled || scheduleChanged || old.nextTriggerDate.isBlank() ->
-                    ScheduledBillPlanner.computeInitialNextTriggerDate(
-                        frequency = frequency,
-                        weekdaysMask = safeMask,
-                        dayOfMonth = safeDay,
-                        hour = hour,
-                        minute = minute,
-                        now = now,
-                        lastExecutedDate = old.lastExecutedDate
-                    ).toString()
-                else -> old.nextTriggerDate
+            db.withTransaction {
+                val old = scheduledBillDao.getById(existingId)
+                    ?: throw IllegalArgumentException("该定时任务已被删除")
+                val scheduleChanged = ScheduledBillPlanner.isScheduleChanged(
+                    old = old,
+                    frequency = frequency,
+                    weekdaysMask = safeMask,
+                    dayOfMonth = safeDay,
+                    intervalDays = safeInterval,
+                    hour = hour,
+                    minute = minute
+                )
+                val isInterval = frequency == ScheduleFrequency.INTERVAL
+                val keptAnchor = if (isInterval && !scheduleChanged) {
+                    ScheduledBillPlanner.parseDateOrNull(old.anchorDate)
+                        ?: ScheduledBillPlanner.parseDateOrNull(old.nextTriggerDate)
+                } else {
+                    null
+                }
+                val parsedNext = ScheduledBillPlanner.parseDateOrNull(old.nextTriggerDate)
+                val nextDate = when {
+                    !enabled && !scheduleChanged -> old.nextTriggerDate
+                    !old.enabled || scheduleChanged || parsedNext == null ->
+                        ScheduledBillPlanner.computeInitialNextTriggerDate(
+                            frequency = frequency,
+                            weekdaysMask = safeMask,
+                            dayOfMonth = safeDay,
+                            hour = hour,
+                            minute = minute,
+                            now = now,
+                            lastExecutedDate = old.lastExecutedDate,
+                            intervalDays = safeInterval,
+                            anchorDate = keptAnchor
+                        ).toString()
+                    else -> old.nextTriggerDate
+                }
+                val newAnchor = when {
+                    !isInterval -> ""
+                    keptAnchor != null -> keptAnchor.toString()
+                    else -> nextDate
+                }
+                val updated = old.copy(
+                    title = cleanTitle,
+                    amountCents = amountCents,
+                    type = type.name,
+                    categoryId = category.id,
+                    categoryName = category.name,
+                    paymentChannel = channel.name,
+                    note = note.trim(),
+                    frequency = frequency.name,
+                    weekdaysMask = safeMask,
+                    dayOfMonth = safeDay,
+                    intervalDays = safeInterval,
+                    anchorDate = newAnchor,
+                    hour = hour,
+                    minute = minute,
+                    enabled = enabled,
+                    nextTriggerDate = nextDate,
+                    updatedAt = nowMs
+                )
+                scheduledBillDao.update(updated)
+                updated
             }
-            val updated = old.copy(
-                title = cleanTitle,
-                amountCents = amountCents,
-                type = type.name,
-                categoryId = category.id,
-                categoryName = category.name,
-                paymentChannel = channel.name,
-                note = note.trim(),
-                frequency = frequency.name,
-                weekdaysMask = safeMask,
-                dayOfMonth = safeDay,
-                hour = hour,
-                minute = minute,
-                enabled = enabled,
-                nextTriggerDate = nextDate,
-                updatedAt = nowMs
-            )
-            scheduledBillDao.update(updated)
-            updated
         }
     }
 
@@ -197,28 +231,34 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         now: ZonedDateTime = ZonedDateTime.now()
     ): ScheduledBillEntity? {
         ensureInitialized()
-        val old = scheduledBillDao.getById(id) ?: return null
-        val freq = ScheduleFrequency.fromName(old.frequency)
-        val nextDate = if (enabled && !old.enabled) {
-            ScheduledBillPlanner.computeInitialNextTriggerDate(
-                frequency = freq,
-                weekdaysMask = old.weekdaysMask,
-                dayOfMonth = old.dayOfMonth,
-                hour = old.hour,
-                minute = old.minute,
-                now = now,
-                lastExecutedDate = old.lastExecutedDate
-            ).toString()
-        } else {
-            old.nextTriggerDate
+        return db.withTransaction {
+            val old = scheduledBillDao.getById(id) ?: return@withTransaction null
+            val rule = ScheduledBillPlanner.ruleOfOrNull(old) ?: ScheduledBillPlanner.ruleOf(old)
+            val nextDate = if (enabled && !old.enabled) {
+                ScheduledBillPlanner.computeInitialNextTriggerDate(
+                    rule = rule,
+                    hour = old.hour,
+                    minute = old.minute,
+                    now = now,
+                    lastExecutedDate = old.lastExecutedDate
+                ).toString()
+            } else {
+                old.nextTriggerDate
+            }
+            val anchor = if (rule.frequency == ScheduleFrequency.INTERVAL) {
+                rule.anchorDate?.toString() ?: nextDate
+            } else {
+                old.anchorDate
+            }
+            val updated = old.copy(
+                enabled = enabled,
+                nextTriggerDate = nextDate,
+                anchorDate = anchor,
+                updatedAt = now.toInstant().toEpochMilli()
+            )
+            scheduledBillDao.update(updated)
+            updated
         }
-        val updated = old.copy(
-            enabled = enabled,
-            nextTriggerDate = nextDate,
-            updatedAt = now.toInstant().toEpochMilli()
-        )
-        scheduledBillDao.update(updated)
-        return updated
     }
 
     suspend fun deleteScheduledBill(item: ScheduledBillEntity) {
@@ -245,7 +285,6 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         val nowMs = now.toInstant().toEpochMilli()
         val executed = db.withTransaction {
             val latest = scheduledBillDao.getById(id) ?: return@withTransaction null
-            val freq = ScheduleFrequency.fromName(latest.frequency)
             val (catId, catName) = resolveScheduledCategory(latest)
             val scheduleLabel = ScheduledBillPlanner.formatScheduleLabel(latest)
             val defaultFp = ScheduledBillPlanner.fingerprint(latest.id, today)
@@ -270,105 +309,186 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
             )
             validateTransaction(tx)
             val insertedId = transactionDao.insert(tx)
-            val nextAfterToday = ScheduledBillPlanner.nextMatchingDateAfter(
-                freq, latest.weekdaysMask, latest.dayOfMonth, today
-            ).toString()
-            val updatedTask = latest.copy(
-                lastExecutedDate = if (latest.lastExecutedDate < todayStr) todayStr else latest.lastExecutedDate,
-                nextTriggerDate = if (latest.nextTriggerDate <= todayStr) nextAfterToday else latest.nextTriggerDate,
-                updatedAt = nowMs
-            )
+            val parsedNext = ScheduledBillPlanner.parseDateOrNull(latest.nextTriggerDate)
+            val parsedLast = ScheduledBillPlanner.parseDateOrNull(latest.lastExecutedDate)
+                ?.takeIf { !it.isAfter(today) }
+            val hasHistoricalBacklog = parsedNext != null && parsedNext.isBefore(today)
+            val updatedTask = if (hasHistoricalBacklog) {
+                // Preserve auto catch-up cursor when older missed dates still exist;
+                // today's default fingerprint prevents duplicating today when catch-up reaches it.
+                latest.copy(updatedAt = nowMs)
+            } else {
+                val nextAfterToday = ScheduledBillPlanner.nextMatchingDateAfter(latest, today).toString()
+                val newLast = if (parsedLast == null || parsedLast.isBefore(today)) todayStr else parsedLast.toString()
+                val newNext = if (parsedNext == null || !parsedNext.isAfter(today)) nextAfterToday else parsedNext.toString()
+                latest.copy(
+                    lastExecutedDate = newLast,
+                    nextTriggerDate = newNext,
+                    updatedAt = nowMs
+                )
+            }
             scheduledBillDao.update(updatedTask)
             ExecutedScheduledBill(updatedTask, tx.copy(id = insertedId))
         } ?: return null
 
         notifyListener { it.onTransactionInserted(executed.transaction) }
-        logCapture(
-            source = CaptureSource.SCHEDULED.name,
-            packageName = "scheduled_bill",
-            status = CaptureStatus.RECORDED,
-            summary = "手动触发定时任务「${executed.task.title}」¥${MoneyFormat.centsToYuanString(executed.transaction.amountCents)}",
-            rawText = "taskId=${executed.task.id}, date=$todayStr, manual=true"
-        )
+        runCatching {
+            logCapture(
+                source = CaptureSource.SCHEDULED.name,
+                packageName = "scheduled_bill",
+                status = CaptureStatus.RECORDED,
+                summary = "手动触发定时任务「${executed.task.title}」¥${MoneyFormat.centsToYuanString(executed.transaction.amountCents)}",
+                rawText = "taskId=${executed.task.id}, date=$todayStr, manual=true"
+            )
+        }
         return executed
     }
 
+    private sealed class DueStepOutcome {
+        data object Done : DueStepOutcome()
+        data object CursorAdvancedOnly : DueStepOutcome()
+        data class Inserted(val item: ExecutedScheduledBill, val dateStr: String) : DueStepOutcome()
+    }
+
     suspend fun executeDueScheduledBills(
-        now: ZonedDateTime = ZonedDateTime.now()
-    ): List<ExecutedScheduledBill> {
+        now: ZonedDateTime = ZonedDateTime.now(),
+        maxTotalExecutions: Int = 60
+    ): ScheduledExecutionReport {
         ensureInitialized()
         val enabledTasks = scheduledBillDao.getEnabled()
-        if (enabledTasks.isEmpty()) return emptyList()
+        if (enabledTasks.isEmpty()) {
+            return ScheduledExecutionReport(emptyList(), emptyList(), hasMoreDue = false)
+        }
         val nowMs = now.toInstant().toEpochMilli()
+        val today = now.toLocalDate()
         val executedList = mutableListOf<ExecutedScheduledBill>()
+        val failedTaskIds = mutableListOf<Long>()
+        val globalCap = maxTotalExecutions.coerceAtLeast(1)
+        var processedSteps = 0
+        var hasMoreDue = false
 
         for (task in enabledTasks) {
-            val dueDates = ScheduledBillPlanner.collectDueDates(task, now)
-            if (dueDates.isEmpty()) continue
-            for (dueDate in dueDates) {
-                val dateStr = dueDate.toString()
-                val result = db.withTransaction {
-                    val latest = scheduledBillDao.getById(task.id) ?: return@withTransaction null
-                    if (!latest.enabled) return@withTransaction null
-                    val freq = ScheduleFrequency.fromName(latest.frequency)
-                    val nextExpected = ScheduledBillPlanner.nextMatchingDateAfter(
-                        freq, latest.weekdaysMask, latest.dayOfMonth, dueDate
-                    ).toString()
-                    if (latest.lastExecutedDate >= dateStr) {
-                        if (latest.nextTriggerDate < nextExpected) {
-                            scheduledBillDao.update(latest.copy(nextTriggerDate = nextExpected, updatedAt = nowMs))
+            if (processedSteps >= globalCap) {
+                if (ScheduledBillPlanner.firstDueDateOrNull(task, now) != null) {
+                    hasMoreDue = true
+                    break
+                }
+                continue
+            }
+            try {
+                var taskSteps = 0
+                while (taskSteps < ScheduledBillPlanner.DEFAULT_MAX_CATCH_UP_OCCURRENCES) {
+                    if (processedSteps >= globalCap) {
+                        val latestCheck = scheduledBillDao.getById(task.id)
+                        if (latestCheck != null && ScheduledBillPlanner.firstDueDateOrNull(latestCheck, now) != null) {
+                            hasMoreDue = true
                         }
-                        return@withTransaction null
+                        break
+                    }
+                    // Always re-read latest entity and compute dueDate INSIDE Room transaction
+                    // to eliminate stale-snapshot races with concurrent edits/pauses.
+                    val outcome: DueStepOutcome = db.withTransaction {
+                        val latest = scheduledBillDao.getById(task.id) ?: return@withTransaction DueStepOutcome.Done
+                        if (!latest.enabled) return@withTransaction DueStepOutcome.Done
+                        val rule = ScheduledBillPlanner.ruleOfOrNull(latest)
+                            ?: return@withTransaction DueStepOutcome.Done
+                        val dueDate = ScheduledBillPlanner.firstDueDateOrNull(latest, now)
+                        if (dueDate == null) {
+                            // Persist recovered nextTriggerDate if stored cursor was blank/corrupted
+                            if (ScheduledBillPlanner.parseDateOrNull(latest.nextTriggerDate) == null) {
+                                val recovered = ScheduledBillPlanner.recoverPersistedNextTriggerDate(latest, rule, now).toString()
+                                scheduledBillDao.update(latest.copy(nextTriggerDate = recovered, updatedAt = nowMs))
+                            }
+                            return@withTransaction DueStepOutcome.Done
+                        }
+
+                        val dateStr = dueDate.toString()
+                        val nextExpected = ScheduledBillPlanner.nextMatchingDateAfter(rule, dueDate).toString()
+                        val parsedLast = ScheduledBillPlanner.parseDateOrNull(latest.lastExecutedDate)
+                            ?.takeIf { !it.isAfter(today) }
+                        if (parsedLast != null && !parsedLast.isBefore(dueDate)) {
+                            val parsedNext = ScheduledBillPlanner.parseDateOrNull(latest.nextTriggerDate)
+                            val expectedLocal = ScheduledBillPlanner.nextMatchingDateAfter(rule, dueDate)
+                            if (parsedNext == null || parsedNext.isBefore(expectedLocal)) {
+                                scheduledBillDao.update(latest.copy(nextTriggerDate = nextExpected, updatedAt = nowMs))
+                            }
+                            return@withTransaction DueStepOutcome.CursorAdvancedOnly
+                        }
+
+                        val fp = ScheduledBillPlanner.fingerprint(latest.id, dueDate)
+                        val alreadyExists = transactionDao.existsByFingerprint(fp)
+                        val updatedTask = latest.copy(
+                            lastExecutedDate = dateStr,
+                            nextTriggerDate = nextExpected,
+                            updatedAt = nowMs
+                        )
+                        scheduledBillDao.update(updatedTask)
+                        if (alreadyExists) {
+                            return@withTransaction DueStepOutcome.CursorAdvancedOnly
+                        }
+
+                        val (catId, catName) = resolveScheduledCategory(latest)
+                        val scheduleLabel = ScheduledBillPlanner.formatScheduleLabel(latest)
+                        val triggerMs = ScheduledBillPlanner.triggerDateTime(
+                            dueDate, latest.hour, latest.minute, now.zone
+                        ).toInstant().toEpochMilli()
+                        val tx = TransactionEntity(
+                            amountCents = latest.amountCents,
+                            type = latest.type,
+                            categoryId = catId,
+                            categoryName = catName,
+                            merchant = latest.title.ifBlank { catName },
+                            paymentChannel = latest.paymentChannel,
+                            paymentMethod = "定时记账",
+                            note = latest.note.ifBlank { "定时记账 ($scheduleLabel)" },
+                            timestamp = triggerMs,
+                            captureSource = CaptureSource.SCHEDULED.name,
+                            rawSummary = "scheduled:${latest.id}:$dateStr",
+                            fingerprint = fp
+                        )
+                        validateTransaction(tx)
+                        val insertedId = transactionDao.insert(tx)
+                        DueStepOutcome.Inserted(
+                            ExecutedScheduledBill(updatedTask, tx.copy(id = insertedId)),
+                            dateStr
+                        )
                     }
 
-                    val fp = ScheduledBillPlanner.fingerprint(latest.id, dueDate)
-                    val alreadyExists = transactionDao.existsByFingerprint(fp)
-                    val updatedTask = latest.copy(
-                        lastExecutedDate = dateStr,
-                        nextTriggerDate = nextExpected,
-                        updatedAt = nowMs
-                    )
-                    scheduledBillDao.update(updatedTask)
-                    if (alreadyExists) return@withTransaction null
-
-                    val (catId, catName) = resolveScheduledCategory(latest)
-                    val scheduleLabel = ScheduledBillPlanner.formatScheduleLabel(latest)
-                    val triggerMs = ScheduledBillPlanner.triggerDateTime(
-                        dueDate, latest.hour, latest.minute, now.zone
-                    ).toInstant().toEpochMilli()
-                    val tx = TransactionEntity(
-                        amountCents = latest.amountCents,
-                        type = latest.type,
-                        categoryId = catId,
-                        categoryName = catName,
-                        merchant = latest.title.ifBlank { catName },
-                        paymentChannel = latest.paymentChannel,
-                        paymentMethod = "定时记账",
-                        note = latest.note.ifBlank { "定时记账 ($scheduleLabel)" },
-                        timestamp = triggerMs,
-                        captureSource = CaptureSource.SCHEDULED.name,
-                        rawSummary = "scheduled:${latest.id}:$dateStr",
-                        fingerprint = fp
-                    )
-                    validateTransaction(tx)
-                    val insertedId = transactionDao.insert(tx)
-                    ExecutedScheduledBill(updatedTask, tx.copy(id = insertedId))
+                    when (outcome) {
+                        DueStepOutcome.Done -> break
+                        DueStepOutcome.CursorAdvancedOnly -> {
+                            taskSteps++
+                            processedSteps++
+                        }
+                        is DueStepOutcome.Inserted -> {
+                            taskSteps++
+                            processedSteps++
+                            executedList += outcome.item
+                            notifyListener { it.onTransactionInserted(outcome.item.transaction) }
+                            runCatching {
+                                logCapture(
+                                    source = CaptureSource.SCHEDULED.name,
+                                    packageName = "scheduled_bill",
+                                    status = CaptureStatus.RECORDED,
+                                    summary = "定时入账「${outcome.item.task.title}」¥${MoneyFormat.centsToYuanString(outcome.item.transaction.amountCents)} (${outcome.dateStr})",
+                                    rawText = "taskId=${outcome.item.task.id}, date=${outcome.dateStr}, schedule=${ScheduledBillPlanner.formatScheduleLabel(outcome.item.task)}"
+                                )
+                            }
+                        }
+                    }
                 }
-
-                if (result != null) {
-                    executedList += result
-                    notifyListener { it.onTransactionInserted(result.transaction) }
-                    logCapture(
-                        source = CaptureSource.SCHEDULED.name,
-                        packageName = "scheduled_bill",
-                        status = CaptureStatus.RECORDED,
-                        summary = "定时入账「${result.task.title}」¥${MoneyFormat.centsToYuanString(result.transaction.amountCents)} ($dateStr)",
-                        rawText = "taskId=${result.task.id}, date=$dateStr, schedule=${ScheduledBillPlanner.formatScheduleLabel(result.task)}"
-                    )
-                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                android.util.Log.e("LedgerRepository", "定时任务执行失败 taskId=${task.id}", e)
+                failedTaskIds += task.id
             }
         }
-        return executedList
+        return ScheduledExecutionReport(
+            executed = executedList,
+            failedTaskIds = failedTaskIds,
+            hasMoreDue = hasMoreDue
+        )
     }
 
     fun observeChatSessions(): Flow<List<AiChatSessionEntity>> = chatDao.observeSessions()
@@ -885,9 +1005,12 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                     .put("frequency", s.frequency)
                     .put("weekdaysMask", s.weekdaysMask)
                     .put("dayOfMonth", s.dayOfMonth)
+                    .put("intervalDays", s.intervalDays)
+                    .put("anchorDate", s.anchorDate)
                     .put("hour", s.hour)
                     .put("minute", s.minute)
                     .put("enabled", s.enabled)
+                    .put("nextTriggerDate", s.nextTriggerDate)
                     .put("lastExecutedDate", s.lastExecutedDate)
             )
         }
@@ -1033,9 +1156,12 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
             val frequency: String,
             val weekdaysMask: Int,
             val dayOfMonth: Int,
+            val intervalDays: Int,
+            val anchorDate: String,
             val hour: Int,
             val minute: Int,
             val enabled: Boolean,
+            val nextTriggerDate: String,
             val lastExecutedDate: String
         )
         val parsedScheduled = mutableListOf<RawScheduled>()
@@ -1052,7 +1178,8 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                 if (type !in validTypes || amt !in 1L..MoneyFormat.MAX_AMOUNT_CENTS || h !in 0..23 || m !in 0..59) {
                     continue
                 }
-                val freq = ScheduleFrequency.fromName(obj.optString("frequency", ScheduleFrequency.DAILY.name).trim().uppercase())
+                val rawFreq = obj.optString("frequency", ScheduleFrequency.DAILY.name)
+                val freq = ScheduleFrequency.fromNameOrNull(rawFreq) ?: continue
                 parsedScheduled += RawScheduled(
                     title = title,
                     amountCents = amt,
@@ -1063,9 +1190,12 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                     frequency = freq.name,
                     weekdaysMask = ScheduledBillPlanner.sanitizeWeekdaysMask(obj.optInt("weekdaysMask", 1)),
                     dayOfMonth = ScheduledBillPlanner.sanitizeDayOfMonth(obj.optInt("dayOfMonth", 1)),
+                    intervalDays = ScheduledBillPlanner.sanitizeIntervalDays(obj.optInt("intervalDays", ScheduledBillPlanner.MIN_INTERVAL_DAYS)),
+                    anchorDate = obj.optString("anchorDate", "").trim(),
                     hour = h,
                     minute = m,
                     enabled = obj.optBoolean("enabled", true),
+                    nextTriggerDate = obj.optString("nextTriggerDate", "").trim(),
                     lastExecutedDate = obj.optString("lastExecutedDate", "").trim()
                 )
             }
@@ -1148,42 +1278,82 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                     val title: String,
                     val type: String,
                     val amountCents: Long,
+                    val categoryName: String,
+                    val note: String,
                     val frequency: String,
                     val weekdaysMask: Int,
                     val dayOfMonth: Int,
+                    val intervalDays: Int,
+                    val anchorDate: String,
                     val hour: Int,
                     val minute: Int,
                     val paymentChannel: String
                 )
-                val existingSched = scheduledBillDao.getAll().map {
-                    SchedDedupKey(
-                        it.title, it.type, it.amountCents,
-                        it.frequency, it.weekdaysMask, it.dayOfMonth,
+                val existingSchedCounts = HashMap<SchedDedupKey, Int>()
+                scheduledBillDao.getAll().forEach {
+                    val key = SchedDedupKey(
+                        it.title, it.type, it.amountCents, it.categoryName, it.note,
+                        it.frequency, it.weekdaysMask, it.dayOfMonth, it.intervalDays, it.anchorDate,
                         it.hour, it.minute, it.paymentChannel
                     )
-                }.toMutableSet()
+                    existingSchedCounts[key] = (existingSchedCounts[key] ?: 0) + 1
+                }
                 val nowZoned = ZonedDateTime.now()
+                val today = nowZoned.toLocalDate()
                 val nowMs = nowZoned.toInstant().toEpochMilli()
                 for (s in parsedScheduled) {
                     val sameTypeFallback = allCats.values.lastOrNull { it.type == s.type } ?: continue
                     val cat = allCats["${s.type}:${s.catName}"] ?: sameTypeFallback
                     val resolvedTitle = s.title.ifBlank { cat.name }
-                    val key = SchedDedupKey(
-                        resolvedTitle, s.type, s.amountCents,
-                        s.frequency, s.weekdaysMask, s.dayOfMonth,
-                        s.hour, s.minute, s.paymentChannel
-                    )
-                    if (!existingSched.add(key)) continue
-                    val freq = ScheduleFrequency.fromName(s.frequency)
-                    val nextDate = ScheduledBillPlanner.computeInitialNextTriggerDate(
+                    val freq = ScheduleFrequency.fromNameOrNull(s.frequency) ?: continue
+                    val parsedAnchor = if (freq == ScheduleFrequency.INTERVAL) {
+                        ScheduledBillPlanner.parseDateOrNull(s.anchorDate)
+                    } else {
+                        null
+                    }
+                    // Validate & normalize lastExecutedDate: reject malformed or future dates so schedule can never stall
+                    val normalizedLast = ScheduledBillPlanner.parseDateOrNull(s.lastExecutedDate)
+                        ?.takeIf { !it.isAfter(today) }
+                        ?.toString()
+                        .orEmpty()
+                    val ruleForRestore = ScheduledBillPlanner.ruleOf(
                         frequency = freq,
                         weekdaysMask = s.weekdaysMask,
                         dayOfMonth = s.dayOfMonth,
-                        hour = s.hour,
-                        minute = s.minute,
-                        now = nowZoned,
-                        lastExecutedDate = s.lastExecutedDate
-                    ).toString()
+                        intervalDays = s.intervalDays,
+                        anchorDate = parsedAnchor
+                    )
+                    val parsedRestoredNext = ScheduledBillPlanner.parseDateOrNull(s.nextTriggerDate)
+                    val parsedLastDate = ScheduledBillPlanner.parseDateOrNull(normalizedLast)
+                    val restoredNextValid = parsedRestoredNext != null &&
+                        ScheduledBillPlanner.matchesDate(ruleForRestore, parsedRestoredNext) &&
+                        (parsedLastDate == null || parsedRestoredNext.isAfter(parsedLastDate))
+                    val nextDate = if (restoredNextValid) {
+                        parsedRestoredNext!!.toString()
+                    } else {
+                        ScheduledBillPlanner.computeInitialNextTriggerDate(
+                            rule = ruleForRestore,
+                            hour = s.hour,
+                            minute = s.minute,
+                            now = nowZoned,
+                            lastExecutedDate = normalizedLast
+                        ).toString()
+                    }
+                    val resolvedAnchor = when {
+                        freq != ScheduleFrequency.INTERVAL -> ""
+                        parsedAnchor != null -> parsedAnchor.toString()
+                        else -> nextDate
+                    }
+                    val key = SchedDedupKey(
+                        resolvedTitle, s.type, s.amountCents, cat.name, s.note,
+                        s.frequency, s.weekdaysMask, s.dayOfMonth, s.intervalDays, resolvedAnchor,
+                        s.hour, s.minute, s.paymentChannel
+                    )
+                    val remaining = existingSchedCounts[key] ?: 0
+                    if (remaining > 0) {
+                        existingSchedCounts[key] = remaining - 1
+                        continue
+                    }
                     scheduledBillDao.insert(
                         ScheduledBillEntity(
                             title = resolvedTitle,
@@ -1196,11 +1366,13 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
                             frequency = s.frequency,
                             weekdaysMask = s.weekdaysMask,
                             dayOfMonth = s.dayOfMonth,
+                            intervalDays = s.intervalDays,
+                            anchorDate = resolvedAnchor,
                             hour = s.hour,
                             minute = s.minute,
                             enabled = s.enabled,
                             nextTriggerDate = nextDate,
-                            lastExecutedDate = s.lastExecutedDate,
+                            lastExecutedDate = normalizedLast,
                             createdAt = nowMs,
                             updatedAt = nowMs
                         )

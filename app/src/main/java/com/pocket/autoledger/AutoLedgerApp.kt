@@ -74,16 +74,17 @@ class AutoLedgerApp : Application() {
                 true
             } == true
 
-            val settings = startupStep("设置存储") {
-                settingsStore.current()
-            } ?: return@launch
-
             if (dbReady) {
-                startupStep("每日定时记账调度") {
+                startupStep("定时记账调度") {
                     ScheduledBillScheduler.runDueAndReschedule(this@AutoLedgerApp)
                     Unit
                 }
             }
+
+            val settings = startupStep("设置存储") {
+                settingsStore.current()
+            } ?: return@launch
+
             if (dbReady && captureReady && channelsReady &&
                 settings.keepAliveNotification && settings.autoLedgerEnabled
             ) {

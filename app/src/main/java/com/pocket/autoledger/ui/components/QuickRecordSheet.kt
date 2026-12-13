@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -92,7 +93,8 @@ fun QuickRecordSheet(
     ) -> Unit,
     onDelete: (() -> Unit)?,
     onSwitchToVoiceAi: (() -> Unit)? = null,
-    onSwitchToOcr: (() -> Unit)? = null
+    onSwitchToOcr: (() -> Unit)? = null,
+    onSwitchToScheduled: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -171,7 +173,7 @@ fun QuickRecordSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             // Unified entry mode switcher (shown only when creating a new bill from the single "+" button)
-            if (initialTx == null && (onSwitchToVoiceAi != null || onSwitchToOcr != null)) {
+            if (initialTx == null && (onSwitchToVoiceAi != null || onSwitchToOcr != null || onSwitchToScheduled != null)) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = Color(0xFFE2ECF8),
@@ -190,13 +192,13 @@ fun QuickRecordSheet(
                             modifier = Modifier.weight(1f)
                         ) {
                             Row(
-                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 3.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
-                                Icon(Icons.Rounded.Edit, contentDescription = null, tint = GlassPrimary, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("手动记账", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = GlassPrimary, maxLines = 1)
+                                Icon(Icons.Rounded.Edit, contentDescription = null, tint = GlassPrimary, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("手动", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = GlassPrimary, maxLines = 1, softWrap = false)
                             }
                         }
                         if (onSwitchToVoiceAi != null) {
@@ -209,13 +211,13 @@ fun QuickRecordSheet(
                                     .clickable(onClick = onSwitchToVoiceAi)
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 3.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center
                                 ) {
-                                    Icon(Icons.Rounded.Mic, contentDescription = null, tint = InkSecondary, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("语音 / AI", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary, maxLines = 1)
+                                    Icon(Icons.Rounded.Mic, contentDescription = null, tint = InkSecondary, modifier = Modifier.size(13.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("语音AI", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary, maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -229,13 +231,33 @@ fun QuickRecordSheet(
                                     .clickable(onClick = onSwitchToOcr)
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 3.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center
                                 ) {
-                                    Icon(Icons.Rounded.DocumentScanner, contentDescription = null, tint = InkSecondary, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("相册识图", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary, maxLines = 1)
+                                    Icon(Icons.Rounded.DocumentScanner, contentDescription = null, tint = InkSecondary, modifier = Modifier.size(13.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("识图", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                        if (onSwitchToScheduled != null) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color.Transparent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onSwitchToScheduled)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Rounded.Schedule, contentDescription = null, tint = InkSecondary, modifier = Modifier.size(13.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("定时", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary, maxLines = 1, softWrap = false)
                                 }
                             }
                         }

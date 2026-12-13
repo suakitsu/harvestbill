@@ -11,6 +11,7 @@ import android.provider.Settings
 import com.pocket.autoledger.AutoLedgerApp
 import com.pocket.autoledger.data.model.PaymentChannel
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.data.repository.ExecutedScheduledBill
 import com.pocket.autoledger.util.NotificationHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -23,7 +24,11 @@ import java.time.ZonedDateTime
 object ScheduledBillScheduler {
 
     const val ACTION_RUN_DUE_BILLS = "com.pocket.autoledger.ACTION_RUN_SCHEDULED_BILLS"
-    private const val ALARM_REQUEST_CODE = 4201
+    private const val MAIN_ALARM_REQUEST_CODE = 4201
+    private const val BACKUP_ALARM_REQUEST_CODE = 4202
+    private const val RECOVERY_DELAY_MS = 10 * 60_000L
+    private const val BACKUP_OFFSET_MS = 5 * 60_000L
+    private const val CONTINUATION_DELAY_MS = 8_000L
     private val runMutex = Mutex()
 
     fun canScheduleExactAlarms(context: Context): Boolean {
@@ -41,24 +46,37 @@ object ScheduledBillScheduler {
         runCatching { context.startActivity(intent) }
     }
 
-    private fun buildAlarmPendingIntent(context: Context): PendingIntent {
+    private fun buildAlarmPendingIntent(context: Context, requestCode: Int): PendingIntent {
         val intent = Intent(context, ScheduledBillReceiver::class.java).apply {
             action = ACTION_RUN_DUE_BILLS
+            data = Uri.parse("harvestbill://scheduled/alarm/$requestCode")
         }
         return PendingIntent.getBroadcast(
             context,
-            ALARM_REQUEST_CODE,
+            requestCode,
             intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
     }
 
-    suspend fun runDueAndReschedule(context: Context): Int = runMutex.withLock {
-        val app = context.applicationContext as? AutoLedgerApp ?: return 0
-        val now = ZonedDateTime.now()
-        val executed = app.repository.executeDueScheduledBills(now)
+    /**
+     * DB-independent fallback wakeup registered when execution or rescheduling fails,
+     * ensuring a single transient error never permanently breaks the alarm chain.
+     */
+    private fun scheduleRecoveryAlarm(context: Context, delayMs: Long = RECOVERY_DELAY_MS) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val backupPi = buildAlarmPendingIntent(context, BACKUP_ALARM_REQUEST_CODE)
+        val triggerAt = System.currentTimeMillis() + delayMs
+        runCatching {
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, backupPi)
+        }.onFailure { err ->
+            android.util.Log.e("ScheduledBillScheduler", "注册恢复闹钟失败: ${err.javaClass.simpleName}", err)
+        }
+    }
 
-        if (executed.isNotEmpty()) {
+    private fun notifyExecutedBills(app: AutoLedgerApp, executed: List<ExecutedScheduledBill>) {
+        if (executed.isEmpty()) return
+        try {
             if (executed.size <= 3) {
                 executed.forEach { item ->
                     NotificationHelper.showScheduledRecordedNotification(
@@ -81,36 +99,95 @@ object ScheduledBillScheduler {
                     sampleTitle = first.transaction.merchant
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            android.util.Log.w("ScheduledBillScheduler", "定时记账通知发送失败: ${e.javaClass.simpleName}")
         }
+    }
 
-        rescheduleNextAlarmLocked(app, ZonedDateTime.now())
-        executed.size
+    suspend fun runDueAndReschedule(context: Context): Int = runMutex.withLock {
+        val app = context.applicationContext as? AutoLedgerApp ?: return 0
+        try {
+            val report = app.repository.executeDueScheduledBills(ZonedDateTime.now())
+            notifyExecutedBills(app, report.executed)
+            if (report.hasMoreDue) {
+                // Continue remaining catch-up batch shortly without risking BroadcastReceiver ANR
+                scheduleRecoveryAlarm(app, CONTINUATION_DELAY_MS)
+            } else {
+                rescheduleNextAlarmLocked(app, ZonedDateTime.now(), hasFailures = report.failedTaskIds.isNotEmpty())
+            }
+            report.executed.size
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            android.util.Log.e("ScheduledBillScheduler", "定时记账执行或重调度异常，已安排恢复重试", e)
+            scheduleRecoveryAlarm(app)
+            throw e
+        }
     }
 
     suspend fun rescheduleOnly(context: Context) = runMutex.withLock {
         val app = context.applicationContext as? AutoLedgerApp ?: return
-        rescheduleNextAlarmLocked(app, ZonedDateTime.now())
+        try {
+            rescheduleNextAlarmLocked(app, ZonedDateTime.now(), hasFailures = false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            android.util.Log.e("ScheduledBillScheduler", "重调度定时闹钟失败，已安排恢复重试", e)
+            scheduleRecoveryAlarm(app)
+            throw e
+        }
     }
 
-    private suspend fun rescheduleNextAlarmLocked(app: AutoLedgerApp, now: ZonedDateTime) {
+    private suspend fun rescheduleNextAlarmLocked(
+        app: AutoLedgerApp,
+        now: ZonedDateTime,
+        hasFailures: Boolean
+    ) {
         val alarmManager = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val enabledTasks = app.repository.getEnabledScheduledBills()
-        val pi = buildAlarmPendingIntent(app)
+        val mainPi = buildAlarmPendingIntent(app, MAIN_ALARM_REQUEST_CODE)
+        val backupPi = buildAlarmPendingIntent(app, BACKUP_ALARM_REQUEST_CODE)
         val nextTriggerMs = ScheduledBillPlanner.earliestNextAlarmMillis(enabledTasks, now)
         if (nextTriggerMs == null) {
-            runCatching { alarmManager.cancel(pi) }
+            runCatching { alarmManager.cancel(mainPi) }
+            runCatching { alarmManager.cancel(backupPi) }
             return
         }
 
-        runCatching {
-            if (canScheduleExactAlarms(app)) {
-                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextTriggerMs, pi)
+        val exactGranted = canScheduleExactAlarms(app)
+        var scheduledMain = false
+        if (exactGranted) {
+            scheduledMain = runCatching {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextTriggerMs, mainPi)
+                true
+            }.onFailure { err ->
+                android.util.Log.w("ScheduledBillScheduler", "精确闹钟注册失败，回退普通闹钟: ${err.javaClass.simpleName}")
+            }.getOrDefault(false)
+        }
+
+        if (scheduledMain) {
+            // Register a non-exact backup alarm that survives Android 12+ exact-alarm revocation
+            val backupAt = if (hasFailures) {
+                minOf(nextTriggerMs + BACKUP_OFFSET_MS, System.currentTimeMillis() + RECOVERY_DELAY_MS)
             } else {
-                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextTriggerMs, pi)
+                nextTriggerMs + BACKUP_OFFSET_MS
             }
-        }.onFailure { err ->
-            android.util.Log.w("ScheduledBillScheduler", "注册定时记账闹钟失败，回退普通闹钟: ${err.javaClass.simpleName}")
-            runCatching { alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextTriggerMs, pi) }
+            runCatching {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, backupAt, backupPi)
+            }.onFailure { err ->
+                android.util.Log.w("ScheduledBillScheduler", "备份闹钟注册失败: ${err.javaClass.simpleName}")
+            }
+        } else {
+            // Exact alarm unavailable or failed -> use non-exact alarm as primary and clear redundant backup
+            runCatching { alarmManager.cancel(backupPi) }
+            val triggerAt = if (hasFailures) {
+                minOf(nextTriggerMs, System.currentTimeMillis() + RECOVERY_DELAY_MS)
+            } else {
+                nextTriggerMs
+            }
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, mainPi)
         }
     }
 }

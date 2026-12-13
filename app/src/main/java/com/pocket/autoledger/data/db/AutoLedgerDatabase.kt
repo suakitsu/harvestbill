@@ -37,7 +37,7 @@ import kotlinx.coroutines.sync.withLock
         FarmSavingRecordEntity::class,
         ScheduledBillEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AutoLedgerDatabase : RoomDatabase() {
@@ -210,6 +210,8 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                     `frequency` TEXT NOT NULL,
                     `weekdaysMask` INTEGER NOT NULL,
                     `dayOfMonth` INTEGER NOT NULL,
+                    `intervalDays` INTEGER NOT NULL,
+                    `anchorDate` TEXT NOT NULL,
                     `hour` INTEGER NOT NULL,
                     `minute` INTEGER NOT NULL,
                     `enabled` INTEGER NOT NULL,
@@ -235,6 +237,12 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
             }
             if ("dayOfMonth" !in cols) {
                 db.execSQL("ALTER TABLE scheduled_bills ADD COLUMN dayOfMonth INTEGER NOT NULL DEFAULT 1")
+            }
+            if ("intervalDays" !in cols) {
+                db.execSQL("ALTER TABLE scheduled_bills ADD COLUMN intervalDays INTEGER NOT NULL DEFAULT 2")
+            }
+            if ("anchorDate" !in cols) {
+                db.execSQL("ALTER TABLE scheduled_bills ADD COLUMN anchorDate TEXT NOT NULL DEFAULT ''")
             }
             db.execSQL(
                 "CREATE INDEX IF NOT EXISTS `index_scheduled_bills_enabled_hour_minute` ON `scheduled_bills` (`enabled`, `hour`, `minute`)"
@@ -277,6 +285,15 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                ensureTransactionsIsPinned(db)
+                ensureAiChatTables(db)
+                ensureFarmTables(db)
+                ensureScheduledBillsTable(db)
+            }
+        }
+
         @Volatile
         private var INSTANCE: AutoLedgerDatabase? = null
         private val seedMutex = Mutex()
@@ -290,7 +307,7 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                     AutoLedgerDatabase::class.java,
                     "auto_ledger.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                     .also { INSTANCE = it }
             }

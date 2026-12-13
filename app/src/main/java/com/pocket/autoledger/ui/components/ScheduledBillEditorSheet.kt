@@ -24,9 +24,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -47,10 +49,13 @@ import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,7 +84,9 @@ import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
 import com.pocket.autoledger.ui.theme.TransferSlate
 import com.pocket.autoledger.ui.theme.categoryIconForKey
+import kotlinx.coroutines.delay
 import java.time.LocalDate
+import java.time.ZonedDateTime
 
 data class ScheduledBillPreset(
     val label: String,
@@ -91,6 +98,7 @@ data class ScheduledBillPreset(
     val frequency: ScheduleFrequency,
     val weekdaysMask: Int = 1,
     val dayOfMonth: Int = 1,
+    val intervalDays: Int = 3,
     val hour: Int,
     val minute: Int,
     val note: String
@@ -110,16 +118,17 @@ val DEFAULT_SCHEDULED_PRESETS = listOf(
         note = "每日定时转入小荷包"
     ),
     ScheduledBillPreset(
-        label = "每天零钱通",
+        label = "每3天攒钱",
         title = "转入微信零钱通",
-        amountYuan = "30",
+        amountYuan = "50",
         type = TransactionType.TRANSFER,
         preferredCategoryName = "转账划转",
         channel = PaymentChannel.WECHAT,
-        frequency = ScheduleFrequency.DAILY,
+        frequency = ScheduleFrequency.INTERVAL,
+        intervalDays = 3,
         hour = 9,
         minute = 0,
-        note = "每日定时攒钱"
+        note = "每3天定时攒钱"
     ),
     ScheduledBillPreset(
         label = "工作日通勤",
@@ -191,6 +200,23 @@ private val WEEKDAY_BUTTONS = listOf(
 )
 
 private val QUICK_MONTH_DAYS = listOf(1, 5, 10, 15, 20, 25, 31)
+private val QUICK_INTERVAL_DAYS = listOf(2, 3, 5, 7, 10, 14, 30)
+private val STRICT_MONEY_INPUT_REGEX = Regex("""^[0-9]{1,12}(?:\.[0-9]{1,2})?$""")
+private val STRICT_INTERVAL_INPUT_REGEX = Regex("""^[0-9]{1,3}$""")
+
+internal fun parseStrictScheduledAmountCents(raw: String): Long? {
+    val trimmed = raw.trim()
+    if (!STRICT_MONEY_INPUT_REGEX.matches(trimmed)) return null
+    return MoneyFormat.parseYuanToCents(trimmed)
+}
+
+internal fun parseStrictIntervalDays(raw: String): Int? {
+    val trimmed = raw.trim()
+    if (!STRICT_INTERVAL_INPUT_REGEX.matches(trimmed)) return null
+    return trimmed.toIntOrNull()?.takeIf {
+        it in ScheduledBillPlanner.MIN_INTERVAL_DAYS..ScheduledBillPlanner.MAX_INTERVAL_DAYS
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -210,126 +236,251 @@ fun ScheduledBillEditorSheet(
         frequency: ScheduleFrequency,
         weekdaysMask: Int,
         dayOfMonth: Int,
+        intervalDays: Int,
         hour: Int,
         minute: Int,
         enabled: Boolean
     ) -> Unit,
     onRunNow: ((ScheduledBillEntity) -> Unit)? = null,
-    onDelete: ((ScheduledBillEntity) -> Unit)? = null
+    onDelete: ((ScheduledBillEntity) -> Unit)? = null,
+    existingCount: Int = 0,
+    onManageExisting: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isEditing = initialItem != null
-    val today = remember { LocalDate.now() }
+    val formKey = "${initialItem?.id ?: -1L}_${initialPreset?.label ?: "none"}"
 
-    var type by remember(initialItem?.id, initialPreset?.label) {
+    // Live minute ticker so preview refreshes automatically across HH:mm and midnight boundaries
+    var currentEpochMinute by remember { mutableLongStateOf(System.currentTimeMillis() / 60_000L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val nowMs = System.currentTimeMillis()
+            currentEpochMinute = nowMs / 60_000L
+            val waitMs = (60_000L - (nowMs % 60_000L)).coerceIn(1_000L, 60_000L)
+            delay(waitMs)
+        }
+    }
+
+    var typeName by rememberSaveable(formKey) {
         mutableStateOf(
-            initialItem?.let { TransactionType.fromName(it.type) }
+            (initialItem?.let { TransactionType.fromName(it.type) }
                 ?: initialPreset?.type
-                ?: TransactionType.EXPENSE
+                ?: TransactionType.EXPENSE).name
         )
     }
-    var title by remember(initialItem?.id, initialPreset?.label) {
+    val type = TransactionType.fromName(typeName)
+
+    var title by rememberSaveable(formKey) {
         mutableStateOf(initialItem?.title ?: initialPreset?.title ?: "")
     }
-    var amountInput by remember(initialItem?.id, initialPreset?.label) {
+    var amountInput by rememberSaveable(formKey) {
         mutableStateOf(
             initialItem?.let { MoneyFormat.centsToYuanString(it.amountCents) }
                 ?: initialPreset?.amountYuan
                 ?: ""
         )
     }
-    var channel by remember(initialItem?.id, initialPreset?.label) {
+    var channelName by rememberSaveable(formKey) {
         mutableStateOf(
-            initialItem?.let { PaymentChannel.fromName(it.paymentChannel) }
+            (initialItem?.let { PaymentChannel.fromName(it.paymentChannel) }
                 ?: initialPreset?.channel
-                ?: PaymentChannel.ALIPAY
+                ?: PaymentChannel.ALIPAY).name
         )
     }
-    var note by remember(initialItem?.id, initialPreset?.label) {
+    val channel = PaymentChannel.fromName(channelName)
+
+    var note by rememberSaveable(formKey) {
         mutableStateOf(initialItem?.note ?: initialPreset?.note ?: "")
     }
-    var frequency by remember(initialItem?.id, initialPreset?.label) {
+    var frequencyName by rememberSaveable(formKey) {
         mutableStateOf(
-            initialItem?.let { ScheduleFrequency.fromName(it.frequency) }
+            (initialItem?.let { ScheduleFrequency.fromName(it.frequency) }
                 ?: initialPreset?.frequency
-                ?: ScheduleFrequency.DAILY
+                ?: ScheduleFrequency.DAILY).name
         )
     }
-    var weekdaysMask by remember(initialItem?.id, initialPreset?.label) {
+    val frequency = ScheduleFrequency.fromName(frequencyName)
+
+    var weekdaysMask by rememberSaveable(formKey) {
         mutableIntStateOf(
             initialItem?.let { ScheduledBillPlanner.sanitizeWeekdaysMask(it.weekdaysMask) }
                 ?: initialPreset?.weekdaysMask
-                ?: ScheduledBillPlanner.weekdayBit(today.dayOfWeek.value)
+                ?: ScheduledBillPlanner.weekdayBit(LocalDate.now().dayOfWeek.value)
         )
     }
-    var dayOfMonth by remember(initialItem?.id, initialPreset?.label) {
+    var dayOfMonth by rememberSaveable(formKey) {
         mutableIntStateOf(
             initialItem?.let { ScheduledBillPlanner.sanitizeDayOfMonth(it.dayOfMonth) }
                 ?: initialPreset?.dayOfMonth
-                ?: today.dayOfMonth
+                ?: LocalDate.now().dayOfMonth
         )
     }
-    var hour by remember(initialItem?.id, initialPreset?.label) {
+    // Single source of truth for INTERVAL input (no separate mutable int state that can desync!)
+    var intervalInput by rememberSaveable(formKey) {
+        mutableStateOf(
+            (initialItem?.let { ScheduledBillPlanner.sanitizeIntervalDays(it.intervalDays) }
+                ?: initialPreset?.intervalDays
+                ?: 3).toString()
+        )
+    }
+    var hour by rememberSaveable(formKey) {
         mutableIntStateOf(initialItem?.hour ?: initialPreset?.hour ?: 8)
     }
-    var minute by remember(initialItem?.id, initialPreset?.label) {
+    var minute by rememberSaveable(formKey) {
         mutableIntStateOf(initialItem?.minute ?: initialPreset?.minute ?: 0)
     }
-    var enabled by remember(initialItem?.id) {
+    var enabled by rememberSaveable(formKey) {
         mutableStateOf(initialItem?.enabled ?: true)
     }
-    var showTimePicker by remember { mutableStateOf(false) }
-    var showDayOfMonthDialog by remember { mutableStateOf(false) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-    var validationError by remember { mutableStateOf<String?>(null) }
-
-    val filteredCategories = remember(categories, type) {
-        categories.filter { it.type == type.name }
-    }
-    var selectedCategoryId by remember(initialItem?.id, initialPreset?.label, type) {
+    // Keyed ONLY by formKey (NOT type!) so cross-type presets never get clobbered on recomposition
+    var selectedCategoryId by rememberSaveable(formKey) {
         val preferred = when {
-            initialItem != null && initialItem.type == type.name -> initialItem.categoryId
-            initialPreset != null && initialPreset.type == type ->
-                categories.firstOrNull { it.type == type.name && it.name == initialPreset.preferredCategoryName }?.id
+            initialItem != null -> initialItem.categoryId
+            initialPreset != null -> categories.firstOrNull {
+                it.type == initialPreset.type.name && it.name == initialPreset.preferredCategoryName
+            }?.id
             else -> null
         }
         mutableStateOf(preferred)
     }
+
+    var showTimePicker by remember { mutableStateOf(false) }
+    var showDayOfMonthDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showLeaveDraftConfirm by remember { mutableStateOf(false) }
+    var amountError by remember { mutableStateOf<String?>(null) }
+    var intervalError by remember { mutableStateOf<String?>(null) }
+    var generalError by remember { mutableStateOf<String?>(null) }
+
+    val filteredCategories = remember(categories, type) {
+        categories.filter { it.type == type.name }
+    }
     val selectedCategory = filteredCategories.firstOrNull { it.id == selectedCategoryId }
         ?: filteredCategories.firstOrNull()
 
-    val parsedAmountCents = remember(amountInput) { MoneyFormat.parseYuanToCents(amountInput) }
-    val scheduleLabel = remember(frequency, weekdaysMask, dayOfMonth, hour, minute) {
-        ScheduledBillPlanner.formatScheduleLabel(frequency, weekdaysMask, dayOfMonth, hour, minute)
+    val parsedAmountCents = remember(amountInput) { parseStrictScheduledAmountCents(amountInput) }
+    val validIntervalDays = remember(intervalInput) { parseStrictIntervalDays(intervalInput) }
+
+    val nowZoned = remember(currentEpochMinute) { ZonedDateTime.now() }
+
+    val scheduleLabel = remember(frequency, weekdaysMask, dayOfMonth, validIntervalDays, hour, minute) {
+        if (frequency == ScheduleFrequency.INTERVAL && validIntervalDays == null) {
+            "每隔 ? 天 ${ScheduledBillPlanner.formatTime(hour, minute)}"
+        } else {
+            ScheduledBillPlanner.formatScheduleLabel(
+                frequency = frequency,
+                weekdaysMask = weekdaysMask,
+                dayOfMonth = dayOfMonth,
+                hour = hour,
+                minute = minute,
+                intervalDays = validIntervalDays ?: ScheduledBillPlanner.MIN_INTERVAL_DAYS
+            )
+        }
     }
-    val previewNextRun = remember(frequency, weekdaysMask, dayOfMonth, hour, minute, enabled, initialItem?.lastExecutedDate) {
-        ScheduledBillPlanner.describeNextRun(
-            frequency = frequency,
-            weekdaysMask = weekdaysMask,
-            dayOfMonth = dayOfMonth,
-            hour = hour,
-            minute = minute,
-            enabled = enabled,
-            nextTriggerDate = null,
-            lastExecutedDate = initialItem?.lastExecutedDate ?: ""
-        )
+
+    val previewNextRun = remember(
+        frequency, weekdaysMask, dayOfMonth, validIntervalDays, hour, minute, enabled, initialItem, nowZoned
+    ) {
+        if (frequency == ScheduleFrequency.INTERVAL && validIntervalDays == null) {
+            "请输入 ${ScheduledBillPlanner.MIN_INTERVAL_DAYS}–${ScheduledBillPlanner.MAX_INTERVAL_DAYS} 天的有效间隔"
+        } else {
+            val effectiveInterval = validIntervalDays ?: ScheduledBillPlanner.MIN_INTERVAL_DAYS
+            val scheduleUnchanged = initialItem != null && !ScheduledBillPlanner.isScheduleChanged(
+                old = initialItem,
+                frequency = frequency,
+                weekdaysMask = weekdaysMask,
+                dayOfMonth = dayOfMonth,
+                intervalDays = effectiveInterval,
+                hour = hour,
+                minute = minute
+            )
+            val keptAnchor = if (frequency == ScheduleFrequency.INTERVAL && scheduleUnchanged) {
+                ScheduledBillPlanner.parseDateOrNull(initialItem?.anchorDate)
+                    ?: ScheduledBillPlanner.parseDateOrNull(initialItem?.nextTriggerDate)
+            } else {
+                null
+            }
+            ScheduledBillPlanner.describeNextRun(
+                frequency = frequency,
+                weekdaysMask = weekdaysMask,
+                dayOfMonth = dayOfMonth,
+                hour = hour,
+                minute = minute,
+                enabled = enabled,
+                nextTriggerDate = if (scheduleUnchanged) initialItem?.nextTriggerDate else null,
+                lastExecutedDate = initialItem?.lastExecutedDate ?: "",
+                now = nowZoned,
+                intervalDays = effectiveInterval,
+                anchorDate = keptAnchor
+            )
+        }
+    }
+
+    val isDirty = remember(
+        initialItem, typeName, title, amountInput, parsedAmountCents, selectedCategory?.id,
+        channelName, note, frequencyName, weekdaysMask, dayOfMonth, validIntervalDays, intervalInput,
+        hour, minute, enabled
+    ) {
+        if (initialItem == null) {
+            title.isNotBlank() || amountInput.isNotBlank() || note.isNotBlank()
+        } else {
+            val effectiveInterval = validIntervalDays ?: -1
+            initialItem.type != typeName ||
+                initialItem.title != title.trim() ||
+                parsedAmountCents != initialItem.amountCents ||
+                initialItem.categoryId != (selectedCategory?.id ?: -1L) ||
+                initialItem.paymentChannel != channelName ||
+                initialItem.note != note.trim() ||
+                initialItem.enabled != enabled ||
+                (frequency == ScheduleFrequency.INTERVAL && validIntervalDays == null) ||
+                ScheduledBillPlanner.isScheduleChanged(
+                    old = initialItem,
+                    frequency = frequency,
+                    weekdaysMask = weekdaysMask,
+                    dayOfMonth = dayOfMonth,
+                    intervalDays = if (effectiveInterval > 0) effectiveInterval else initialItem.intervalDays,
+                    hour = hour,
+                    minute = minute
+                )
+        }
+    }
+
+    fun changeType(newType: TransactionType) {
+        if (type == newType) return
+        typeName = newType.name
+        val sameTypeCats = categories.filter { it.type == newType.name }
+        selectedCategoryId = if (initialItem != null && initialItem.type == newType.name) {
+            initialItem.categoryId
+        } else {
+            sameTypeCats.firstOrNull()?.id
+        }
+        generalError = null
+    }
+
+    fun setInterval(days: Int) {
+        val clamped = ScheduledBillPlanner.sanitizeIntervalDays(days)
+        intervalInput = clamped.toString()
+        intervalError = null
     }
 
     fun applyPreset(preset: ScheduledBillPreset) {
-        type = preset.type
+        typeName = preset.type.name
         title = preset.title
         amountInput = preset.amountYuan
-        channel = preset.channel
-        frequency = preset.frequency
+        channelName = preset.channel.name
+        frequencyName = preset.frequency.name
         weekdaysMask = ScheduledBillPlanner.sanitizeWeekdaysMask(preset.weekdaysMask)
         dayOfMonth = ScheduledBillPlanner.sanitizeDayOfMonth(preset.dayOfMonth)
+        intervalInput = ScheduledBillPlanner.sanitizeIntervalDays(preset.intervalDays).toString()
         hour = preset.hour
         minute = preset.minute
         note = preset.note
         selectedCategoryId = categories.firstOrNull {
             it.type == preset.type.name && it.name == preset.preferredCategoryName
-        }?.id
-        validationError = null
+        }?.id ?: categories.firstOrNull { it.type == preset.type.name }?.id
+        amountError = null
+        intervalError = null
+        generalError = null
     }
 
     ModalBottomSheet(
@@ -358,7 +509,8 @@ fun ScheduledBillEditorSheet(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Box(
                             modifier = Modifier
@@ -382,7 +534,7 @@ fun ScheduledBillEditorSheet(
                                 color = InkPrimary
                             )
                             Text(
-                                text = "支持每天、每周、每月自动入账，同日防重不复记",
+                                text = "支持每天、每隔几天、每周、每月自动入账，同日防重",
                                 fontSize = 11.sp,
                                 color = InkSecondary
                             )
@@ -391,6 +543,17 @@ fun ScheduledBillEditorSheet(
                     if (initialItem != null && onDelete != null) {
                         IconButton(onClick = { showDeleteConfirm = true }) {
                             Icon(Icons.Rounded.Delete, contentDescription = "删除定时任务", tint = ExpenseRed)
+                        }
+                    } else if (!isEditing && existingCount > 0 && onManageExisting != null) {
+                        TextButton(onClick = {
+                            if (isDirty) showLeaveDraftConfirm = true else onManageExisting()
+                        }) {
+                            Text(
+                                text = "管理已有 ($existingCount)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = GlassPrimary
+                            )
                         }
                     }
                 }
@@ -432,7 +595,7 @@ fun ScheduledBillEditorSheet(
                             TransactionType.EXPENSE -> GlassPrimary
                         }
                     },
-                    onSelect = { type = it },
+                    onSelect = { changeType(it) },
                     height = 38.dp,
                     containerColor = GlassCardSolid,
                     borderColor = GlassStrokeSoft,
@@ -458,22 +621,131 @@ fun ScheduledBillEditorSheet(
                             selectedItem = frequency,
                             labelProvider = { it.label },
                             activeColorProvider = { GlassPrimary },
-                            onSelect = { frequency = it },
+                            onSelect = {
+                                frequencyName = it.name
+                                intervalError = null
+                            },
                             height = 36.dp,
                             containerColor = GlassCanvasBg,
                             borderColor = GlassStrokeSoft,
-                            fontSize = 12.5.sp,
+                            fontSize = 11.5.sp,
                             modifier = Modifier.fillMaxWidth()
                         )
 
                         // Cycle-specific picker
                         when (frequency) {
                             ScheduleFrequency.DAILY -> Unit
-                            ScheduleFrequency.WEEKLY -> {
+                            ScheduleFrequency.INTERVAL -> {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(GlassCanvasBg)
+                                            .border(0.8.dp, GlassStrokeSoft, RoundedCornerShape(12.dp))
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "间隔天数",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = InkPrimary
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            IconButton(
+                                                onClick = {
+                                                    val cur = validIntervalDays ?: ScheduledBillPlanner.MIN_INTERVAL_DAYS
+                                                    setInterval((cur - 1).coerceAtLeast(ScheduledBillPlanner.MIN_INTERVAL_DAYS))
+                                                },
+                                                enabled = (validIntervalDays ?: ScheduledBillPlanner.MIN_INTERVAL_DAYS) > ScheduledBillPlanner.MIN_INTERVAL_DAYS,
+                                                modifier = Modifier
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                                    .background(GlassCardSolid)
+                                            ) {
+                                                Icon(Icons.Rounded.Remove, contentDescription = "减少一天", modifier = Modifier.size(16.dp), tint = InkPrimary)
+                                            }
+                                            OutlinedTextField(
+                                                value = intervalInput,
+                                                onValueChange = { raw ->
+                                                    // Never silently strip or truncate; keep raw text and validate strictly
+                                                    intervalInput = raw
+                                                    intervalError = if (raw.isBlank() || parseStrictIntervalDays(raw) == null) {
+                                                        "请输入 ${ScheduledBillPlanner.MIN_INTERVAL_DAYS}–${ScheduledBillPlanner.MAX_INTERVAL_DAYS} 天的整数"
+                                                    } else {
+                                                        null
+                                                    }
+                                                },
+                                                isError = intervalError != null,
+                                                singleLine = true,
+                                                suffix = { Text("天", fontSize = 12.sp) },
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                modifier = Modifier.width(92.dp)
+                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    val cur = validIntervalDays ?: ScheduledBillPlanner.MIN_INTERVAL_DAYS
+                                                    setInterval((cur + 1).coerceAtMost(ScheduledBillPlanner.MAX_INTERVAL_DAYS))
+                                                },
+                                                enabled = (validIntervalDays ?: ScheduledBillPlanner.MIN_INTERVAL_DAYS) < ScheduledBillPlanner.MAX_INTERVAL_DAYS,
+                                                modifier = Modifier
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                                    .background(GlassCardSolid)
+                                            ) {
+                                                Icon(Icons.Rounded.Add, contentDescription = "增加一天", modifier = Modifier.size(16.dp), tint = InkPrimary)
+                                            }
+                                        }
+                                    }
+                                    if (!intervalError.isNullOrBlank()) {
+                                        Text(
+                                            text = intervalError!!,
+                                            fontSize = 11.5.sp,
+                                            color = ExpenseRed,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        QUICK_INTERVAL_DAYS.forEach { d ->
+                                            FilterChip(
+                                                selected = validIntervalDays == d,
+                                                onClick = { setInterval(d) },
+                                                label = { Text("每${d}天", fontSize = 11.5.sp) },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    containerColor = GlassCanvasBg,
+                                                    labelColor = InkPrimary,
+                                                    selectedContainerColor = GlassPrimary,
+                                                    selectedLabelColor = Color.White
+                                                )
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = if (validIntervalDays != null) {
+                                            "从首次执行日起，固定每隔 $validIntervalDays 天循环入账（支持 2–365 天）。"
+                                        } else {
+                                            "请输入 2–365 之间的整数天数（每天请直接选择「每天」周期）。"
+                                        },
+                                        fontSize = 11.sp,
+                                        color = InkSecondary
+                                    )
+                                }
+                            }
+                            ScheduleFrequency.WEEKLY -> {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    // Adaptive FlowRow prevents clipping Sunday on narrow split-screen windows
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         WEEKDAY_BUTTONS.forEach { (isoDow, label) ->
                                             val active = ScheduledBillPlanner.isWeekdaySelected(weekdaysMask, isoDow)
@@ -501,7 +773,10 @@ fun ScheduledBillEditorSheet(
                                             }
                                         }
                                     }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
                                         FilterChip(
                                             selected = weekdaysMask == ScheduledBillPlanner.WEEKDAYS_WORKDAYS_MASK,
                                             onClick = { weekdaysMask = ScheduledBillPlanner.WEEKDAYS_WORKDAYS_MASK },
@@ -639,7 +914,7 @@ fun ScheduledBillEditorSheet(
                     }
                 }
 
-                // Amount & Title inputs
+                // Amount & Title inputs (strict raw validation: never silently strip/concat characters!)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -647,27 +922,36 @@ fun ScheduledBillEditorSheet(
                     OutlinedTextField(
                         value = amountInput,
                         onValueChange = { raw ->
-                            val clean = raw.filter { it.isDigit() || it == '.' }
-                            amountInput = clean
-                            validationError = null
+                            amountInput = raw
+                            amountError = if (raw.isNotBlank() && parseStrictScheduledAmountCents(raw) == null) {
+                                "金额格式错误，请使用数字和小数点（最多两位小数）"
+                            } else {
+                                null
+                            }
                         },
+                        isError = amountError != null,
                         label = { Text("金额 (元)") },
                         placeholder = { Text("例如 20.00") },
                         prefix = { Text("¥") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.weight(0.9f)
+                        modifier = Modifier.weight(0.95f)
                     )
                     OutlinedTextField(
                         value = title,
-                        onValueChange = {
-                            title = it
-                            validationError = null
-                        },
+                        onValueChange = { title = it },
                         label = { Text("名称 / 商户") },
                         placeholder = { Text("例如 转入小荷包") },
                         singleLine = true,
-                        modifier = Modifier.weight(1.3f)
+                        modifier = Modifier.weight(1.25f)
+                    )
+                }
+                if (!amountError.isNullOrBlank()) {
+                    Text(
+                        text = amountError!!,
+                        fontSize = 11.5.sp,
+                        color = ExpenseRed,
+                        fontWeight = FontWeight.Medium
                     )
                 }
 
@@ -694,7 +978,10 @@ fun ScheduledBillEditorSheet(
                                                 color = if (selected) GlassPrimary else GlassStrokeSoft,
                                                 shape = RoundedCornerShape(13.dp)
                                             )
-                                            .clickable { selectedCategoryId = cat.id }
+                                            .clickable {
+                                                selectedCategoryId = cat.id
+                                                generalError = null
+                                            }
                                             .padding(vertical = 7.dp, horizontal = 3.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
@@ -731,7 +1018,7 @@ fun ScheduledBillEditorSheet(
                         SCHEDULED_CHANNEL_OPTIONS.forEach { ch ->
                             FilterChip(
                                 selected = channel == ch,
-                                onClick = { channel = ch },
+                                onClick = { channelName = ch.name },
                                 label = { Text(ch.shortLabel, fontSize = 12.sp) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     containerColor = GlassCardSolid,
@@ -780,12 +1067,20 @@ fun ScheduledBillEditorSheet(
                     }
                 }
 
-                if (!validationError.isNullOrBlank()) {
+                if (!generalError.isNullOrBlank()) {
                     Text(
-                        text = validationError!!,
+                        text = generalError!!,
                         fontSize = 12.sp,
                         color = ExpenseRed,
                         fontWeight = FontWeight.Medium
+                    )
+                }
+
+                if (initialItem != null && onRunNow != null && isDirty) {
+                    Text(
+                        text = "当前表单有未保存修改，请先「保存修改」后再使用「立即记一笔」。",
+                        fontSize = 11.5.sp,
+                        color = InkSecondary
                     )
                 }
 
@@ -797,6 +1092,7 @@ fun ScheduledBillEditorSheet(
                     if (initialItem != null && onRunNow != null) {
                         OutlinedButton(
                             onClick = { onRunNow(initialItem) },
+                            enabled = !isDirty,
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -808,10 +1104,27 @@ fun ScheduledBillEditorSheet(
                         onClick = {
                             val cents = parsedAmountCents
                             val cat = selectedCategory
-                            when {
-                                cents == null -> validationError = "请输入正确的金额（大于 0，最多两位小数）"
-                                cat == null -> validationError = "请先选择一个分类"
-                                else -> onSave(
+                            val interval = validIntervalDays
+                            var hasErr = false
+                            if (cents == null) {
+                                amountError = "请输入正确的金额（大于 0，最多两位小数，不含逗号或符号）"
+                                hasErr = true
+                            }
+                            if (frequency == ScheduleFrequency.INTERVAL && interval == null) {
+                                intervalError = "请输入 ${ScheduledBillPlanner.MIN_INTERVAL_DAYS}–${ScheduledBillPlanner.MAX_INTERVAL_DAYS} 天的整数"
+                                hasErr = true
+                            }
+                            if (cat == null) {
+                                generalError = "请先选择一个分类"
+                                hasErr = true
+                            }
+                            if (!hasErr && cents != null && cat != null) {
+                                val submitInterval = if (frequency == ScheduleFrequency.INTERVAL) {
+                                    interval!!
+                                } else {
+                                    initialItem?.intervalDays ?: ScheduledBillPlanner.MIN_INTERVAL_DAYS
+                                }
+                                onSave(
                                     initialItem?.id,
                                     title.trim().ifBlank { cat.name },
                                     cents,
@@ -822,6 +1135,7 @@ fun ScheduledBillEditorSheet(
                                     frequency,
                                     weekdaysMask,
                                     dayOfMonth,
+                                    submitInterval,
                                     hour,
                                     minute,
                                     enabled
@@ -928,6 +1242,28 @@ fun ScheduledBillEditorSheet(
             },
             confirmButton = {
                 TextButton(onClick = { showDayOfMonthDialog = false }) { Text("关闭") }
+            }
+        )
+    }
+
+    if (showLeaveDraftConfirm && onManageExisting != null) {
+        AlertDialog(
+            onDismissRequest = { showLeaveDraftConfirm = false },
+            title = { Text("放弃当前填写内容？", fontWeight = FontWeight.Bold) },
+            text = { Text("当前新建的定时记账尚未保存，前往管理已有任务将丢失已填写内容。", fontSize = 13.5.sp) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showLeaveDraftConfirm = false
+                        onManageExisting()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = GlassPrimary, contentColor = Color.White)
+                ) {
+                    Text("继续前往")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLeaveDraftConfirm = false }) { Text("继续编辑") }
             }
         )
     }

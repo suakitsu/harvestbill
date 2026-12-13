@@ -86,9 +86,11 @@ data class ScheduledBillEntity(
     val categoryName: String,
     val paymentChannel: String,     // PaymentChannel.name
     val note: String = "",
-    val frequency: String = "DAILY", // ScheduleFrequency.name: DAILY / WEEKLY / MONTHLY
+    val frequency: String = "DAILY", // ScheduleFrequency.name: DAILY / INTERVAL / WEEKLY / MONTHLY
     val weekdaysMask: Int = 1,       // Bitmask for WEEKLY: bit 0=Mon .. bit 6=Sun
     val dayOfMonth: Int = 1,         // 1..31 for MONTHLY (clamped to month length on short months)
+    val intervalDays: Int = 2,       // 1..365 for INTERVAL (every N days)
+    val anchorDate: String = "",     // yyyy-MM-dd first occurrence for INTERVAL rhythm
     val hour: Int,                   // 0..23
     val minute: Int,                 // 0..59
     val enabled: Boolean = true,

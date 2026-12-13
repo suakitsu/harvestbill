@@ -52,12 +52,18 @@ enum class CaptureSource(val label: String) {
 
 enum class ScheduleFrequency(val label: String) {
     DAILY("每天"),
+    INTERVAL("每隔几天"),
     WEEKLY("每周"),
     MONTHLY("每月");
 
     companion object {
+        fun fromNameOrNull(name: String?): ScheduleFrequency? {
+            val normalized = name?.trim()?.uppercase(java.util.Locale.ROOT).orEmpty()
+            return entries.firstOrNull { it.name == normalized }
+        }
+
         fun fromName(name: String): ScheduleFrequency =
-            entries.firstOrNull { it.name == name } ?: DAILY
+            fromNameOrNull(name) ?: DAILY
     }
 }
 

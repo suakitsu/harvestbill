@@ -96,6 +96,7 @@ import com.pocket.autoledger.ui.components.AiVoiceAssistantSheet
 import com.pocket.autoledger.ui.components.InAppFloatingAiOrb
 import com.pocket.autoledger.ui.components.MinimalPlusIcon
 import com.pocket.autoledger.ui.components.QuickRecordSheet
+import com.pocket.autoledger.ui.components.ScheduledBillEditorSheet
 import com.pocket.autoledger.ui.screens.LedgerScreen
 import com.pocket.autoledger.ui.screens.SettingsScreen
 import com.pocket.autoledger.ui.screens.StatsScreen
@@ -170,6 +171,8 @@ private fun AutoLedgerRoot(
     if (safeSelectedTab != selectedTab) selectedTab = safeSelectedTab
     val visitedTabs = remember { mutableStateListOf(*listOf(0, safeSelectedTab).distinct().toTypedArray()) }
     var showQuickAdd by rememberSaveable { mutableStateOf(false) }
+    var showQuickScheduledEditor by rememberSaveable { mutableStateOf(false) }
+    var expandScheduledSignal by rememberSaveable { mutableIntStateOf(0) }
     var showVoiceAiSheet by rememberSaveable { mutableStateOf(false) }
     var editingAssistantDraft by remember { mutableStateOf<Pair<String, AssistantBillDraft>?>(null) }
     var showFarm by rememberSaveable { mutableStateOf(false) }
@@ -183,6 +186,7 @@ private fun AutoLedgerRoot(
     val snackbarHostState = remember { SnackbarHostState() }
     val toastMsg by viewModel.toastMessage.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val scheduledBills by viewModel.scheduledBills.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
     val missingMustCount = countMissingRequiredAutoPermissions(settings, health)
@@ -294,7 +298,11 @@ private fun AutoLedgerRoot(
                                 showHeaderAiShortcut = false
                             )
                             1 -> StatsScreen(viewModel)
-                            2 -> SettingsScreen(viewModel)
+                            2 -> SettingsScreen(
+                                viewModel = viewModel,
+                                autoExpandScheduledSignal = expandScheduledSignal,
+                                onScheduledNavigationConsumed = { expandScheduledSignal = 0 }
+                            )
                         }
                     }
                 }
@@ -311,7 +319,7 @@ private fun AutoLedgerRoot(
         )
 
         // In-App Draggable Liquid-Glass AI Floating Orb (0% background power; auto-hides inside fullscreen 2.5D Farm)
-        if (settings.floatingAiOrbEnabled && !showFarm && !showVoiceAiSheet && !showQuickAdd && editingAssistantDraft == null) {
+        if (settings.floatingAiOrbEnabled && !showFarm && !showVoiceAiSheet && !showQuickAdd && !showQuickScheduledEditor && editingAssistantDraft == null) {
             InAppFloatingAiOrb(
                 initialRightSide = settings.floatingOrbRightSide,
                 initialYFraction = settings.floatingOrbYFraction,
@@ -390,6 +398,44 @@ private fun AutoLedgerRoot(
             onSwitchToOcr = {
                 showQuickAdd = false
                 ocrImagePicker.launch("image/*")
+            },
+            onSwitchToScheduled = {
+                showQuickAdd = false
+                showQuickScheduledEditor = true
+            }
+        )
+    }
+
+    if (showQuickScheduledEditor) {
+        ScheduledBillEditorSheet(
+            initialItem = null,
+            initialPreset = null,
+            categories = categories,
+            existingCount = scheduledBills.size,
+            onManageExisting = {
+                showQuickScheduledEditor = false
+                expandScheduledSignal++
+                switchTab(2)
+            },
+            onDismiss = { showQuickScheduledEditor = false },
+            onSave = { existingId, title, amountCents, type, cat, channel, note, frequency, weekdaysMask, dayOfMonth, intervalDays, hour, minute, enabled ->
+                viewModel.saveScheduledBill(
+                    existingId = existingId,
+                    title = title,
+                    amountCents = amountCents,
+                    type = type,
+                    category = cat,
+                    channel = channel,
+                    note = note,
+                    frequency = frequency,
+                    weekdaysMask = weekdaysMask,
+                    dayOfMonth = dayOfMonth,
+                    intervalDays = intervalDays,
+                    hour = hour,
+                    minute = minute,
+                    enabled = enabled
+                )
+                showQuickScheduledEditor = false
             }
         )
     }

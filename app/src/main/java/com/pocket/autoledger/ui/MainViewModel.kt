@@ -299,7 +299,13 @@ private fun launchChecked(
 
     fun syncScheduledBills() {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { ScheduledBillScheduler.runDueAndReschedule(app) }
+            try {
+                ScheduledBillScheduler.runDueAndReschedule(app)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                android.util.Log.e("MainViewModel", "同步定时记账失败", e)
+            }
             _canScheduleExactAlarms.value = ScheduledBillScheduler.canScheduleExactAlarms(app)
         }
     }
@@ -315,6 +321,7 @@ private fun launchChecked(
         frequency: ScheduleFrequency,
         weekdaysMask: Int,
         dayOfMonth: Int,
+        intervalDays: Int,
         hour: Int,
         minute: Int,
         enabled: Boolean
@@ -331,6 +338,7 @@ private fun launchChecked(
                 frequency = frequency,
                 weekdaysMask = weekdaysMask,
                 dayOfMonth = dayOfMonth,
+                intervalDays = intervalDays,
                 hour = hour,
                 minute = minute,
                 enabled = enabled
@@ -743,8 +751,15 @@ private fun launchChecked(
         launchChecked(Dispatchers.IO) {
             runCatching { repository.importBackupJson(json) }
                 .onSuccess { (txCount, ruleCount) ->
-                    runCatching { ScheduledBillScheduler.rescheduleOnly(app) }
-                    postToast("恢复成功：导入 $txCount 条账单、$ruleCount 条自定义规则")
+                    try {
+                        ScheduledBillScheduler.rescheduleOnly(app)
+                        postToast("恢复成功：导入 $txCount 条账单、$ruleCount 条自定义规则")
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        android.util.Log.e("MainViewModel", "备份已恢复，但定时调度刷新失败", e)
+                        postToast("数据已恢复（$txCount 条账单），但定时调度刷新失败，请重进设置页重试")
+                    }
                 }
                 .onFailure {
                     if (it is CancellationException) throw it

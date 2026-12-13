@@ -88,17 +88,25 @@ class BootReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
+                try {
+                    ScheduledBillScheduler.runDueAndReschedule(app)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    android.util.Log.w("BootReceiver", "恢复定时记账失败：${e.javaClass.simpleName}")
+                }
                 if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-                    val settings = app.settingsStore.current()
-                    if (settings.keepAliveNotification && settings.autoLedgerEnabled) {
-                        KeepAliveForegroundService.syncState(app, true)
+                    try {
+                        val settings = app.settingsStore.current()
+                        if (settings.keepAliveNotification && settings.autoLedgerEnabled) {
+                            KeepAliveForegroundService.syncState(app, true)
+                        }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        android.util.Log.w("BootReceiver", "恢复守护服务失败：${e.javaClass.simpleName}")
                     }
                 }
-                ScheduledBillScheduler.runDueAndReschedule(app)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                android.util.Log.w("BootReceiver", "恢复守护或定时记账失败：${e.javaClass.simpleName}")
             } finally {
                 pending.finish()
             }
