@@ -14,6 +14,7 @@ import com.pocket.autoledger.data.db.AiChatSessionEntity
 import com.pocket.autoledger.data.db.CaptureLogEntity
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.CategoryTotal
+import com.pocket.autoledger.data.db.LedgerBookEntity
 import com.pocket.autoledger.data.db.MerchantRuleEntity
 import com.pocket.autoledger.data.db.ScheduledBillEntity
 import com.pocket.autoledger.data.db.TransactionEntity
@@ -36,6 +37,8 @@ import com.pocket.autoledger.service.AutoLedgerAccessibilityService
 import com.pocket.autoledger.service.KeepAliveForegroundService
 import com.pocket.autoledger.service.ScheduledBillPlanner
 import com.pocket.autoledger.service.ScheduledBillScheduler
+import com.pocket.autoledger.sync.AaSettlementSummary
+import com.pocket.autoledger.sync.SharedBookMergeEngine
 import com.pocket.autoledger.util.HyperOsHelper
 import com.pocket.autoledger.util.PermissionHealth
 import kotlinx.coroutines.CancellationException
@@ -44,6 +47,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -65,13 +69,15 @@ import java.time.ZoneId
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.first
 import java.math.BigInteger
 
 data class MonthSnapshot(
     val month: YearMonth,
     val transactions: List<TransactionEntity>,
-    val summary: MonthlySummary
+    val summary: MonthlySummary,
+    val bookId: String = LedgerBookEntity.PERSONAL_BOOK_ID
 )
 enum class BillTypeFilter(val label: String, val txType: TransactionType?) {
     ALL("全部", null),
@@ -129,6 +135,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AutoLedgerApp
     private val repository = app.repository
     private val settingsStore = app.settingsStore
+    private val sharedSyncManager = app.sharedSyncManager
 
     private val _selectedMonth = MutableStateFlow(YearMonth.now())
     val selectedMonth: StateFlow<YearMonth> = _selectedMonth.asStateFlow()
@@ -198,11 +205,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val scheduledBills: StateFlow<List<ScheduledBillEntity>> = repository.observeScheduledBills()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val ledgerBooks: StateFlow<List<LedgerBookEntity>> = repository.observeLedgerBooks()
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            listOf(LedgerBookEntity.personalDefault())
+        )
+
+    val activeBook: StateFlow<LedgerBookEntity> = combine(ledgerBooks, settings) { books, s ->
+        books.firstOrNull { it.bookId == s.activeBookId }
+            ?: books.firstOrNull { it.bookId == LedgerBookEntity.PERSONAL_BOOK_ID }
+            ?: LedgerBookEntity.personalDefault()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LedgerBookEntity.personalDefault())
+
+    val activeBookId: StateFlow<String> = activeBook
+        .map { it.bookId }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LedgerBookEntity.PERSONAL_BOOK_ID)
+
+    private val _syncingBookIds = MutableStateFlow<Set<String>>(emptySet())
+    val syncingBookIds: StateFlow<Set<String>> = _syncingBookIds.asStateFlow()
+
+    val isSyncingBook: StateFlow<Boolean> = combine(_syncingBookIds, activeBookId) { ids, active ->
+        active in ids
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    private val _isMutatingBook = MutableStateFlow(false)
+    val isMutatingBook: StateFlow<Boolean> = _isMutatingBook.asStateFlow()
+
+    private val _isTestingWebDav = MutableStateFlow(false)
+    val isTestingWebDav: StateFlow<Boolean> = _isTestingWebDav.asStateFlow()
+
+    private val autoSyncJobs = ConcurrentHashMap<String, Job>()
+    private val pendingSyncBooks = ConcurrentHashMap.newKeySet<String>()
+
+    private suspend fun currentActiveBook(): LedgerBookEntity {
+        val desiredId = settingsStore.current().activeBookId
+        return repository.getLedgerBook(desiredId)
+            ?: repository.getLedgerBook(LedgerBookEntity.PERSONAL_BOOK_ID)
+            ?: LedgerBookEntity.personalDefault()
+    }
+
     val ruleEngineStatus: StateFlow<RuleEngineStatus> = DynamicRuleEngine.status
     private val _ruleUpdating = MutableStateFlow(false)
     val ruleUpdating: StateFlow<Boolean> = _ruleUpdating.asStateFlow()
 
-    private fun snapshot(month: YearMonth, rows: List<TransactionEntity>): MonthSnapshot {
+    private fun snapshot(
+        month: YearMonth,
+        rows: List<TransactionEntity>,
+        bookId: String = LedgerBookEntity.PERSONAL_BOOK_ID
+    ): MonthSnapshot {
         var expense = 0L
         var income = 0L
         var other = 0L
@@ -213,12 +265,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 TransactionType.TRANSFER -> other += tx.amountCents
             }
         }
-        return MonthSnapshot(month, rows, MonthlySummary(expense, income, other))
+        return MonthSnapshot(month, rows, MonthlySummary(expense, income, other), bookId)
     }
 
-    val monthSnapshot: StateFlow<MonthSnapshot> = _selectedMonth.flatMapLatest { month ->
+    val monthSnapshot: StateFlow<MonthSnapshot> = combine(_selectedMonth, activeBookId) { month, bookId ->
+        month to bookId
+    }.flatMapLatest { (month, bookId) ->
         val (start, end) = monthRangeMillis(month)
-        repository.observeTransactionsInRange(start, end).map { snapshot(month, it) }
+        repository.observeTransactionsInRangeForBook(bookId, start, end).map { snapshot(month, it, bookId) }
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000),
             MonthSnapshot(_selectedMonth.value, emptyList(), MonthlySummary()))
@@ -227,11 +281,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .map { it.transactions }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val activeAaSettlement: StateFlow<AaSettlementSummary> = combine(monthSnapshot, activeBook) { snap, book ->
+        if (book.isShared && snap.bookId == book.bookId) {
+            SharedBookMergeEngine.computeAaSettlement(snap.transactions)
+        } else {
+            AaSettlementSummary()
+        }
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AaSettlementSummary())
+
     // 助手可在没有界面订阅时工作；不能把 StateFlow 的初始空列表当作查询结果。
     private suspend fun readMonthSnapshot(): MonthSnapshot {
         val month = _selectedMonth.value
+        val book = currentActiveBook()
         val (start, end) = monthRangeMillis(month)
-        return snapshot(month, repository.observeTransactionsInRange(start, end).first())
+        return snapshot(month, repository.observeTransactionsInRangeForBook(book.bookId, start, end).first(), book.bookId)
     }
 
     private fun percent(part: Long, total: Long): BigInteger =
@@ -241,12 +305,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // 仅观察当前月流水用于日小计，避免搜索首次键入即拉取全库流水导致主线程卡顿。
     val ledgerDayRows: StateFlow<List<TransactionEntity>> = monthlyTransactions
     @OptIn(FlowPreview::class)
-    private val baseTransactions = _searchQuery
-        .map { it.trim() }
-        .distinctUntilChanged()
-        .debounce { q -> if (q.isEmpty()) 0L else 200L }
-        .flatMapLatest { q ->
-            if (q.isEmpty()) monthlyTransactions else repository.searchTransactions(q)
+    private val baseTransactions = combine(
+        _searchQuery
+            .map { it.trim() }
+            .distinctUntilChanged()
+            .debounce { q -> if (q.isEmpty()) 0L else 200L },
+        activeBookId
+    ) { q, bookId -> q to bookId }
+        .flatMapLatest { (q, bookId) ->
+            if (q.isEmpty()) monthlyTransactions else repository.searchTransactionsInBook(bookId, q)
         }
 
     val displayedTransactions: StateFlow<List<TransactionEntity>> = combine(
@@ -261,15 +328,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val monthlySummary: StateFlow<MonthlySummary> = monthSnapshot.map { it.summary }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MonthlySummary())
 
-    val categoryTotals: StateFlow<List<CategoryTotal>> = combine(_selectedMonth, _statsFilter) { ym, filter ->
-        ym to filter
-    }.flatMapLatest { (ym, filter) ->
+    val categoryTotals: StateFlow<List<CategoryTotal>> = combine(_selectedMonth, _statsFilter, activeBookId) { ym, filter, bookId ->
+        Triple(ym, filter, bookId)
+    }.flatMapLatest { (ym, filter, bookId) ->
         val (start, end) = monthRangeMillis(ym)
         val targetType = filter.txType
         if (targetType == null) {
-            repository.observeAllCategoryTotals(start, end)
+            repository.observeAllCategoryTotalsForBook(bookId, start, end)
         } else {
-            repository.observeCategoryTotals(targetType, start, end)
+            repository.observeCategoryTotalsForBook(bookId, targetType, start, end)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 private fun launchChecked(
@@ -417,10 +484,21 @@ private fun launchChecked(
         channel: PaymentChannel,
         paymentMethod: String,
         note: String,
-        timestamp: Long
+        timestamp: Long,
+        targetBookId: String? = null
     ) {
         launchChecked {
+            val deviceId = settingsStore.getOrCreateDeviceId()
             if (existingId == null || existingId == 0L) {
+                val book = if (!targetBookId.isNullOrBlank()) {
+                    repository.getLedgerBook(targetBookId)
+                        ?: run {
+                            postToast("目标账本已不存在，请重新选择账本")
+                            return@launchChecked
+                        }
+                } else {
+                    currentActiveBook()
+                }
                 repository.insertTransaction(
                     TransactionEntity(
                         amountCents = amountCents,
@@ -432,15 +510,19 @@ private fun launchChecked(
                         paymentMethod = paymentMethod,
                         note = note,
                         timestamp = timestamp,
-                        captureSource = CaptureSource.MANUAL.name
+                        captureSource = CaptureSource.MANUAL.name,
+                        bookId = book.bookId,
+                        memberName = if (book.isShared) book.memberNickname else "",
+                        originDeviceId = deviceId
                     )
                 )
-                postToast("已保存记账")
+                postToast(if (book.isShared) "已记入共享账本「${book.name}」" else "已保存记账")
+                if (book.isShared) scheduleSharedBookAutoSync(book.bookId)
             } else {
                 // Always load the authoritative entity from DB so editing a cross-month search result
                 // never wipes captureSource, rawSummary, fingerprint, or isPinned!
                 val old = repository.getTransactionById(existingId)
-                if (old == null) {
+                if (old == null || old.deletedAt > 0L) {
                     postToast("该账单已被删除，无法更新")
                     return@launchChecked
                 }
@@ -455,8 +537,11 @@ private fun launchChecked(
                     note = note,
                     timestamp = timestamp
                 )
-                repository.updateTransaction(updated, learnMerchant = true)
+                repository.updateTransaction(updated, learnMerchant = true, actorDeviceId = deviceId)
                 postToast("已更新账单，并记住该商户分类")
+                if (old.bookId != LedgerBookEntity.PERSONAL_BOOK_ID) {
+                    scheduleSharedBookAutoSync(old.bookId)
+                }
             }
         }
     }
@@ -466,14 +551,275 @@ private fun launchChecked(
             val nextPinned = !tx.isPinned
             repository.setTransactionPinned(tx.id, nextPinned)
             postToast(if (nextPinned) "已置顶该账单" else "已取消置顶")
+            if (tx.bookId != LedgerBookEntity.PERSONAL_BOOK_ID) {
+                scheduleSharedBookAutoSync(tx.bookId)
+            }
         }
     }
 
     fun deleteTransaction(tx: TransactionEntity) {
         launchChecked {
-            repository.deleteTransaction(tx)
+            val deviceId = settingsStore.getOrCreateDeviceId()
+            repository.deleteTransaction(tx, actorDeviceId = deviceId)
             postToast("已删除账单")
+            if (tx.bookId != LedgerBookEntity.PERSONAL_BOOK_ID) {
+                scheduleSharedBookAutoSync(tx.bookId)
+            }
         }
+    }
+
+    // ==================== 多账本与共享 WebDAV 同步 ====================
+
+    fun selectLedgerBook(bookId: String, onSelected: () -> Unit = {}) {
+        launchChecked {
+            val target = repository.getLedgerBook(bookId) ?: LedgerBookEntity.personalDefault()
+            settingsStore.update { it.copy(activeBookId = target.bookId) }
+            onSelected()
+            if (target.isShared) {
+                postToast("已切换至共享账本「${target.name}」")
+                syncSharedBook(target.bookId, silent = true)
+            } else {
+                postToast("已切换至「${target.name}」")
+            }
+        }
+    }
+
+    fun testWebDavConnection(
+        url: String,
+        username: String,
+        password: String,
+        onResult: (Result<String>) -> Unit
+    ) {
+        if (!_isTestingWebDav.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = sharedSyncManager.testWebDavConnection(url, username, password)
+                withContext(Dispatchers.Main) { onResult(res) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { onResult(Result.failure(e)) }
+            } finally {
+                _isTestingWebDav.value = false
+            }
+        }
+    }
+
+    fun createSharedWebDavBook(
+        bookName: String,
+        memberNickname: String,
+        webdavUrl: String,
+        webdavUsername: String,
+        webdavPassword: String,
+        onDone: (Result<LedgerBookEntity>) -> Unit
+    ) {
+        if (!_isMutatingBook.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val created = sharedSyncManager.createSharedWebDavBook(
+                    bookName = bookName,
+                    memberNickname = memberNickname,
+                    webdavUrl = webdavUrl,
+                    webdavUsername = webdavUsername,
+                    webdavPassword = webdavPassword
+                )
+                settingsStore.update { it.copy(activeBookId = created.bookId) }
+                postToast("已创建共享账本「${created.name}」，可复制口令邀请对方加入")
+                withContext(Dispatchers.Main) { onDone(Result.success(created)) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                postToast("创建失败：${e.message ?: "请检查网盘地址与密码"}")
+                withContext(Dispatchers.Main) { onDone(Result.failure(e)) }
+            } finally {
+                _isMutatingBook.value = false
+            }
+        }
+    }
+
+    fun joinSharedBookByInvite(
+        rawInviteText: String,
+        memberNickname: String,
+        onDone: (Result<LedgerBookEntity>) -> Unit
+    ) {
+        if (!_isMutatingBook.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val (book, syncRes) = sharedSyncManager.joinSharedBookByInvite(rawInviteText, memberNickname)
+                settingsStore.update { it.copy(activeBookId = book.bookId) }
+                postToast("已加入「${book.name}」· ${syncRes.summaryText()}")
+                withContext(Dispatchers.Main) { onDone(Result.success(book)) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                postToast("加入失败：${e.message ?: "口令无效或网络异常"}")
+                withContext(Dispatchers.Main) { onDone(Result.failure(e)) }
+            } finally {
+                _isMutatingBook.value = false
+            }
+        }
+    }
+
+    fun updateSharedBookProfile(
+        bookId: String,
+        newName: String,
+        newNickname: String,
+        newWebdavUrl: String?,
+        newUsername: String?,
+        newPassword: String?,
+        onDone: (Result<LedgerBookEntity>) -> Unit
+    ) {
+        if (!_isMutatingBook.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val updated = sharedSyncManager.updateSharedBookProfile(
+                    bookId = bookId,
+                    newName = newName,
+                    newNickname = newNickname,
+                    newWebdavUrl = newWebdavUrl,
+                    newUsername = newUsername,
+                    newPassword = newPassword
+                )
+                postToast("已保存「${updated.name}」配置")
+                withContext(Dispatchers.Main) { onDone(Result.success(updated)) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                postToast("更新失败：${e.message ?: "请检查参数"}")
+                withContext(Dispatchers.Main) { onDone(Result.failure(e)) }
+            } finally {
+                _isMutatingBook.value = false
+            }
+        }
+    }
+
+    fun checkBookHasUnsyncedChanges(bookId: String, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dirty = runCatching {
+                repository.hasUnsyncedChangesForBook(bookId) ||
+                    bookId in _syncingBookIds.value ||
+                    autoSyncJobs[bookId]?.isActive == true
+            }.getOrDefault(false)
+            withContext(Dispatchers.Main) { onResult(dirty) }
+        }
+    }
+
+    fun syncThenDeleteSharedBook(bookId: String, onDone: (Result<Unit>) -> Unit) {
+        if (!_isMutatingBook.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                autoSyncJobs.remove(bookId)?.cancel()
+                pendingSyncBooks.remove(bookId)
+                sharedSyncManager.syncSharedBook(bookId)
+                if (settingsStore.current().activeBookId == bookId) {
+                    settingsStore.update { it.copy(activeBookId = LedgerBookEntity.PERSONAL_BOOK_ID) }
+                }
+                val target = repository.getLedgerBook(bookId)
+                repository.deleteSharedBookLocally(bookId)
+                postToast("已同步最新改动并退出「${target?.name ?: "共享账本"}」")
+                withContext(Dispatchers.Main) { onDone(Result.success(Unit)) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                postToast("同步失败，已保留本地数据：${e.message ?: "网络异常"}")
+                withContext(Dispatchers.Main) { onDone(Result.failure(e)) }
+            } finally {
+                _isMutatingBook.value = false
+            }
+        }
+    }
+
+    fun deleteSharedBook(bookId: String) {
+        launchChecked(Dispatchers.IO) {
+            val target = repository.getLedgerBook(bookId) ?: return@launchChecked
+            if (!target.isShared || target.bookId == LedgerBookEntity.PERSONAL_BOOK_ID) {
+                postToast("个人账本不可删除")
+                return@launchChecked
+            }
+            autoSyncJobs.remove(bookId)?.cancel()
+            pendingSyncBooks.remove(bookId)
+            if (settingsStore.current().activeBookId == bookId) {
+                settingsStore.update { it.copy(activeBookId = LedgerBookEntity.PERSONAL_BOOK_ID) }
+            }
+            repository.deleteSharedBookLocally(bookId)
+            postToast("已退出并移除本地共享账本「${target.name}」")
+        }
+    }
+
+    fun buildSharedInviteMessage(bookId: String, onReady: (Result<String>) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching { sharedSyncManager.buildInviteMessage(bookId) }
+            res.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            withContext(Dispatchers.Main) { onReady(res) }
+        }
+    }
+
+    fun syncSharedBook(bookId: String? = null, silent: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val targetId = bookId ?: currentActiveBook().bookId
+            val book = repository.getLedgerBook(targetId)
+            if (book == null || !book.isShared) {
+                if (!silent) postToast("当前为本地个人账本，无需云端同步")
+                return@launch
+            }
+            // Per-book atomic coordinator: if already running, queue one follow-up pass instead of dropping!
+            var acquired = false
+            _syncingBookIds.update { current ->
+                if (book.bookId in current) {
+                    pendingSyncBooks.add(book.bookId)
+                    current
+                } else {
+                    acquired = true
+                    current + book.bookId
+                }
+            }
+            if (!acquired) return@launch
+
+            try {
+                var currentSilent = silent
+                while (true) {
+                    pendingSyncBooks.remove(book.bookId)
+                    try {
+                        val res = sharedSyncManager.syncSharedBook(book.bookId)
+                        if (!currentSilent || res.insertedCount > 0 || res.updatedCount > 0 || res.deletedCount > 0) {
+                            postToast("「${res.bookName}」${res.summaryText()}")
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        if (!currentSilent) {
+                            postToast("同步失败：${e.message ?: "网络异常"}")
+                        }
+                        break
+                    }
+                    if (!pendingSyncBooks.remove(book.bookId)) break
+                    currentSilent = true
+                }
+            } finally {
+                _syncingBookIds.update { it - book.bookId }
+            }
+        }
+    }
+
+    fun syncActiveSharedBookIfStale(minIntervalMs: Long = 20_000L) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val book = currentActiveBook()
+            if (!book.isShared) return@launch
+            val elapsed = System.currentTimeMillis() - book.lastSyncAt
+            if (elapsed >= minIntervalMs) {
+                syncSharedBook(book.bookId, silent = true)
+            }
+        }
+    }
+
+    private fun scheduleSharedBookAutoSync(bookId: String) {
+        if (bookId == LedgerBookEntity.PERSONAL_BOOK_ID) return
+        autoSyncJobs[bookId]?.cancel()
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            delay(1_600L)
+            syncSharedBook(bookId, silent = true)
+        }
+        autoSyncJobs[bookId] = job
     }
 
     fun addCategory(name: String, type: TransactionType, iconKey: String, colorHex: Long) {
@@ -1540,6 +1886,8 @@ private fun exportCandidate(path: String): File {
     ): StewardUndoSnapshot? = repository.runInTransaction {
         when (card.kind) {
             StewardActionKind.ADD_BILLS -> {
+                val book = currentActiveBook()
+                val deviceId = settingsStore.getOrCreateDeviceId()
                 val inserted = mutableListOf<Long>()
                 card.billsToAdd.forEach { d ->
                     val newId = repository.insertTransaction(
@@ -1553,10 +1901,16 @@ private fun exportCandidate(path: String): File {
                             paymentMethod = "",
                             note = d.note,
                             timestamp = d.timestamp,
-                            captureSource = d.captureSource.name
+                            captureSource = d.captureSource.name,
+                            bookId = book.bookId,
+                            memberName = if (book.isShared) book.memberNickname else "",
+                            originDeviceId = deviceId
                         )
                     )
                     if (newId > 0L) inserted += newId
+                }
+                if (book.isShared && inserted.isNotEmpty()) {
+                    scheduleSharedBookAutoSync(book.bookId)
                 }
                 StewardUndoSnapshot.InsertedIds(inserted)
             }
@@ -1910,6 +2264,8 @@ private fun exportCandidate(path: String): File {
     ) {
         val sid = _activeSessionId.value ?: return
         launchChecked {
+            val book = currentActiveBook()
+            val deviceId = settingsStore.getOrCreateDeviceId()
             val changed = repository.runInTransaction {
                 val row = repository.getChatMessages(sid).firstOrNull { it.id == messageId }
                     ?: error("消息已不存在，请重新打开对话")
@@ -1925,7 +2281,10 @@ private fun exportCandidate(path: String): File {
                             categoryId = d.categoryId, categoryName = d.categoryName,
                             merchant = d.merchant.ifBlank { d.categoryName },
                             paymentChannel = d.channel.name, paymentMethod = paymentMethod,
-                            note = d.note, timestamp = d.timestamp, captureSource = d.captureSource.name
+                            note = d.note, timestamp = d.timestamp, captureSource = d.captureSource.name,
+                            bookId = book.bookId,
+                            memberName = if (book.isShared) book.memberNickname else "",
+                            originDeviceId = deviceId
                         ))
                         check(id > 0L) { "账单未写入" }
                         d.copy(saved = true)
@@ -1939,6 +2298,9 @@ private fun exportCandidate(path: String): File {
                 updates
             }
             if (changed.isEmpty()) return@launchChecked
+            if (!dismiss && book.isShared) {
+                scheduleSharedBookAutoSync(book.bookId)
+            }
             if (_activeSessionId.value == sid) {
                 updateStreamingMessage(messageId) { m ->
                     m.copy(bills = m.bills.map { changed[it.id] ?: it })

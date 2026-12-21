@@ -31,10 +31,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -64,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.model.MoneyFormat
 import com.pocket.autoledger.data.model.TransactionType
+import com.pocket.autoledger.sync.AaSettlementSummary
 import com.pocket.autoledger.ui.BillTypeFilter
 import com.pocket.autoledger.ui.MainViewModel
 import com.pocket.autoledger.ui.components.GlassBrandLogo
@@ -84,12 +90,17 @@ private data class StatsTotal(
     val totalCents: Long, val count: Int
 )
 @Composable
-fun StatsScreen(viewModel: MainViewModel) {
+fun StatsScreen(
+    viewModel: MainViewModel,
+    onOpenBookManager: () -> Unit = {}
+) {
     val snap by viewModel.monthSnapshot.collectAsStateWithLifecycle()
     val (selectedMonth, transactions, summary) = snap
+    val activeBook by viewModel.activeBook.collectAsStateWithLifecycle()
+    val aaSettlement by viewModel.activeAaSettlement.collectAsStateWithLifecycle()
     val statsFilter by viewModel.statsFilter.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
-    var highlightedCategoryId by remember(selectedMonth, statsFilter) {
+    var highlightedCategoryId by remember(selectedMonth, statsFilter, activeBook.bookId) {
         mutableStateOf<Pair<String, Long>?>(null)
     }
     val categoryMap = remember(categories) { categories.associateBy { it.id } }
@@ -174,16 +185,36 @@ val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = GlassPrimarySoft,
-                    border = BorderStroke(0.8.dp, GlassCardBorder)
+                    color = if (activeBook.isShared) GlassPrimarySoft else GlassCardBg,
+                    border = BorderStroke(0.8.dp, if (activeBook.isShared) GlassPrimary.copy(alpha = 0.35f) else GlassCardBorder),
+                    modifier = Modifier.clickable(onClick = onOpenBookManager)
                 ) {
-                    Text(
-                        text = "${statsFilter.label} · ${filteredTransactions.size}笔",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = GlassPrimary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (activeBook.isShared) Icons.Rounded.Group else Icons.Rounded.Person,
+                            contentDescription = "切换账本",
+                            tint = GlassPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "${activeBook.name} · ${filteredTransactions.size}笔",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = GlassPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = GlassPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                 }
             }
         }
@@ -284,6 +315,16 @@ val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
                         )
                     }
                 }
+            }
+        }
+
+        // Shared Book Member Spending & AA Settlement Card
+        if (activeBook.isShared) {
+            item {
+                SharedBookAaCard(
+                    bookName = activeBook.name,
+                    settlement = aaSettlement
+                )
             }
         }
 
@@ -620,6 +661,181 @@ private fun DailyBarChart(
                 size = Size(barWidth, barHeight),
                 cornerRadius = CornerRadius(6f, 6f)
             )
+        }
+    }
+}
+
+@Composable
+private fun SharedBookAaCard(
+    bookName: String,
+    settlement: AaSettlementSummary
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+        border = BorderStroke(1.dp, GlassCardBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Group,
+                        contentDescription = null,
+                        tint = GlassPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "成员支出与 AA 结算",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = InkPrimary
+                    )
+                }
+                if (settlement.members.isNotEmpty()) {
+                    Text(
+                        text = "人均 ¥${MoneyFormat.centsToYuanString(settlement.averagePerMemberCents)}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GlassPrimary
+                    )
+                }
+            }
+
+            if (settlement.members.isEmpty()) {
+                Text(
+                    text = "共享账本「$bookName」本月暂无成员支出记录，记一笔或同步后即可自动统计成员占比与 AA 结账方案。",
+                    fontSize = 12.sp,
+                    color = InkSecondary
+                )
+            } else {
+                val total = settlement.totalExpenseCents.coerceAtLeast(1L)
+                val palette = listOf(
+                    GlassPrimary,
+                    Color(0xFF0EA5E9),
+                    Color(0xFF10B981),
+                    Color(0xFFF59E0B),
+                    Color(0xFF8B5CF6)
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    settlement.members.forEachIndexed { idx, member ->
+                        val ratio = (member.expenseCents.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        val pct = Math.round(ratio * 100f)
+                        val barTint = palette[idx % palette.size]
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${member.memberName}（${member.count}笔 · ${pct}%）",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = InkPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "¥${MoneyFormat.centsToYuanString(member.expenseCents)}",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = InkPrimary
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { ratio },
+                                color = barTint,
+                                trackColor = Color(0x140F172A),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                            )
+                        }
+                    }
+                }
+
+                if (settlement.members.size >= 2) {
+                    HorizontalDivider(color = GlassStrokeSoft)
+                    if (settlement.transfers.isEmpty()) {
+                        Text(
+                            text = "本月各位成员支出已持平，无需额外转账结算。",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = IncomeGreen
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "AA 建议结算方案",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = InkSecondary
+                            )
+                            settlement.transfers.forEach { t ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = GlassPrimarySoft,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = t.fromMember,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = InkPrimary
+                                            )
+                                            Icon(
+                                                Icons.AutoMirrored.Rounded.ArrowForward,
+                                                contentDescription = "转给",
+                                                tint = GlassPrimary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = t.toMember,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = InkPrimary
+                                            )
+                                        }
+                                        Text(
+                                            text = "¥${MoneyFormat.centsToYuanString(t.amountCents)}",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = GlassPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -13,6 +13,7 @@ import com.pocket.autoledger.parser.DynamicRuleEngine
 import com.pocket.autoledger.service.BillCaptureCoordinator
 import com.pocket.autoledger.service.KeepAliveForegroundService
 import com.pocket.autoledger.service.ScheduledBillScheduler
+import com.pocket.autoledger.sync.SharedLedgerSyncManager
 import com.pocket.autoledger.util.NotificationHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +33,9 @@ class AutoLedgerApp : Application() {
     val farmEngine: FarmEngine by lazy { FarmEngine(database) }
     val repository: LedgerRepository by lazy {
         LedgerRepository(database).also { it.changeListener = farmEngine }
+    }
+    val sharedSyncManager: SharedLedgerSyncManager by lazy {
+        SharedLedgerSyncManager(repository, settingsStore)
     }
     val ocrEngine: OfflineOcrEngine by lazy { OfflineOcrEngine() }
     val aiClient: AiCategoryClient by lazy { AiCategoryClient() }

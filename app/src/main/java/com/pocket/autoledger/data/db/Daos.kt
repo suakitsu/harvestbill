@@ -51,7 +51,7 @@ interface TransactionDao {
     @Query(
         """
         SELECT * FROM transactions
-        WHERE timestamp >= :startMs AND timestamp < :endMs
+        WHERE deletedAt = 0 AND timestamp >= :startMs AND timestamp < :endMs
         ORDER BY isPinned DESC, timestamp DESC, id DESC
         """
     )
@@ -59,13 +59,24 @@ interface TransactionDao {
 
     @Query(
         """
+        SELECT * FROM transactions
+        WHERE bookId = :bookId AND deletedAt = 0 AND timestamp >= :startMs AND timestamp < :endMs
+        ORDER BY isPinned DESC, timestamp DESC, id DESC
+        """
+    )
+    fun observeInRangeForBook(bookId: String, startMs: Long, endMs: Long): Flow<List<TransactionEntity>>
+
+    @Query(
+        """
         SELECT t.* FROM transactions AS t
         CROSS JOIN (
             SELECT '%' || replace(replace(replace(:query, '\', '\\'), '%', '\%'), '_', '\_') || '%' AS pattern
         ) AS q
-        WHERE t.merchant LIKE q.pattern ESCAPE '\'
+        WHERE t.deletedAt = 0
+          AND (t.merchant LIKE q.pattern ESCAPE '\'
            OR t.categoryName LIKE q.pattern ESCAPE '\'
            OR t.note LIKE q.pattern ESCAPE '\'
+           OR t.memberName LIKE q.pattern ESCAPE '\')
         ORDER BY t.isPinned DESC, t.timestamp DESC, t.id DESC
         LIMIT 200
         """
@@ -74,15 +85,41 @@ interface TransactionDao {
 
     @Query(
         """
+        SELECT t.* FROM transactions AS t
+        CROSS JOIN (
+            SELECT '%' || replace(replace(replace(:query, '\', '\\'), '%', '\%'), '_', '\_') || '%' AS pattern
+        ) AS q
+        WHERE t.bookId = :bookId AND t.deletedAt = 0
+          AND (t.merchant LIKE q.pattern ESCAPE '\'
+           OR t.categoryName LIKE q.pattern ESCAPE '\'
+           OR t.note LIKE q.pattern ESCAPE '\'
+           OR t.memberName LIKE q.pattern ESCAPE '\')
+        ORDER BY t.isPinned DESC, t.timestamp DESC, t.id DESC
+        LIMIT 200
+        """
+    )
+    fun searchInBook(bookId: String, query: String): Flow<List<TransactionEntity>>
+
+    @Query(
+        """
         SELECT * FROM transactions
-        WHERE timestamp >= :startMs AND timestamp < :endMs
+        WHERE deletedAt = 0 AND timestamp >= :startMs AND timestamp < :endMs
         ORDER BY timestamp DESC, id DESC
         """
     )
     suspend fun getInRange(startMs: Long, endMs: Long): List<TransactionEntity>
 
-    @Query("SELECT * FROM transactions ORDER BY timestamp DESC, id DESC")
+    @Query("SELECT * FROM transactions WHERE deletedAt = 0 ORDER BY timestamp DESC, id DESC")
     suspend fun getAll(): List<TransactionEntity>
+
+    @Query("SELECT * FROM transactions WHERE bookId = :bookId AND deletedAt = 0 ORDER BY timestamp DESC, id DESC")
+    suspend fun getAllActiveForBook(bookId: String): List<TransactionEntity>
+
+    @Query("SELECT * FROM transactions WHERE bookId = :bookId ORDER BY updatedAt ASC, id ASC")
+    suspend fun getAllForBookIncludingDeleted(bookId: String): List<TransactionEntity>
+
+    @Query("SELECT * FROM transactions WHERE bookId = :bookId AND syncUuid = :syncUuid LIMIT 1")
+    suspend fun findByBookAndSyncUuid(bookId: String, syncUuid: String): TransactionEntity?
 
     @Query("SELECT * FROM transactions WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): TransactionEntity?
@@ -90,7 +127,7 @@ interface TransactionDao {
     @Query(
         """
         SELECT * FROM transactions
-        WHERE fingerprint = :fingerprint AND timestamp >= :sinceMs
+        WHERE deletedAt = 0 AND fingerprint = :fingerprint AND timestamp >= :sinceMs
         ORDER BY timestamp DESC
         LIMIT 1
         """
@@ -100,7 +137,7 @@ interface TransactionDao {
     @Query(
         """
         SELECT * FROM transactions
-        WHERE fingerprint = :fingerprint AND timestamp >= :minMs AND timestamp <= :maxMs
+        WHERE deletedAt = 0 AND fingerprint = :fingerprint AND timestamp >= :minMs AND timestamp <= :maxMs
         ORDER BY timestamp DESC
         LIMIT 10
         """
@@ -110,7 +147,7 @@ interface TransactionDao {
     @Query(
         """
         SELECT * FROM transactions
-        WHERE type = :type AND amountCents = :amountCents AND timestamp >= :sinceMs
+        WHERE deletedAt = 0 AND type = :type AND amountCents = :amountCents AND timestamp >= :sinceMs
         ORDER BY timestamp DESC
         LIMIT 1
         """
@@ -120,7 +157,7 @@ interface TransactionDao {
     @Query(
         """
         SELECT * FROM transactions
-        WHERE type = :type AND amountCents = :amountCents AND timestamp >= :minMs AND timestamp <= :maxMs
+        WHERE deletedAt = 0 AND type = :type AND amountCents = :amountCents AND timestamp >= :minMs AND timestamp <= :maxMs
         ORDER BY timestamp DESC
         LIMIT 10
         """
@@ -131,7 +168,7 @@ interface TransactionDao {
         """
         SELECT categoryId, categoryName, type, SUM(amountCents) AS totalCents, COUNT(*) AS count
         FROM transactions
-        WHERE type = :type AND timestamp >= :startMs AND timestamp < :endMs
+        WHERE deletedAt = 0 AND type = :type AND timestamp >= :startMs AND timestamp < :endMs
         GROUP BY categoryId, categoryName, type
         ORDER BY totalCents DESC
         """
@@ -142,12 +179,34 @@ interface TransactionDao {
         """
         SELECT categoryId, categoryName, type, SUM(amountCents) AS totalCents, COUNT(*) AS count
         FROM transactions
-        WHERE timestamp >= :startMs AND timestamp < :endMs
+        WHERE bookId = :bookId AND deletedAt = 0 AND type = :type AND timestamp >= :startMs AND timestamp < :endMs
+        GROUP BY categoryId, categoryName, type
+        ORDER BY totalCents DESC
+        """
+    )
+    fun observeCategoryTotalsForBook(bookId: String, type: String, startMs: Long, endMs: Long): Flow<List<CategoryTotal>>
+
+    @Query(
+        """
+        SELECT categoryId, categoryName, type, SUM(amountCents) AS totalCents, COUNT(*) AS count
+        FROM transactions
+        WHERE deletedAt = 0 AND timestamp >= :startMs AND timestamp < :endMs
         GROUP BY categoryId, categoryName, type
         ORDER BY totalCents DESC
         """
     )
     fun observeAllCategoryTotals(startMs: Long, endMs: Long): Flow<List<CategoryTotal>>
+
+    @Query(
+        """
+        SELECT categoryId, categoryName, type, SUM(amountCents) AS totalCents, COUNT(*) AS count
+        FROM transactions
+        WHERE bookId = :bookId AND deletedAt = 0 AND timestamp >= :startMs AND timestamp < :endMs
+        GROUP BY categoryId, categoryName, type
+        ORDER BY totalCents DESC
+        """
+    )
+    fun observeAllCategoryTotalsForBook(bookId: String, startMs: Long, endMs: Long): Flow<List<CategoryTotal>>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(transaction: TransactionEntity): Long
@@ -177,8 +236,17 @@ interface TransactionDao {
     @Update
     suspend fun update(transaction: TransactionEntity)
 
-    @Query("UPDATE transactions SET isPinned = :pinned WHERE id = :id")
-    suspend fun setPinned(id: Long, pinned: Boolean)
+    @Query("UPDATE transactions SET isPinned = :pinned, updatedAt = MAX(updatedAt + 1, :updatedAt) WHERE id = :id AND deletedAt = 0")
+    suspend fun setPinned(id: Long, pinned: Boolean, updatedAt: Long = System.currentTimeMillis()): Int
+
+    @Query("UPDATE transactions SET deletedAt = :deletedAt, updatedAt = :deletedAt, originDeviceId = :deviceId WHERE id = :id AND deletedAt = 0")
+    suspend fun markSoftDeleted(id: Long, deletedAt: Long, deviceId: String): Int
+
+    @Query("SELECT COUNT(*) FROM transactions WHERE bookId = :bookId AND MAX(updatedAt, deletedAt) > :sinceMs")
+    suspend fun countModifiedAfter(bookId: String, sinceMs: Long): Int
+
+    @Query("DELETE FROM transactions WHERE bookId = :bookId")
+    suspend fun deleteAllForBook(bookId: String)
 
     @Query("SELECT EXISTS(SELECT 1 FROM transactions WHERE fingerprint = :fingerprint)")
     suspend fun existsByFingerprint(fingerprint: String): Boolean
@@ -275,4 +343,31 @@ interface ScheduledBillDao {
 
     @Delete
     suspend fun delete(item: ScheduledBillEntity)
+}
+
+@Dao
+interface LedgerBookDao {
+    @Query("SELECT * FROM ledger_books ORDER BY CASE WHEN bookId = 'personal' THEN 0 ELSE 1 END, createdAt ASC")
+    fun observeAll(): Flow<List<LedgerBookEntity>>
+
+    @Query("SELECT * FROM ledger_books ORDER BY CASE WHEN bookId = 'personal' THEN 0 ELSE 1 END, createdAt ASC")
+    suspend fun getAll(): List<LedgerBookEntity>
+
+    @Query("SELECT * FROM ledger_books WHERE bookId = :bookId LIMIT 1")
+    suspend fun getById(bookId: String): LedgerBookEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(book: LedgerBookEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(book: LedgerBookEntity)
+
+    @Update
+    suspend fun update(book: LedgerBookEntity)
+
+    @Query("UPDATE ledger_books SET lastSyncAt = :syncAt, lastSyncStatus = :status, updatedAt = :syncAt WHERE bookId = :bookId")
+    suspend fun updateSyncStatus(bookId: String, syncAt: Long, status: String)
+
+    @Query("DELETE FROM ledger_books WHERE bookId = :bookId AND bookId != 'personal'")
+    suspend fun deleteById(bookId: String)
 }

@@ -47,11 +47,16 @@ import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -59,6 +64,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -128,6 +134,21 @@ internal fun FitMoney(
     letterSpacing: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
     maxLines: Int = 1, overflow: TextOverflow = TextOverflow.Clip
 ) {
+    // Fast path: typical amounts (<= 10 chars) skip SubcomposeLayout + TextMeasurer completely for 120Hz scrolling!
+    if (text.length <= 10) {
+        Text(
+            text = text,
+            color = color,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            letterSpacing = letterSpacing,
+            maxLines = maxLines,
+            softWrap = false,
+            overflow = overflow,
+            modifier = modifier
+        )
+        return
+    }
     val measurer = androidx.compose.ui.text.rememberTextMeasurer()
     val style = androidx.compose.material3.LocalTextStyle.current.copy(
         fontSize = fontSize, fontWeight = fontWeight, letterSpacing = letterSpacing)
@@ -147,12 +168,14 @@ fun LedgerScreen(
     onNavigateToTab: (Int) -> Unit = {},
     onOpenQuickAdd: () -> Unit = {},
     onOpenVoiceAi: () -> Unit = {},
+    onOpenBookManager: () -> Unit = {},
     showHeaderAiShortcut: Boolean = false
 ) {
     val snap by viewModel.monthSnapshot.collectAsStateWithLifecycle()
     val (selectedMonth, monthlyTransactions, summary) = snap
+    val activeBook by viewModel.activeBook.collectAsStateWithLifecycle()
+    val isSyncingBook by viewModel.isSyncingBook.collectAsStateWithLifecycle()
     val searchRows by viewModel.displayedTransactions.collectAsStateWithLifecycle()
-    val dayRows by viewModel.ledgerDayRows.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val ledgerFilter by viewModel.ledgerFilter.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
@@ -178,7 +201,26 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
     val dayFmt = remember { SimpleDateFormat("yyyy年MM月dd日 EEEE", Locale.CHINA) }
     val pinnedFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA) }
     val subtotalSource = if (searchQuery.isBlank()) monthlyTransactions else searchRows
-    val byDay = remember(subtotalSource) { subtotalSource.groupBy { dayFmt.format(Date(it.timestamp)) } }
+    val daySubtotalTextByLabel = remember(subtotalSource) {
+        val byDay = subtotalSource.groupBy { dayFmt.format(Date(it.timestamp)) }
+        byDay.mapValues { (_, rows) ->
+            var exp = 0L
+            var inc = 0L
+            var oth = 0L
+            for (r in rows) {
+                when (r.type) {
+                    TransactionType.EXPENSE.name -> exp += r.amountCents
+                    TransactionType.INCOME.name -> inc += r.amountCents
+                    TransactionType.TRANSFER.name -> oth += r.amountCents
+                }
+            }
+            buildList {
+                if (exp > 0) add("支 ¥${MoneyFormat.centsToYuanString(exp)}")
+                if (inc > 0) add("收 ¥${MoneyFormat.centsToYuanString(inc)}")
+                if (oth > 0) add("他 ¥${MoneyFormat.centsToYuanString(oth)}")
+            }.joinToString(" · ")
+        }
+    }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
     val pinnedItems = remember(transactions) {
@@ -327,6 +369,125 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
             }
         }
 
+        // Active Ledger Book Switcher & Shared WebDAV Sync Bar
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (activeBook.isShared) GlassPrimarySoft else GlassCardBg,
+                    border = BorderStroke(
+                        width = 0.9.dp,
+                        color = if (activeBook.isShared) GlassPrimary.copy(alpha = 0.35f) else GlassCardBorder
+                    ),
+                    modifier = Modifier.clickable(onClick = onOpenBookManager)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (activeBook.isShared) Icons.Rounded.Group else Icons.Rounded.Person,
+                            contentDescription = "切换账本",
+                            tint = if (activeBook.isShared) GlassPrimary else InkPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = activeBook.name,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (activeBook.isShared) GlassPrimary else InkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (activeBook.isShared) {
+                            Text(
+                                text = "· 共享",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = GlassPrimary.copy(alpha = 0.85f),
+                                maxLines = 1
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = if (activeBook.isShared) GlassPrimary else InkSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                if (activeBook.isShared) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = GlassCardBg,
+                        border = BorderStroke(0.9.dp, GlassCardBorder),
+                        modifier = Modifier.clickable(enabled = !isSyncingBook) {
+                            viewModel.syncSharedBook(activeBook.bookId, silent = false)
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            if (isSyncingBook) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = GlassPrimary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Sync,
+                                    contentDescription = "立即同步",
+                                    tint = GlassPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            Text(
+                                text = if (isSyncingBook) "同步中…" else "立即同步",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = GlassPrimary
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = GlassCardBg,
+                        border = BorderStroke(0.9.dp, GlassCardBorder),
+                        modifier = Modifier.clickable(onClick = onOpenBookManager)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Group,
+                                contentDescription = null,
+                                tint = InkSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "多人共享",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = InkSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (showSearch) {
             item {
                 OutlinedTextField(
@@ -444,12 +605,13 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                     }
                 }
 
-                items(pinnedItems, key = { "pin_${it.id}" }) { tx ->
+                items(pinnedItems, key = { "pin_${it.id}" }, contentType = { "tx_row" }) { tx ->
                     val cat = categoryMap[tx.categoryId]
+                    val timeStr = remember(tx.timestamp) { pinnedFmt.format(Date(tx.timestamp)) }
                     SwipeableTransactionCard(
                         tx = tx,
                         category = cat,
-                        timeText = pinnedFmt.format(Date(tx.timestamp)),
+                        timeText = timeStr,
                         isOpened = openedSwipeTxId == tx.id,
                         showTopMenu = longPressMenuTxId == tx.id,
                         onOpenChange = { open ->
@@ -477,28 +639,18 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                             openedSwipeTxId = null
                             longPressMenuTxId = null
                             viewModel.deleteTransaction(tx)
-                        },
-                        modifier = Modifier.animateItem()
+                        }
                     )
                 }
             }
 
             grouped.forEach { (dayLabel, dayItems) ->
-                val dayExpense = byDay[dayLabel].orEmpty()
-                    .filter { it.type == TransactionType.EXPENSE.name }
-                    .sumOf { it.amountCents }
-                val dayIncome = byDay[dayLabel].orEmpty()
-                    .filter { it.type == TransactionType.INCOME.name }
-                    .sumOf { it.amountCents }
-                val dayOther = byDay[dayLabel].orEmpty()
-                    .filter { it.type == TransactionType.TRANSFER.name }
-                    .sumOf { it.amountCents }
+                val daySubtotalText = daySubtotalTextByLabel[dayLabel].orEmpty()
 
-                item(key = "header_$dayLabel") {
+                item(key = "header_$dayLabel", contentType = "day_header") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .animateItem()
                             .padding(top = 4.dp, bottom = 1.dp, start = 4.dp, end = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -511,11 +663,7 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                             Text(dayLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = InkSecondary)
                         }
                         Text(
-                            text = buildList {
-                                if (dayExpense > 0) add("支 ¥${MoneyFormat.centsToYuanString(dayExpense)}")
-                                if (dayIncome > 0) add("收 ¥${MoneyFormat.centsToYuanString(dayIncome)}")
-                                if (dayOther > 0) add("他 ¥${MoneyFormat.centsToYuanString(dayOther)}")
-                            }.joinToString(" · "),
+                            text = daySubtotalText,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                             color = InkSecondary
@@ -523,12 +671,13 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                     }
                 }
 
-                items(dayItems, key = { it.id }) { tx ->
+                items(dayItems, key = { it.id }, contentType = { "tx_row" }) { tx ->
                     val cat = categoryMap[tx.categoryId]
+                    val timeStr = remember(tx.timestamp) { timeFmt.format(Date(tx.timestamp)) }
                     SwipeableTransactionCard(
                         tx = tx,
                         category = cat,
-                        timeText = timeFmt.format(Date(tx.timestamp)),
+                        timeText = timeStr,
                         isOpened = openedSwipeTxId == tx.id,
                         showTopMenu = longPressMenuTxId == tx.id,
                         onOpenChange = { open ->
@@ -556,8 +705,7 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                             openedSwipeTxId = null
                             longPressMenuTxId = null
                             viewModel.deleteTransaction(tx)
-                        },
-                        modifier = Modifier.animateItem()
+                        }
                     )
                 }
             }
@@ -950,48 +1098,53 @@ private fun SwipeableTransactionCard(
             }
         }
 
-        // Right-side 3 action buttons matched to parent card height via matchParentSize (zero IntrinsicSize double-measure!)
-        // Reads offsetX.value exclusively inside graphicsLayer so swiping causes ZERO recompositions.
-        Box(
-            modifier = Modifier.matchParentSize(),
-            contentAlignment = Alignment.CenterEnd
-        ) {
-            Row(
-                modifier = Modifier
-                    .width(revealWidthDp)
-                    .fillMaxHeight()
-                    .padding(start = 8.dp)
-                    .graphicsLayer {
-                        val progress = (-offsetX.value / revealWidthPx).coerceIn(0f, 1f)
-                        alpha = (progress * 1.25f).coerceIn(0f, 1f)
-                        val scale = 0.90f + 0.10f * progress
-                        scaleX = scale
-                        scaleY = scale
-                    },
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+        // Lazy-compose right-side 3 action buttons ONLY when card is actively swiped/opened!
+        // Cuts per-row Composable nodes in HALF during normal vertical scrolling.
+        val showSwipeActions by remember(tx.id) {
+            derivedStateOf { currentIsOpened || offsetX.value < -1f }
+        }
+        if (showSwipeActions) {
+            Box(
+                modifier = Modifier.matchParentSize(),
+                contentAlignment = Alignment.CenterEnd
             ) {
-                SwipeActionTile(
-                    icon = Icons.Rounded.Edit,
-                    label = "编辑",
-                    containerColor = GlassPrimary,
-                    onClick = onEdit,
-                    modifier = Modifier.weight(1f).fillMaxHeight()
-                )
-                SwipeActionTile(
-                    icon = Icons.Rounded.PushPin,
-                    label = if (tx.isPinned) "取消" else "置顶",
-                    containerColor = if (tx.isPinned) Color(0xFFD97706) else Color(0xFF0284C7),
-                    onClick = onTogglePin,
-                    modifier = Modifier.weight(1f).fillMaxHeight()
-                )
-                SwipeActionTile(
-                    icon = Icons.Rounded.DeleteOutline,
-                    label = "删除",
-                    containerColor = ExpenseRed,
-                    onClick = onDelete,
-                    modifier = Modifier.weight(1f).fillMaxHeight()
-                )
+                Row(
+                    modifier = Modifier
+                        .width(revealWidthDp)
+                        .fillMaxHeight()
+                        .padding(start = 8.dp)
+                        .graphicsLayer {
+                            val progress = (-offsetX.value / revealWidthPx).coerceIn(0f, 1f)
+                            alpha = (progress * 1.25f).coerceIn(0f, 1f)
+                            val scale = 0.90f + 0.10f * progress
+                            scaleX = scale
+                            scaleY = scale
+                        },
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SwipeActionTile(
+                        icon = Icons.Rounded.Edit,
+                        label = "编辑",
+                        containerColor = GlassPrimary,
+                        onClick = onEdit,
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+                    SwipeActionTile(
+                        icon = Icons.Rounded.PushPin,
+                        label = if (tx.isPinned) "取消" else "置顶",
+                        containerColor = if (tx.isPinned) Color(0xFFD97706) else Color(0xFF0284C7),
+                        onClick = onTogglePin,
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+                    SwipeActionTile(
+                        icon = Icons.Rounded.DeleteOutline,
+                        label = "删除",
+                        containerColor = ExpenseRed,
+                        onClick = onDelete,
+                        modifier = Modifier.weight(1f).fillMaxHeight()
+                    )
+                }
             }
         }
 
@@ -1017,10 +1170,22 @@ private fun SwipeableTransactionCard(
 
                         val startPos = down.position
                         val slop = viewConfiguration.touchSlop * 1.5f
-                        isHolding = true
 
+                        // Wait 140ms before setting isHolding=true so normal scroll touches NEVER trigger spring recomposition!
+                        val movedBeforeHold = withTimeoutOrNull(140L) {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed) return@withTimeoutOrNull true
+                                if (currentIsOpened || offsetX.value < -4f) return@withTimeoutOrNull true
+                                if ((change.position - startPos).getDistance() > slop) return@withTimeoutOrNull true
+                            }
+                        }
+                        if (movedBeforeHold == true) return@awaitEachGesture
+
+                        isHolding = true
                         val endedEarly = try {
-                            withTimeoutOrNull(1000L) {
+                            withTimeoutOrNull(860L) {
                                 while (true) {
                                     val event = awaitPointerEvent(PointerEventPass.Initial)
                                     val change = event.changes.firstOrNull { it.id == down.id }
@@ -1277,6 +1442,21 @@ private fun TransactionRowCard(
                             },
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                         )
+                    }
+                    if (tx.memberName.isNotBlank()) {
+                        Surface(
+                            color = GlassPrimarySoft,
+                            shape = RoundedCornerShape(7.dp)
+                        ) {
+                            Text(
+                                text = tx.memberName,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = GlassPrimary,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
                     }
                     Text(
                         text = buildString {

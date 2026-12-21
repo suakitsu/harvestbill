@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Eco
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
@@ -139,12 +141,15 @@ private val WarnAmberInk = Color(0xFFB45309)
 fun SettingsScreen(
     viewModel: MainViewModel,
     autoExpandScheduledSignal: Int = 0,
-    onScheduledNavigationConsumed: () -> Unit = {}
+    onScheduledNavigationConsumed: () -> Unit = {},
+    onOpenBookManager: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val ledgerBooks by viewModel.ledgerBooks.collectAsStateWithLifecycle()
+    val activeBook by viewModel.activeBook.collectAsStateWithLifecycle()
     val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
     val logs by viewModel.captureLogs.collectAsStateWithLifecycle()
     val ruleStatus by viewModel.ruleEngineStatus.collectAsStateWithLifecycle()
@@ -621,6 +626,80 @@ fun SettingsScreen(
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(5.dp))
                     Text("新增定时记账", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        // 2.6. Multi-Ledger & Encrypted WebDAV Shared Bookkeeping Entry
+        item {
+            val sharedCount = remember(ledgerBooks) { ledgerBooks.count { it.isShared } }
+            Card(
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+                border = BorderStroke(1.dp, GlassCardBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenBookManager)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(GlassPrimarySoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.Group,
+                            contentDescription = null,
+                            tint = GlassPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "多人共享账本",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = InkPrimary
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (sharedCount > 0) Color(0xFFECFDF5) else GlassPrimarySoft
+                            ) {
+                                Text(
+                                    text = if (sharedCount > 0) "$sharedCount 个共享中" else "WebDAV 加密",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (sharedCount > 0) Color(0xFF047857) else GlassPrimary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = "当前账本：${activeBook.name} · 坚果云/WebDAV 端到端加密同步与 AA 结算",
+                            fontSize = 11.5.sp,
+                            color = InkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Icon(
+                        Icons.Rounded.ChevronRight,
+                        contentDescription = "管理共享账本",
+                        tint = InkSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }

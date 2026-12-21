@@ -35,9 +35,10 @@ import kotlinx.coroutines.sync.withLock
         FarmInventoryEntity::class,
         FarmRewardLedgerEntity::class,
         FarmSavingRecordEntity::class,
-        ScheduledBillEntity::class
+        ScheduledBillEntity::class,
+        LedgerBookEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class AutoLedgerDatabase : RoomDatabase() {
@@ -52,6 +53,7 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
     abstract fun farmRewardLedgerDao(): FarmRewardLedgerDao
     abstract fun farmSavingRecordDao(): FarmSavingRecordDao
     abstract fun scheduledBillDao(): ScheduledBillDao
+    abstract fun ledgerBookDao(): LedgerBookDao
 
     companion object {
         private fun ensureTransactionsIsPinned(db: SupportSQLiteDatabase) {
@@ -249,6 +251,67 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
             )
         }
 
+        private fun ensureLedgerBooksAndSyncColumns(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `ledger_books` (
+                    `bookId` TEXT NOT NULL,
+                    `name` TEXT NOT NULL,
+                    `isShared` INTEGER NOT NULL,
+                    `memberNickname` TEXT NOT NULL,
+                    `syncTransport` TEXT NOT NULL,
+                    `webdavUrl` TEXT NOT NULL,
+                    `webdavUsername` TEXT NOT NULL,
+                    `encryptedPassword` TEXT NOT NULL,
+                    `encryptedRoomKey` TEXT NOT NULL,
+                    `lastSyncAt` INTEGER NOT NULL,
+                    `lastSyncStatus` TEXT NOT NULL,
+                    `createdAt` INTEGER NOT NULL,
+                    `updatedAt` INTEGER NOT NULL,
+                    PRIMARY KEY(`bookId`)
+                )
+                """.trimIndent()
+            )
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_ledger_books_bookId` ON `ledger_books` (`bookId`)")
+            val nowMs = System.currentTimeMillis()
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO `ledger_books`
+                (`bookId`, `name`, `isShared`, `memberNickname`, `syncTransport`, `webdavUrl`, `webdavUsername`, `encryptedPassword`, `encryptedRoomKey`, `lastSyncAt`, `lastSyncStatus`, `createdAt`, `updatedAt`)
+                VALUES ('personal', '个人账本', 0, '', 'NONE', '', '', '', '', 0, '', $nowMs, $nowMs)
+                """.trimIndent()
+            )
+
+            val txCols = mutableSetOf<String>()
+            db.query("PRAGMA table_info(transactions)").use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIdx >= 0) txCols += cursor.getString(nameIdx)
+                }
+            }
+            if ("bookId" !in txCols) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN bookId TEXT NOT NULL DEFAULT 'personal'")
+            }
+            if ("syncUuid" !in txCols) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN syncUuid TEXT NOT NULL DEFAULT ''")
+            }
+            if ("memberName" !in txCols) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN memberName TEXT NOT NULL DEFAULT ''")
+            }
+            if ("originDeviceId" !in txCols) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN originDeviceId TEXT NOT NULL DEFAULT ''")
+            }
+            if ("updatedAt" !in txCols) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE transactions SET updatedAt = timestamp WHERE updatedAt = 0")
+            }
+            if ("deletedAt" !in txCols) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN deletedAt INTEGER NOT NULL DEFAULT 0")
+            }
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_transactions_bookId_deletedAt_timestamp` ON `transactions` (`bookId`, `deletedAt`, `timestamp`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_transactions_syncUuid` ON `transactions` (`syncUuid`)")
+        }
+
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 ensureTransactionsIsPinned(db)
@@ -294,6 +357,16 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                ensureTransactionsIsPinned(db)
+                ensureAiChatTables(db)
+                ensureFarmTables(db)
+                ensureScheduledBillsTable(db)
+                ensureLedgerBooksAndSyncColumns(db)
+            }
+        }
+
         @Volatile
         private var INSTANCE: AutoLedgerDatabase? = null
         private val seedMutex = Mutex()
@@ -307,7 +380,7 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
                     AutoLedgerDatabase::class.java,
                     "auto_ledger.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -315,6 +388,15 @@ abstract class AutoLedgerDatabase : RoomDatabase() {
 
         suspend fun ensureSeeded(db: AutoLedgerDatabase) {
             seedMutex.withLock {
+                if (db.ledgerBookDao().getById(LedgerBookEntity.PERSONAL_BOOK_ID) == null) {
+                    db.ledgerBookDao().insertIgnore(
+                        LedgerBookEntity(
+                            bookId = LedgerBookEntity.PERSONAL_BOOK_ID,
+                            name = "个人账本",
+                            isShared = false
+                        )
+                    )
+                }
                 if (!seededCategoriesOnce || db.categoryDao().count() == 0) {
                     // Uses OnConflictStrategy.IGNORE on unique keys so newly added system categories
                     // and built-in rules (e.g. QQ红包) are seamlessly backfilled on upgrades without overwriting user data.

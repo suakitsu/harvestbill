@@ -8,6 +8,7 @@ import com.pocket.autoledger.data.db.AutoLedgerDatabase
 import com.pocket.autoledger.data.db.CaptureLogEntity
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.CategoryTotal
+import com.pocket.autoledger.data.db.LedgerBookEntity
 import com.pocket.autoledger.data.db.MerchantRuleEntity
 import com.pocket.autoledger.data.db.ScheduledBillEntity
 import com.pocket.autoledger.data.db.TransactionEntity
@@ -20,6 +21,9 @@ import com.pocket.autoledger.data.model.RuleSource
 import com.pocket.autoledger.data.model.ScheduleFrequency
 import com.pocket.autoledger.data.model.TransactionType
 import com.pocket.autoledger.service.ScheduledBillPlanner
+import com.pocket.autoledger.sync.SharedBookMergeEngine
+import com.pocket.autoledger.sync.SyncTransactionRecord
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -56,6 +60,9 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     private val logDao = db.captureLogDao()
     private val chatDao = db.aiChatDao()
     private val scheduledBillDao = db.scheduledBillDao()
+    private val ledgerBookDao = db.ledgerBookDao()
+
+    data class SyncMergeStats(val inserted: Int, val updated: Int, val deleted: Int)
 
     @Volatile
     var changeListener: LedgerChangeListener? = null
@@ -79,14 +86,192 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
     fun observeTransactionsInRange(startMs: Long, endMs: Long): Flow<List<TransactionEntity>> =
         transactionDao.observeInRange(startMs, endMs)
 
+    fun observeTransactionsInRangeForBook(bookId: String, startMs: Long, endMs: Long): Flow<List<TransactionEntity>> =
+        transactionDao.observeInRangeForBook(bookId, startMs, endMs)
+
     fun searchTransactions(query: String): Flow<List<TransactionEntity>> =
         transactionDao.search(query)
+
+    fun searchTransactionsInBook(bookId: String, query: String): Flow<List<TransactionEntity>> =
+        transactionDao.searchInBook(bookId, query)
 
     fun observeCategoryTotals(type: TransactionType, startMs: Long, endMs: Long): Flow<List<CategoryTotal>> =
         transactionDao.observeCategoryTotals(type.name, startMs, endMs)
 
+    fun observeCategoryTotalsForBook(bookId: String, type: TransactionType, startMs: Long, endMs: Long): Flow<List<CategoryTotal>> =
+        transactionDao.observeCategoryTotalsForBook(bookId, type.name, startMs, endMs)
+
     fun observeAllCategoryTotals(startMs: Long, endMs: Long): Flow<List<CategoryTotal>> =
         transactionDao.observeAllCategoryTotals(startMs, endMs)
+
+    fun observeAllCategoryTotalsForBook(bookId: String, startMs: Long, endMs: Long): Flow<List<CategoryTotal>> =
+        transactionDao.observeAllCategoryTotalsForBook(bookId, startMs, endMs)
+
+    fun observeLedgerBooks(): Flow<List<LedgerBookEntity>> = ledgerBookDao.observeAll()
+
+    suspend fun getLedgerBook(bookId: String): LedgerBookEntity? {
+        ensureInitialized()
+        return ledgerBookDao.getById(bookId)
+    }
+
+    suspend fun upsertLedgerBook(book: LedgerBookEntity) {
+        ensureInitialized()
+        ledgerBookDao.upsert(book)
+    }
+
+    suspend fun updateLedgerBookSyncStatus(bookId: String, syncAt: Long, status: String) {
+        ledgerBookDao.updateSyncStatus(bookId, syncAt, status)
+    }
+
+    suspend fun deleteSharedBookLocally(bookId: String) {
+        require(bookId != LedgerBookEntity.PERSONAL_BOOK_ID) { "默认个人账本不可删除" }
+        db.withTransaction {
+            transactionDao.deleteAllForBook(bookId)
+            ledgerBookDao.deleteById(bookId)
+        }
+    }
+
+    suspend fun hasUnsyncedChangesForBook(bookId: String): Boolean {
+        val book = ledgerBookDao.getById(bookId) ?: return false
+        if (!book.isShared) return false
+        return transactionDao.countModifiedAfter(bookId, book.lastSyncAt) > 0
+    }
+
+    suspend fun getAllTransactionsForBookIncludingDeleted(bookId: String): List<TransactionEntity> =
+        transactionDao.getAllForBookIncludingDeleted(bookId)
+
+    suspend fun ensureBookSyncUuids(bookId: String, deviceId: String, defaultMemberName: String) {
+        db.withTransaction {
+            val rows = transactionDao.getAllForBookIncludingDeleted(bookId)
+            val nowMs = System.currentTimeMillis()
+            for (tx in rows) {
+                if (tx.syncUuid.isBlank() || tx.originDeviceId.isBlank()) {
+                    transactionDao.update(
+                        tx.copy(
+                            syncUuid = tx.syncUuid.ifBlank { UUID.randomUUID().toString() },
+                            originDeviceId = tx.originDeviceId.ifBlank { deviceId },
+                            memberName = tx.memberName.ifBlank { defaultMemberName },
+                            updatedAt = maxOf(tx.updatedAt, nowMs)
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun mergeIncomingSyncRecords(
+        bookId: String,
+        incoming: List<SyncTransactionRecord>
+    ): SyncMergeStats {
+        ensureInitialized()
+        if (incoming.isEmpty()) return SyncMergeStats(0, 0, 0)
+        // Deduplicate multiple peer files in-memory first using unified strict total-order LWW comparator
+        val bestByUuid = LinkedHashMap<String, SyncTransactionRecord>()
+        for (rec in incoming) {
+            val prev = bestByUuid[rec.syncUuid]
+            if (prev == null || SharedBookMergeEngine.compareSyncRecords(rec, prev) > 0) {
+                bestByUuid[rec.syncUuid] = rec
+            }
+        }
+
+        return db.withTransaction {
+            // Guard against concurrent deletion of the shared book (prevents orphan rows)
+            if (ledgerBookDao.getById(bookId) == null) return@withTransaction SyncMergeStats(0, 0, 0)
+
+            val allCats = categoryDao.getAll().toMutableList()
+            val catByTypeAndName = allCats.associateBy { "${it.type}:${it.name}" }.toMutableMap()
+            var inserted = 0
+            var updated = 0
+            var deleted = 0
+
+            for (rec in bestByUuid.values) {
+                val catKey = "${rec.type}:${rec.categoryName}"
+                var cat = catByTypeAndName[catKey]
+                if (cat == null && rec.categoryName.isNotBlank()) {
+                    // Auto-create partner's custom category locally instead of corrupting it to a random category
+                    val defaultColor = when (rec.type) {
+                        TransactionType.INCOME.name -> 0xFF10B981L
+                        TransactionType.TRANSFER.name -> 0xFF64748BL
+                        else -> 0xFF2563EBL
+                    }
+                    categoryDao.insert(
+                        CategoryEntity(
+                            name = rec.categoryName,
+                            type = rec.type,
+                            iconKey = "more_horiz",
+                            colorHex = defaultColor,
+                            sortOrder = allCats.size + 10,
+                            isSystem = false
+                        )
+                    )
+                    val created = categoryDao.findByNameAndType(rec.categoryName, rec.type)
+                    if (created != null) {
+                        cat = created
+                        allCats += created
+                        catByTypeAndName[catKey] = created
+                    }
+                }
+                val resolvedCat = cat
+                    ?: allCats.lastOrNull { it.type == rec.type }
+                    ?: allCats.first()
+
+                val existing = transactionDao.findByBookAndSyncUuid(bookId, rec.syncUuid)
+                if (existing == null) {
+                    val entity = TransactionEntity(
+                        amountCents = rec.amountCents,
+                        type = rec.type,
+                        categoryId = resolvedCat.id,
+                        categoryName = resolvedCat.name,
+                        merchant = rec.merchant.ifBlank { resolvedCat.name },
+                        paymentChannel = rec.paymentChannel,
+                        paymentMethod = rec.paymentMethod,
+                        note = rec.note,
+                        timestamp = rec.timestamp,
+                        captureSource = rec.captureSource,
+                        rawSummary = "sync:${rec.originDeviceId}",
+                        fingerprint = "sync_${bookId}_${rec.syncUuid}",
+                        isPinned = rec.isPinned,
+                        bookId = bookId,
+                        syncUuid = rec.syncUuid,
+                        memberName = rec.memberName,
+                        originDeviceId = rec.originDeviceId,
+                        updatedAt = maxOf(rec.updatedAt, rec.deletedAt),
+                        deletedAt = rec.deletedAt
+                    )
+                    validateTransaction(entity)
+                    transactionDao.insert(entity)
+                    if (rec.deletedAt == 0L) inserted++
+                } else if (SharedBookMergeEngine.shouldIncomingWin(existing, rec)) {
+                    val wasActive = existing.deletedAt == 0L
+                    val merged = existing.copy(
+                        amountCents = rec.amountCents,
+                        type = rec.type,
+                        categoryId = resolvedCat.id,
+                        categoryName = resolvedCat.name,
+                        merchant = rec.merchant.ifBlank { resolvedCat.name },
+                        paymentChannel = rec.paymentChannel,
+                        paymentMethod = rec.paymentMethod,
+                        note = rec.note,
+                        timestamp = rec.timestamp,
+                        captureSource = rec.captureSource,
+                        isPinned = rec.isPinned,
+                        memberName = rec.memberName.ifBlank { existing.memberName },
+                        originDeviceId = rec.originDeviceId,
+                        updatedAt = maxOf(rec.updatedAt, rec.deletedAt),
+                        deletedAt = rec.deletedAt
+                    )
+                    validateTransaction(merged)
+                    transactionDao.update(merged)
+                    if (wasActive && rec.deletedAt > 0L) {
+                        deleted++
+                    } else if (rec.deletedAt == 0L) {
+                        updated++
+                    }
+                }
+            }
+            SyncMergeStats(inserted, updated, deleted)
+        }
+    }
 
     fun observeRules(): Flow<List<MerchantRuleEntity>> = ruleDao.observeAll()
 
@@ -613,30 +798,70 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
 
     suspend fun insertTransaction(transaction: TransactionEntity): Long {
         require(transaction.id == 0L) { "新增账单不能指定主键" }
-        validateTransaction(transaction)
-        val insertedId = transactionDao.insert(transaction)
-        val persisted = transaction.copy(id = insertedId)
+        val nowMs = System.currentTimeMillis()
+        val targetBookId = transaction.bookId.ifBlank { LedgerBookEntity.PERSONAL_BOOK_ID }
+        val targetSyncUuid = transaction.syncUuid.ifBlank { UUID.randomUUID().toString() }
+        val normalized = transaction.copy(
+            bookId = targetBookId,
+            syncUuid = targetSyncUuid,
+            updatedAt = nowMs,
+            deletedAt = 0L
+        )
+        validateTransaction(normalized)
+        val insertedId = db.withTransaction {
+            if (targetBookId != LedgerBookEntity.PERSONAL_BOOK_ID) {
+                require(ledgerBookDao.getById(targetBookId) != null) { "目标共享账本已不存在" }
+                val dup = transactionDao.findByBookAndSyncUuid(targetBookId, targetSyncUuid)
+                if (dup != null) return@withTransaction dup.id
+            }
+            transactionDao.insert(normalized)
+        }
+        val persisted = normalized.copy(id = insertedId)
         notifyListener { it.onTransactionInserted(persisted) }
         return insertedId
     }
 
-    suspend fun updateTransaction(transaction: TransactionEntity, learnMerchant: Boolean = true) {
+    suspend fun updateTransaction(
+        transaction: TransactionEntity,
+        learnMerchant: Boolean = true,
+        actorDeviceId: String = ""
+    ) {
+        val nowMs = System.currentTimeMillis()
         validateTransaction(transaction)
-        val previous = db.withTransaction {
+        val change = db.withTransaction {
             val old = transactionDao.getById(transaction.id) ?: return@withTransaction null
-            transactionDao.update(transaction)
-            if (learnMerchant && transaction.merchant.isNotBlank()) {
+            check(old.deletedAt == 0L) { "该账单已被删除，无法继续编辑" }
+            // Preserve immutable sync identity (bookId / syncUuid / memberName / deletedAt) strictly from DB row
+            val normalized = old.copy(
+                amountCents = transaction.amountCents,
+                type = transaction.type,
+                categoryId = transaction.categoryId,
+                categoryName = transaction.categoryName,
+                merchant = transaction.merchant,
+                paymentChannel = transaction.paymentChannel,
+                paymentMethod = transaction.paymentMethod,
+                note = transaction.note,
+                timestamp = transaction.timestamp,
+                isPinned = transaction.isPinned,
+                bookId = old.bookId.ifBlank { LedgerBookEntity.PERSONAL_BOOK_ID },
+                syncUuid = old.syncUuid.ifBlank { UUID.randomUUID().toString() },
+                originDeviceId = actorDeviceId.ifBlank { old.originDeviceId },
+                updatedAt = maxOf(nowMs, old.updatedAt + 1L),
+                deletedAt = 0L
+            )
+            transactionDao.update(normalized)
+            if (learnMerchant && normalized.merchant.isNotBlank()) {
                 learnMerchantRule(
-                    merchant = transaction.merchant,
-                    categoryId = transaction.categoryId,
-                    categoryName = transaction.categoryName,
-                    type = TransactionType.valueOf(transaction.type),
+                    merchant = normalized.merchant,
+                    categoryId = normalized.categoryId,
+                    categoryName = normalized.categoryName,
+                    type = TransactionType.valueOf(normalized.type),
                     source = RuleSource.USER_LEARNED
                 )
             }
-            old
+            old to normalized
         } ?: return
-        notifyListener { it.onTransactionUpdated(previous, transaction) }
+        notifyListener { it.onTransactionUpdated(change.first, change.second) }
     }
 
     suspend fun updateTransactionPinned(id: Long, isPinned: Boolean) {
@@ -680,10 +905,24 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         return true
     }
 
-    suspend fun deleteTransaction(transaction: TransactionEntity) {
-        val persisted = transactionDao.getById(transaction.id) ?: return
-        transactionDao.delete(persisted)
-        notifyListener { it.onTransactionDeleted(persisted) }
+    suspend fun deleteTransaction(transaction: TransactionEntity, actorDeviceId: String = "") {
+        val deletedRow = db.withTransaction {
+            val persisted = transactionDao.getById(transaction.id) ?: return@withTransaction null
+            if (persisted.deletedAt > 0L) return@withTransaction null
+            if (persisted.bookId != LedgerBookEntity.PERSONAL_BOOK_ID) {
+                val deletedAt = maxOf(System.currentTimeMillis(), persisted.updatedAt + 1L)
+                val affected = transactionDao.markSoftDeleted(
+                    id = persisted.id,
+                    deletedAt = deletedAt,
+                    deviceId = actorDeviceId.ifBlank { persisted.originDeviceId }
+                )
+                if (affected > 0) persisted else null
+            } else {
+                transactionDao.delete(persisted)
+                persisted
+            }
+        } ?: return
+        notifyListener { it.onTransactionDeleted(deletedRow) }
     }
 
     suspend fun getTransactionById(id: Long): TransactionEntity? = transactionDao.getById(id)

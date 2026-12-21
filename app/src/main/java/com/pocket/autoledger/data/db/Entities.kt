@@ -22,7 +22,9 @@ data class CategoryEntity(
     tableName = "transactions",
     indices = [
         Index(value = ["timestamp"]),
-        Index(value = ["fingerprint", "timestamp"])
+        Index(value = ["fingerprint", "timestamp"]),
+        Index(value = ["bookId", "deletedAt", "timestamp"]),
+        Index(value = ["syncUuid"])
     ]
 )
 data class TransactionEntity(
@@ -39,7 +41,13 @@ data class TransactionEntity(
     val captureSource: String, // CaptureSource.name
     val rawSummary: String = "",
     val fingerprint: String = "",
-    val isPinned: Boolean = false
+    val isPinned: Boolean = false,
+    val bookId: String = LedgerBookEntity.PERSONAL_BOOK_ID,
+    val syncUuid: String = "",
+    val memberName: String = "",
+    val originDeviceId: String = "",
+    val updatedAt: Long = timestamp,
+    val deletedAt: Long = 0L
 )
 
 @Entity(
@@ -99,3 +107,37 @@ data class ScheduledBillEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+@Entity(
+    tableName = "ledger_books",
+    indices = [Index(value = ["bookId"], unique = true)]
+)
+data class LedgerBookEntity(
+    @PrimaryKey val bookId: String,
+    val name: String,
+    val isShared: Boolean = false,
+    val memberNickname: String = "",
+    val syncTransport: String = TRANSPORT_NONE, // NONE | WEBDAV
+    val webdavUrl: String = "",
+    val webdavUsername: String = "",
+    val encryptedPassword: String = "",
+    val encryptedRoomKey: String = "",
+    val lastSyncAt: Long = 0L,
+    val lastSyncStatus: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val PERSONAL_BOOK_ID = "personal"
+        const val TRANSPORT_NONE = "NONE"
+        const val TRANSPORT_WEBDAV = "WEBDAV"
+
+        fun personalDefault(): LedgerBookEntity = LedgerBookEntity(
+            bookId = PERSONAL_BOOK_ID,
+            name = "个人账本",
+            isShared = false,
+            memberNickname = "",
+            syncTransport = TRANSPORT_NONE
+        )
+    }
+}

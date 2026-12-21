@@ -97,6 +97,7 @@ import com.pocket.autoledger.ui.components.InAppFloatingAiOrb
 import com.pocket.autoledger.ui.components.MinimalPlusIcon
 import com.pocket.autoledger.ui.components.QuickRecordSheet
 import com.pocket.autoledger.ui.components.ScheduledBillEditorSheet
+import com.pocket.autoledger.ui.components.SharedBookManagerSheet
 import com.pocket.autoledger.ui.screens.LedgerScreen
 import com.pocket.autoledger.ui.screens.SettingsScreen
 import com.pocket.autoledger.ui.screens.StatsScreen
@@ -147,6 +148,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         viewModel.refreshPermissions()
         viewModel.syncScheduledBills()
+        viewModel.syncActiveSharedBookIfStale()
         farmViewModel.refreshBudgets()
     }
 
@@ -172,6 +174,7 @@ private fun AutoLedgerRoot(
     val visitedTabs = remember { mutableStateListOf(*listOf(0, safeSelectedTab).distinct().toTypedArray()) }
     var showQuickAdd by rememberSaveable { mutableStateOf(false) }
     var showQuickScheduledEditor by rememberSaveable { mutableStateOf(false) }
+    var showBookManager by rememberSaveable { mutableStateOf(false) }
     var expandScheduledSignal by rememberSaveable { mutableIntStateOf(0) }
     var showVoiceAiSheet by rememberSaveable { mutableStateOf(false) }
     var editingAssistantDraft by remember { mutableStateOf<Pair<String, AssistantBillDraft>?>(null) }
@@ -187,6 +190,7 @@ private fun AutoLedgerRoot(
     val toastMsg by viewModel.toastMessage.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val scheduledBills by viewModel.scheduledBills.collectAsStateWithLifecycle()
+    val activeBook by viewModel.activeBook.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
     val missingMustCount = countMissingRequiredAutoPermissions(settings, health)
@@ -295,13 +299,18 @@ private fun AutoLedgerRoot(
                                 onNavigateToTab = { switchTab(it.coerceIn(0, 2)) },
                                 onOpenQuickAdd = { showQuickAdd = true },
                                 onOpenVoiceAi = { openVoiceAi() },
+                                onOpenBookManager = { showBookManager = true },
                                 showHeaderAiShortcut = false
                             )
-                            1 -> StatsScreen(viewModel)
+                            1 -> StatsScreen(
+                                viewModel = viewModel,
+                                onOpenBookManager = { showBookManager = true }
+                            )
                             2 -> SettingsScreen(
                                 viewModel = viewModel,
                                 autoExpandScheduledSignal = expandScheduledSignal,
-                                onScheduledNavigationConsumed = { expandScheduledSignal = 0 }
+                                onScheduledNavigationConsumed = { expandScheduledSignal = 0 },
+                                onOpenBookManager = { showBookManager = true }
                             )
                         }
                     }
@@ -319,7 +328,7 @@ private fun AutoLedgerRoot(
         )
 
         // In-App Draggable Liquid-Glass AI Floating Orb (0% background power; auto-hides inside fullscreen 2.5D Farm)
-        if (settings.floatingAiOrbEnabled && !showFarm && !showVoiceAiSheet && !showQuickAdd && !showQuickScheduledEditor && editingAssistantDraft == null) {
+        if (settings.floatingAiOrbEnabled && !showFarm && !showVoiceAiSheet && !showQuickAdd && !showQuickScheduledEditor && !showBookManager && editingAssistantDraft == null) {
             InAppFloatingAiOrb(
                 initialRightSide = settings.floatingOrbRightSide,
                 initialYFraction = settings.floatingOrbYFraction,
@@ -382,12 +391,25 @@ private fun AutoLedgerRoot(
     }
 
     if (showQuickAdd) {
+        // Bind target book snapshot at sheet-open time so background book switches never divert a personal bill into a shared book
+        val boundBook = remember(showQuickAdd) { activeBook }
         QuickRecordSheet(
             initialTx = null,
             categories = categories,
             onDismiss = { showQuickAdd = false },
             onSave = { amountCents, type, cat, merchant, channel, method, note, ts ->
-                viewModel.saveTransaction(null, amountCents, type, cat, merchant, channel, method, note, ts)
+                viewModel.saveTransaction(
+                    existingId = null,
+                    amountCents = amountCents,
+                    type = type,
+                    category = cat,
+                    merchant = merchant,
+                    channel = channel,
+                    paymentMethod = method,
+                    note = note,
+                    timestamp = ts,
+                    targetBookId = boundBook.bookId
+                )
                 showQuickAdd = false
             },
             onDelete = null,
@@ -402,7 +424,15 @@ private fun AutoLedgerRoot(
             onSwitchToScheduled = {
                 showQuickAdd = false
                 showQuickScheduledEditor = true
-            }
+            },
+            targetBookLabel = if (boundBook.isShared) boundBook.name else null
+        )
+    }
+
+    if (showBookManager) {
+        SharedBookManagerSheet(
+            viewModel = viewModel,
+            onDismiss = { showBookManager = false }
         )
     }
 

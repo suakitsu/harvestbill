@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.rounded.Backspace
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -94,7 +95,8 @@ fun QuickRecordSheet(
     onDelete: (() -> Unit)?,
     onSwitchToVoiceAi: (() -> Unit)? = null,
     onSwitchToOcr: (() -> Unit)? = null,
-    onSwitchToScheduled: (() -> Unit)? = null
+    onSwitchToScheduled: (() -> Unit)? = null,
+    targetBookLabel: String? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -261,6 +263,35 @@ fun QuickRecordSheet(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            if (initialTx == null && !targetBookLabel.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = GlassPrimarySoft,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Group,
+                            contentDescription = null,
+                            tint = GlassPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "本次记账将同步至共享账本：$targetBookLabel",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = GlassPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

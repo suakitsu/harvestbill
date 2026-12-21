@@ -31,7 +31,7 @@ import javax.crypto.spec.GCMParameterSpec
 private val legacyApiKeyPref = stringPreferencesKey("ai_api_key")
 private val encryptedApiKeyPref = stringPreferencesKey("ai_api_key_gcm_v1")
 
-private object ApiKeyCipher {
+internal object LocalKeystoreCipher {
     private const val ALIAS = "com.pocket.autoledger.ai_api_key.v1"
     private const val PROVIDER = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
@@ -86,7 +86,7 @@ private object ApiKeyMigration : DataMigration<Preferences> {
         val next = currentData.toMutablePreferences()
         if (old.isNotEmpty() && currentData[encryptedApiKeyPref] == null) {
             try {
-                next[encryptedApiKeyPref] = ApiKeyCipher.encrypt(old)
+                next[encryptedApiKeyPref] = LocalKeystoreCipher.encrypt(old)
             } catch (_: Exception) {
                 return currentData
             }
@@ -128,7 +128,9 @@ data class AppSettings(
     val floatingAiOrbEnabled: Boolean = false,
     val floatingOrbRightSide: Boolean = true,
     val floatingOrbYFraction: Float = 0.72f,
-    val farmEnabled: Boolean = true
+    val farmEnabled: Boolean = true,
+    val activeBookId: String = "personal",
+    val syncDeviceId: String = ""
 )
 
 class SettingsStore(private val context: Context) {
@@ -158,6 +160,8 @@ class SettingsStore(private val context: Context) {
         val FLOATING_ORB_RIGHT_SIDE = booleanPreferencesKey("floating_orb_right_side")
         val FLOATING_ORB_Y_FRACTION = floatPreferencesKey("floating_orb_y_fraction")
         val FARM_ENABLED = booleanPreferencesKey("farm_enabled")
+        val ACTIVE_BOOK_ID = stringPreferencesKey("active_book_id")
+        val SYNC_DEVICE_ID = stringPreferencesKey("sync_device_id")
     }
 
     private fun orbFraction(value: Float): Float =
@@ -169,7 +173,7 @@ class SettingsStore(private val context: Context) {
             prefs[legacyApiKeyPref].orEmpty()
         } else {
             try {
-                ApiKeyCipher.decrypt(encrypted)
+                LocalKeystoreCipher.decrypt(encrypted)
             } catch (_: Exception) {
                 ""
             }
@@ -205,13 +209,32 @@ class SettingsStore(private val context: Context) {
             floatingAiOrbEnabled = prefs[Keys.FLOATING_AI_ORB_ENABLED] ?: false,
             floatingOrbRightSide = prefs[Keys.FLOATING_ORB_RIGHT_SIDE] ?: true,
             floatingOrbYFraction = orbFraction(prefs[Keys.FLOATING_ORB_Y_FRACTION] ?: 0.72f),
-            farmEnabled = prefs[Keys.FARM_ENABLED] ?: true
+            farmEnabled = prefs[Keys.FARM_ENABLED] ?: true,
+            activeBookId = prefs[Keys.ACTIVE_BOOK_ID]?.takeIf { it.isNotBlank() } ?: "personal",
+            syncDeviceId = prefs[Keys.SYNC_DEVICE_ID].orEmpty()
         )
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map(::decode)
 
     suspend fun current(): AppSettings = settingsFlow.first()
+
+    suspend fun getOrCreateDeviceId(): String {
+        val existing = current().syncDeviceId
+        if (existing.isNotBlank()) return existing
+        var resolved = ""
+        context.dataStore.edit { prefs ->
+            val saved = prefs[Keys.SYNC_DEVICE_ID]
+            if (!saved.isNullOrBlank()) {
+                resolved = saved
+            } else {
+                val created = "dev_" + java.util.UUID.randomUUID().toString().replace("-", "").take(12)
+                prefs[Keys.SYNC_DEVICE_ID] = created
+                resolved = created
+            }
+        }
+        return resolved
+    }
 
     suspend fun update(transform: (AppSettings) -> AppSettings) {
         context.dataStore.edit { prefs ->
@@ -223,7 +246,7 @@ class SettingsStore(private val context: Context) {
                     prefs.remove(encryptedApiKeyPref)
                 } else {
                     prefs[encryptedApiKeyPref] = try {
-                        ApiKeyCipher.encrypt(newKey)
+                        LocalKeystoreCipher.encrypt(newKey)
                     } catch (e: Exception) {
                         throw java.io.IOException("安全存储不可用，API 密钥未保存", e)
                     }
@@ -254,6 +277,10 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.FLOATING_ORB_RIGHT_SIDE] = updated.floatingOrbRightSide
             prefs[Keys.FLOATING_ORB_Y_FRACTION] = orbFraction(updated.floatingOrbYFraction)
             prefs[Keys.FARM_ENABLED] = updated.farmEnabled
+            prefs[Keys.ACTIVE_BOOK_ID] = updated.activeBookId.trim().ifBlank { "personal" }
+            if (updated.syncDeviceId.isNotBlank()) {
+                prefs[Keys.SYNC_DEVICE_ID] = updated.syncDeviceId
+            }
         }
     }
 }
