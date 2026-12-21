@@ -1,6 +1,6 @@
 # HarvestBill 开发者文档与二次拓展指南
 
-本文档面向希望阅读 **HarvestBill（v2.3.1）** 源码、二次开发、编写外置捕获规则、适配新支付渠道或拓展新功能的开发者。
+本文档面向希望阅读 **HarvestBill（v2.4.0）** 源码、二次开发、编写外置捕获规则、适配新支付渠道或拓展多端同步功能的开发者。
 
 ---
 
@@ -10,13 +10,13 @@
 | :--- | :--- |
 | 语言与平台 | Kotlin / Android (`minSdk = 26`, `targetSdk = 35`, `compileSdk = 35`) |
 | UI 框架 | Jetpack Compose (Material 3, BOM `2024.10.01`) + 原生 `WindowManager` 硬件加速悬浮窗 |
-| 本地存储 | Room (`2.6.1`, SQLite, Schema `version = 6`) + Preferences DataStore (`1.1.1`) |
+| 本地存储 | Room (`2.6.1`, SQLite, Schema `version = 7`) + Preferences DataStore (`1.1.1`) |
 | 凭据安全 | Android Keystore AES-GCM 加密 + `network_security_config.xml` 强制 HTTPS |
 | 离线 OCR | ML Kit Text Recognition Chinese (`16.0.1`, 内置离线模型，不依赖 GMS) |
 | 定时调度 | `AlarmManager`（精确主闹钟 + 非精确备份闹钟）+ `BroadcastReceiver` 多事件恢复 |
-| 网络层 | OkHttp (`4.12.0`，仅用户主动开启 AI 分类/管家或点击规则热更新时按需调用) |
+| 网络与同步 | OkHttp (`4.12.0`，仅用户主动开启 AI、规则热更新或多人共享 WebDAV 同步时按需调用) |
 | 依赖注入 | 轻量手动容器，统一在 `AutoLedgerApp` 初始化 |
-| 构建与测试 | Gradle 8.11.1 (JDK 17+) / JUnit 4 + `kotlinx-coroutines-test`（68 项单元测试） |
+| 构建与测试 | Gradle 8.11.1 (JDK 17+) / JUnit 4 + `kotlinx-coroutines-test`（76 项单元测试） |
 
 ---
 
@@ -47,7 +47,8 @@ flowchart TD
 
     OVERLAY -->|确认并学习规则| REPO
     NOTIF --> REPO
-    REPO --> DB["Room 本地数据库 (v6)<br/>AutoLedgerDatabase"]
+    REPO --> DB["Room 本地数据库 (v7)<br/>AutoLedgerDatabase"]
+    REPO <--> SYNC["端到端加密 WebDAV 同步<br/>SharedLedgerSyncManager"]
     REPO -->|LedgerChangeListener| FARM["2.5D 丰收庄园引擎<br/>FarmEngine"]
     DB --> VM["响应式状态层<br/>MainViewModel (StateFlow)"]
     VM --> UI["Compose 3-Tab + 独立 '+' 界面<br/>账单 / 统计 / 设置"]
@@ -71,10 +72,16 @@ flowchart TD
   - `ScheduleFrequency`：`DAILY("每天")`、`INTERVAL("每隔几天")`、`WEEKLY("每周")`、`MONTHLY("每月")`
 - `data/db/Entities.kt` & `ChatEntities.kt` & `Daos.kt`：核心账本表、定时任务表、AI 对话历史表与 DAO 查询。
 - `data/db/DefaultSeedData.kt`：内置收支分类与 160+ 中文高频商户规则。
-- `data/db/AutoLedgerDatabase.kt`：Room `version = 6`，提供幂等平滑迁移链 `MIGRATION_1_2` → `MIGRATION_5_6` 与 `ensureSeeded()`。
-- `data/repository/LedgerRepository.kt`：统一数据门面，负责事务化账单读写、重复账单扫描、定时任务原子执行与防重、商户规则学习、CSV 与 JSON 备份/恢复。
-- `data/prefs/SettingsStore.kt`：DataStore 设置存储，内建 Android Keystore AES-GCM 对 AI API Key 加密落盘。
+- `data/db/AutoLedgerDatabase.kt`：Room `version = 7`，提供幂等平滑迁移链 `MIGRATION_1_2` → `MIGRATION_6_7` 与 `ensureSeeded()`。
+- `data/repository/LedgerRepository.kt`：统一数据门面，负责事务化账单读写、多账本隔离查询、同步 UUID 维护与确定性 LWW 合并、重复账单扫描、定时任务原子执行与防重、商户规则学习、CSV 与 JSON 备份/恢复。
+- `data/prefs/SettingsStore.kt`：DataStore 设置存储，暴露 `LocalKeystoreCipher` 以 Android Keystore AES-GCM 加密存储 AI API Key、WebDAV 密码与共享房间密钥。
 - `export/LedgerExportEngine.kt`：支持 CSV（UTF-8 BOM）与 XLSX 多工作表报表导出（大额聚合使用 `BigInteger` 防止溢出）。
+
+### 3.2.1 多人共享与端到端加密同步 (`sync/`)
+- `sync/SharedSyncCrypto.kt`：GZIP 压缩 + AES-256-GCM 认证加密（`HBENC1:<iv>:<ct>`，双向 8 MB 密文 / 16 MB 明文上限）与邀请口令编解码（`harvestbill-share://v1/...`，强制 HTTPS）。
+- `sync/SharedBookMergeEngine.kt`：快照 JSON 编解码、严格全序冲突比较器（`max(updatedAt, deletedAt)` → 墓碑优先 → `originDeviceId` → 规范化 SHA-256，不依赖可变业务记账时间）及最少转账次数 AA 结算算法。
+- `sync/WebDavSyncTransport.kt`：可插拔 `SharedSyncTransport` 接口与 OkHttp HTTPS WebDAV 实现（禁用跨站重定向、流式有界读取、`MKCOL` 405 二次校验、坚果云友好错误提示与 `WebDavHttpException` 状态码）。
+- `sync/SharedLedgerSyncManager.kt`：互斥锁保护的同步编排器（同源 Origin 变更校验、包含本机远端分片的合并拉取、坏分片隔离、目录缺失 `404/409` 自动补建重试）。
 
 ### 3.3 自动识别、动态规则与定时引擎 (`parser/`、`ocr/`、`service/`)
 - `parser/DynamicRuleEngine.kt` + `assets/default_capture_rules.json`：外置 JSON 规则引擎，支持内置默认规则、本地自定义规则覆盖以及 HTTPS 远程规则热更新。
@@ -96,7 +103,7 @@ flowchart TD
 - `overlay/ConfirmOverlayManager.kt` & `DebugDumpOverlayManager.kt`：原生 `WindowManager` 120Hz 硬件加速悬浮确认卡（含 `FLAG_SECURE` 隐私防录屏、空分类保护）与调试抓包悬浮球。
 - `ui/MainViewModel.kt`：统一响应式状态层（账单筛选、四维统计、AI 管家会话与撤销栈、权限健康、规则状态与定时记账管理）。
 - `ui/screens/LedgerScreen.kt`、`StatsScreen.kt`、`SettingsScreen.kt`：三页核心界面（设置页已整合原自动中心，含健康仪表盘、必开权限标红、HyperOS 4 步向导、定时记账卡片与 5 组折叠设置）。
-- `ui/components/`：`QuickRecordSheet.kt`（顶部 `手动 | 语音AI | 识图 | 定时` 四合一入口 + 计算器）、`ScheduledBillEditorSheet.kt`（四周期定时器与快捷模板）、`AiVoiceAssistantSheet.kt`、`GlassSegmentedControl.kt`、`InAppFloatingAiOrb.kt`、`BrandMark.kt`。
+- `ui/components/`：`QuickRecordSheet.kt`（顶部 `手动 | 语音AI | 识图 | 定时` 四合一入口 + 目标共享账本提示 + 计算器）、`SharedBookManagerSheet.kt`（多账本切换、3 步坚果云引导创建、剪贴板自动检测口令加入、内联错误提示、退出未同步改动保护）、`ScheduledBillEditorSheet.kt`（四周期定时器与快捷模板）、`AiVoiceAssistantSheet.kt`、`GlassSegmentedControl.kt`、`InAppFloatingAiOrb.kt`、`BrandMark.kt`。
 - `farm/`：独立 2.5D 丰收庄园模块（通过 `LedgerChangeListener` 订阅账单变更，与核心记账解耦）。
 - `util/HyperOsHelper.kt` & `NotificationHelper.kt` & `VoiceRecognizerHelper.kt`：小米 HyperOS 权限检测跳转、静音不折叠守护通知（`auto_ledger_keep_alive_v3`）与系统语音识别封装。
 
@@ -104,12 +111,13 @@ flowchart TD
 
 ## 4. 数据库 Schema 说明
 
-数据库文件名：`auto_ledger.db`（当前 **`version = 6`**，完整支持 `v1 → v6` 无损平滑迁移）。
+数据库文件名：`auto_ledger.db`（当前 **`version = 7`**，完整支持 `v1 → v7` 无损平滑迁移）。
 
 | 表名 | 核心字段 | 主要索引 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `categories` | `id`, `name`, `type`, `iconKey`, `colorHex`, `sortOrder`, `isSystem` | `UNIQUE(name, type)` | 收支分类字典，支持系统预置与自定义 |
-| `transactions` | `id`, `amountCents`, `type`, `categoryId`, `categoryName`, `merchant`, `paymentChannel`, `paymentMethod`, `note`, `timestamp`, `captureSource`, `rawSummary`, `fingerprint`, `isPinned` | `INDEX(timestamp)`, `INDEX(fingerprint, timestamp)` | 账单主表；`amountCents` 为整数分 |
+| `ledger_books` | `bookId`, `name`, `isShared`, `memberNickname`, `syncTransport`, `webdavUrl`, `webdavUsername`, `encryptedPassword`, `encryptedRoomKey`, `lastSyncAt`, `lastSyncStatus`, `createdAt`, `updatedAt` | `UNIQUE(bookId)` | 多账本与共享同步配置表（默认内置 `personal`） |
+| `transactions` | `id`, `amountCents`, `type`, `categoryId`, `categoryName`, `merchant`, `paymentChannel`, `paymentMethod`, `note`, `timestamp`, `captureSource`, `rawSummary`, `fingerprint`, `isPinned`, `bookId`, `syncUuid`, `memberName`, `originDeviceId`, `updatedAt`, `deletedAt` | `INDEX(timestamp)`, `INDEX(fingerprint, timestamp)`, `INDEX(bookId, deletedAt, timestamp)`, `INDEX(syncUuid)` | 账单主表；`amountCents` 为整数分，共享账本采用 `deletedAt` 软删除墓碑 |
 | `merchant_rules` | `id`, `keyword`, `matchMode`, `categoryId`, `categoryName`, `transactionType`, `priority`, `source`, `hitCount`, `updatedAt` | `UNIQUE(keyword, matchMode, transactionType)` | 商户分类学习记忆与关键词/正则规则 |
 | `capture_logs` | `id`, `timestamp`, `source`, `packageName`, `status`, `summary`, `rawText` | `INDEX(timestamp)` | 识别/合并/忽略/定时执行/抓包日志（保留最新 200 条） |
 | `scheduled_bills` | `id`, `title`, `amountCents`, `type`, `categoryId`, `categoryName`, `paymentChannel`, `note`, `frequency`, `weekdaysMask`, `dayOfMonth`, `intervalDays`, `anchorDate`, `hour`, `minute`, `enabled`, `nextTriggerDate`, `lastExecutedDate`, `createdAt`, `updatedAt` | `INDEX(enabled, hour, minute)` | 定时记账任务表（支持每天/每隔几天/每周/每月） |
@@ -148,7 +156,7 @@ flowchart TD
 ## 6. 本地开发、测试与真机调试
 
 ```bash
-# 运行全部 68 项单元测试（解析防重 47 + 定时周期 12 + 农场 9）
+# 运行全部 76 项单元测试（解析防重 47 + 定时周期 12 + 农场 9 + 共享同步 8）
 ./gradlew :app:testDebugUnitTest
 
 # 编译 Debug / Release APK

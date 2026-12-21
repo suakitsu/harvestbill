@@ -4,7 +4,7 @@
 
 **面向 Android 的纯本地、免 Root 无感自动记账与智能分类应用**
 
-清爽毛玻璃界面 · 无障碍与通知双引擎 · 离线中文 OCR · 四周期定时记账 · 2.5D 丰收庄园
+清爽毛玻璃界面 · 无障碍与通知双引擎 · 多人共享加密同步 · 四周期定时记账 · 2.5D 丰收庄园
 
 [![Latest Release](https://img.shields.io/github/v/release/suakitsu/harvestbill?label=Release&color=2563EB)](https://github.com/suakitsu/harvestbill/releases/latest)
 [![Android](https://img.shields.io/badge/Android-API%2026--35-16A34A)](https://developer.android.com/)
@@ -19,7 +19,9 @@
 
 ## 界面预览
 
-以下均为 **HarvestBill v2.3.1** 在 Android 真机/模拟环境中的实际渲染截图（演示数据均为脱敏模拟账单）：
+以下均为 **HarvestBill v2.4.0** 在 Android 模拟环境中的实际渲染截图（演示数据均为脱敏模拟账单）：
+
+### 基础记账与特色功能
 
 <div align="center">
 
@@ -28,6 +30,18 @@
 | <img src="docs/screenshots/01_ledger_home.png" width="240" alt="账单首页" /> | <img src="docs/screenshots/02_stats_overview.png" width="240" alt="四维统计" /> | <img src="docs/screenshots/03_quick_record_sheet.png" width="240" alt="统一记账面板" /> |
 | **四周期定时记账编辑** | **设置中心与定时任务** | **2.5D 丰收庄园** |
 | <img src="docs/screenshots/04_scheduled_editor.png" width="240" alt="定时记账编辑器" /> | <img src="docs/screenshots/05_settings_center.png" width="240" alt="设置与定时任务中心" /> | <img src="docs/screenshots/06_harvest_farm.png" width="240" alt="2.5D 丰收庄园" /> |
+
+</div>
+
+### 多人共享账本（端到端加密 · 坚果云 / WebDAV）
+
+<div align="center">
+
+| 账本切换与多人共享管理 | 3 步引导绑定免费坚果云 |
+| :---: | :---: |
+| <img src="docs/screenshots/07_shared_book_manager.png" width="250" alt="账本与多人共享管理" /> | <img src="docs/screenshots/08_shared_wizard_jianguoyun.png" width="250" alt="3步引导绑定坚果云" /> |
+| **双端同步流水与成员署名** | **成员支出占比与 AA 结算** |
+| <img src="docs/screenshots/09_shared_ledger_home.png" width="250" alt="双端同步共享账单" /> | <img src="docs/screenshots/10_shared_aa_settlement.png" width="250" alt="成员支出与AA结算" /> |
 
 </div>
 
@@ -73,6 +87,12 @@
 - 首页点击「前往农场」以沉浸式缩放转场进入全屏可拖拽、可缩放的 **2.5D 等距庄园大地图**，含农舍小屋、种子集市、丰收粮仓、心愿果树、溪畔许愿井、木桥溪流与 **5×5 耕作区**。
 - 记账自动获得晨露与每日首记丰收币（含删账防刷回滚），支持每日预算结余结算、零消费打卡、省钱契约作物与 5 阶段心愿果树；可在「设置 → 高级排查、模拟测试与扩展」一键开启或隐藏入口。
 
+### 8. 多人共享账本（端到端加密 · 坚果云 / 通用 WebDAV）
+- **零自建服务器、数据归用户所有**：支持创建情侣日常、家庭账本、室友合租、旅行 AA 等多个独立共享账本，与个人账本完全隔离（个人无感自动记账默认仅入个人账本）。
+- **端到端加密分片同步**：每笔共享账单先在本机 GZIP 压缩并经 **AES-256-GCM** 认证加密，再按设备分片上传至用户自己的坚果云或任意 HTTPS WebDAV 网盘（`HarvestBill_Shared/<bookId>/device_<deviceId>.hbenc`），多端并发写入互不覆盖；网盘密码与房间密钥均经 Android Keystore 硬件加密存储。
+- **3 步引导创建与一键口令加入**：仅需创建人通过坚果云客户端（左下角齿轮「设置 → 第三方应用管理」）生成一次应用密码；之后复制或分享 `harvestbill-share://v1/...` 邀请口令到微信/QQ，其他成员无需注册网盘，打开 App 自动检测剪贴板一键加入。
+- **成员署名、AA 结算与防丢账保护**：账单卡片自动标注成员昵称，统计页展示成员支出占比（四舍五入）与最少转账次数的 AA 结算建议；跨设备自动创建对方自定义分类，支持严格全序冲突合并、删除墓碑同步及退出共享账本前的未同步改动检测。
+
 ---
 
 ## 快速安装与首次配置
@@ -99,8 +119,8 @@
 ## 隐私与安全承诺
 
 - **100% 本地优先**：无自建后端服务器、无统计埋点、无广告 SDK，全部账单、分类规则、定时任务与识别日志仅保存在本机 SQLite 数据库中。
-- **默认零网络外发**：未主动开启 AI 功能或点击规则热更新时，应用全程离线运行；开启 AI 后仅向用户自行配置的 HTTPS 接口发送脱敏摘要。
-- **凭据硬件级保护**：AI API Key 使用 Android Keystore AES-GCM 加密存储，全局禁用明文 HTTP（`usesCleartextTraffic="false"`），并通过 `backup_rules.xml` / `data_extraction_rules.xml` 将敏感凭据排除在系统云备份之外。
+- **默认零网络外发**：未主动开启 AI 功能、规则热更新或多人共享账本时，应用全程离线运行；开启 AI 后仅向用户自行配置的 HTTPS 接口发送脱敏摘要，开启多人共享后仅向用户自行绑定的 HTTPS WebDAV 网盘上传 AES-256-GCM 密文分片。
+- **凭据硬件级保护**：AI API Key、WebDAV 应用密码与共享房间密钥均使用 Android Keystore AES-GCM 加密存储，全局禁用明文 HTTP（`usesCleartextTraffic="false"`），并通过 `backup_rules.xml` / `data_extraction_rules.xml` 将敏感凭据排除在系统云备份之外。
 
 ---
 
@@ -112,7 +132,7 @@
 # 1. 在项目根目录创建 local.properties 并配置本地 Android SDK 路径
 # sdk.dir=/path/to/your/android-sdk
 
-# 2. 运行全部单元测试（68 项覆盖解析、防重、定时周期与农场核心逻辑）
+# 2. 运行全部单元测试（76 项覆盖解析、防重、定时周期、共享加密同步与农场核心逻辑）
 ./gradlew :app:testDebugUnitTest
 
 # 3. 编译 Debug / Release APK
@@ -132,7 +152,7 @@ Release 产物输出路径：`app/build/outputs/apk/release/harvestbill.apk`
 
 ## 开发者文档
 
-如需了解整体架构、数据库 Schema（v6）、外置动态规则编写、新增支付 App 适配或二次开发指南，请参阅：
+如需了解整体架构、数据库 Schema（v7）、外置动态规则编写、多人加密同步协议、新增支付 App 适配或二次开发指南，请参阅：
 
 - [开发者文档与二次拓展指南 (docs/DEVELOPMENT.md)](docs/DEVELOPMENT.md)
 
