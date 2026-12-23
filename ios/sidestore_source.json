@@ -1,0 +1,31 @@
+{
+  "name": "HarvestBill 丰收账本",
+  "identifier": "com.pocket.autoledger.source",
+  "subtitle": "纯本地离线记账与多人端到端加密共享（与安卓版互通）",
+  "description": "使用免费 Apple ID 通过 SideStore 自签安装，无需付费开发者账号。支持与安卓 HarvestBill v2.4.0 共享同一个坚果云加密账本。",
+  "tintColor": "#2563EB",
+  "apps": [
+    {
+      "name": "丰收账本",
+      "bundleIdentifier": "com.pocket.autoledger.ios",
+      "developerName": "suakitsu",
+      "localizedDescription": "纯本地离线记账、Apple Vision 离线中文 OCR 快捷指令识图记账、多人坚果云 AES-256-GCM 加密共享账本与 AA 结算（与安卓 v2.4.0 互通）。",
+      "tintColor": "#2563EB",
+      "versions": [
+        {
+          "version": "2.4.0",
+          "date": "2026-12-21",
+          "localizedDescription": "首个 iOS 原生 SwiftUI 版本，支持与安卓 v2.4.0 共用坚果云加密共享账本、AA 结算及快捷指令离线识图记账。",
+          "downloadURL": "https://github.com/suakitsu/harvestbill/releases/download/ios-v2.4.0/HarvestBill-unsigned.ipa",
+          "size": 0
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSPhotoLibraryUsageDescription": "用于选择账单截图进行纯本地离线 OCR 识别记账"
+        }
+      }
+    }
+  ]
+}

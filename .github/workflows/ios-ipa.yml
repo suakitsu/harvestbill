@@ -1,0 +1,105 @@
+name: Build iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "ios-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16
+        run: |
+          set -euo pipefail
+          SELECTED=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$SELECTED" ]; then
+            sudo xcode-select -s "$SELECTED/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Run iOS unit tests (Simulator)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys, re
+          devices = json.load(sys.stdin)["devices"]
+          candidates = []
+          for runtime, rows in devices.items():
+              match = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not match:
+                  continue
+              version = tuple(map(int, match.groups()))
+              if version < (17, 0):
+                  continue
+              for device in rows:
+                  if device["name"].startswith("iPhone") and device.get("isAvailable"):
+                      candidates.append((version, device["udid"], device["name"]))
+          if not candidates:
+              sys.exit("No available iPhone simulator for iOS 17+")
+          best = max(candidates)
+          print(best[1])
+          ')
+          echo "Using simulator UDID: $UDID"
+          xcodebuild test \
+            -project HarvestBill.xcodeproj \
+            -scheme HarvestBill \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build unsigned Release .app (device arm64)
+        working-directory: ios
+        run: |
+          xcodebuild build \
+            -project HarvestBill.xcodeproj \
+            -scheme HarvestBill \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package unsigned .ipa
+        working-directory: ios
+        run: |
+          rm -rf Payload HarvestBill-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/HarvestBill.app Payload/
+          zip -qry HarvestBill-unsigned.ipa Payload
+          ls -lh HarvestBill-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HarvestBill-iOS-Unsigned-IPA
+          path: ios/HarvestBill-unsigned.ipa
+
+      - name: Publish GitHub Release on ios-v* tag
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" ios/HarvestBill-unsigned.ipa \
+            --title "iOS $TAG 无签安装包（SideStore / 自签）" \
+            --notes "HarvestBill iOS 无签版本 $TAG。支持通过 SideStore（免费 Apple ID 7 天自续签）、AltStore、Sideloadly 或 Feather 等工具自签安装，与安卓 v2.4.0 共用同一个坚果云加密共享账本。" \
+            || gh release upload "$TAG" ios/HarvestBill-unsigned.ipa --clobber
