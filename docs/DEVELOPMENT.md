@@ -1,6 +1,6 @@
 # HarvestBill 开发者文档与二次拓展指南
 
-本文档面向希望阅读 **HarvestBill（v2.4.0）** 源码、二次开发、编写外置捕获规则、适配新支付渠道或拓展多端同步功能的开发者。
+本文档面向希望阅读 **HarvestBill（v2.4.0，MIT License）** 源码、二次开发、编写外置捕获规则、适配新支付渠道或拓展 Android / iOS 双端同步功能的开发者。
 
 ---
 
@@ -107,6 +107,20 @@ flowchart TD
 - `farm/`：独立 2.5D 丰收庄园模块（通过 `LedgerChangeListener` 订阅账单变更，与核心记账解耦）。
 - `util/HyperOsHelper.kt` & `NotificationHelper.kt` & `VoiceRecognizerHelper.kt`：小米 HyperOS 权限检测跳转、静音不折叠守护通知（`auto_ledger_keep_alive_v3`）与系统语音识别封装。
 
+### 3.5 iOS 原生伴侣端 (`ios/` & `.github/workflows/ios-ipa.yml`)
+独立于 Android 与 `farm/` 模块，采用 **SwiftUI + SwiftData + CryptoKit + Vision + AppIntents** 实现，最低系统 **iOS 17.0**，使用 **XcodeGen**（`ios/project.yml`）管理工程并通过 GitHub Actions `macos-15` 免费构建无签 `.ipa`（支持 SideStore / AltStore / Sideloadly / Feather 自签安装）：
+- `ios/HarvestBill/Models/LedgerModels.swift`：SwiftData 数据模型（`LedgerBook`、`BillTransaction`）、复合唯一键与严格 `Int64` 分金额校验。
+- `ios/HarvestBill/Sync/`：`SharedSyncCrypto.swift`（`HBENC1:` + `libz` GZIP + `CryptoKit` AES-256-GCM）、`SharedBookMergeEngine.swift`（严格全序 LWW + 规范化 SHA-256 + AA 结算）、`WebDavSyncTransport.swift`、`SharedLedgerSyncManager.swift`、`KeychainStore.swift`。
+- `ios/HarvestBill/OCR/BillOcrParser.swift` & `Intents/RecordBillFromScreenshotIntent.swift`：Apple Vision 离线中文 OCR 与 iOS 快捷指令 `AppIntent`。
+- `ios/HarvestBill/ViewModels/LedgerViewModel.swift` & `Views/`：三页胶囊导航、账本管理与 3 步坚果云向导、AA 结算与 JSON 备份导出。
+- `ios/HarvestBillTests/SharedSyncTests.swift`：iOS 单元测试（5 项核心同步与解析校验用例）。
+- 完整安装与构建说明见 [ios/README.md](../ios/README.md)。
+
+### 3.6 备份与导入/导出边界
+- **Android 导出**：支持 CSV（UTF-8 BOM）、XLSX 多表报表与 JSON 完整换机备份。
+- **iOS 导出**：支持 JSON 备份导出。
+- **导入范围**：目前支持导入/恢复 HarvestBill 自有 JSON 备份，**暂不支持直接导入微信/支付宝官方导出的历史账单 CSV/XLSX**。
+
 ---
 
 ## 4. 数据库 Schema 说明
@@ -156,12 +170,16 @@ flowchart TD
 ## 6. 本地开发、测试与真机调试
 
 ```bash
-# 运行全部 76 项单元测试（解析防重 47 + 定时周期 12 + 农场 9 + 共享同步 8）
+# 运行全部 76 项 Android 单元测试（解析防重 47 + 定时周期 12 + 农场 9 + 共享同步 8）
 ./gradlew :app:testDebugUnitTest
 
 # 编译 Debug / Release APK
 ./gradlew :app:assembleDebug
 ./gradlew :app:assembleRelease
+
+# iOS 端（macOS + Xcode 16 + XcodeGen，或由 .github/workflows/ios-ipa.yml 自动执行 5 项单测与无签打包）
+cd ios && xcodegen generate
+xcodebuild test -project HarvestBill.xcodeproj -scheme HarvestBill -configuration Debug CODE_SIGNING_ALLOWED=NO
 ```
 
 真机 ADB 调试：

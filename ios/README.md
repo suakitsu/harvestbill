@@ -12,7 +12,7 @@
 
 ## 零成本云端打包（GitHub Actions `macos-15`）
 
-无需购买 Mac 或 \$99 苹果开发者账号，推到公开仓库后：
+无需购买 Mac 或 99 美元苹果开发者账号，推到公开仓库后：
 
 1. 进入 GitHub 仓库 **Actions -> Build iOS Unsigned IPA -> Run workflow**（或推送标签 `ios-v2.4.0`）。
 2. 工作流自动执行：
