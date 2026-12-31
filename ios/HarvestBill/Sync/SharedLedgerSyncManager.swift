@@ -247,7 +247,15 @@ final class SharedLedgerSyncManager {
             let bookId = book.bookId
             let localDesc = FetchDescriptor<BillTransaction>(predicate: #Predicate { $0.bookId == bookId })
             let existingRows = try context.fetch(localDesc)
-            var localByUuid = Dictionary(uniqueKeysWithValues: existingRows.map { ($0.syncUuid, $0) })
+            // A legacy database can contain duplicate or blank sync UUIDs. The
+            // uniqueKeys initializer traps on duplicates and would crash sync.
+            var localByUuid = Dictionary(
+                existingRows.map { ($0.syncUuid, $0) },
+                uniquingKeysWith: { old, new in
+                    max(old.updatedAtMs, old.deletedAtMs) >= max(new.updatedAtMs, new.deletedAtMs)
+                        ? old : new
+                }
+            )
 
             var inserted = 0
             var updated = 0

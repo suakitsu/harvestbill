@@ -24,7 +24,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
@@ -37,10 +39,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Battery & thermal safeguards:
  * 1. Caches AppSettings in RAM via Flow collector (zero DataStore I/O per event).
- * 2. Uses flagDefault + 350ms notificationTimeout + shallow bounded traversal (depth<=14, nodes<=80)
- *    to avoid Binder IPC storms while scrolling Douyin/WeChat/Taobao feeds.
- * 3. Throttles noisy TYPE_WINDOW_CONTENT_CHANGED events (700ms) while responding quickly
- *    to TYPE_WINDOW_STATE_CHANGED (260ms) when real payment pages appear.
+ * 2. Uses only window state changes, a 500ms notification timeout and bounded traversal.
+ * 3. Stops traversal as soon as a newer window replaces the current one.
  * 4. Never runs silent ML Kit OCR loops on video/feed/chat screens; silent auto-OCR is opt-in
  *    and strictly gated to payment/WebView/mini-program screens with a 20s cooldown.
  */
@@ -58,6 +58,7 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     private var cachedSettings: AppSettings = AppSettings()
 
     private var debounceJob: Job? = null
+    private var settingsJob: Job? = null
     private var lastAutoOcrMs = 0L
     private var lastAutoOcrWindowKey: String = ""
     private var lastWindowClassName: String = ""
@@ -73,16 +74,22 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         isRunning = true
         KeepAliveForegroundService.refreshIfNeeded(this)
 
+        settingsJob?.cancel()
+        shakeTrigger?.setEnabled(false)
         shakeTrigger = ShakeTriggerManager(this) {
             triggerOcrScreenCapture(strictContext = false, showFeedback = true)
         }
 
         val app = applicationContext as? AutoLedgerApp ?: return
-        serviceScope.launch {
+        settingsJob = serviceScope.launch {
             combine(app.settingsStore.settingsFlow, DynamicRuleEngine.status) { settings, _ -> settings }
                 .collectLatest { settings ->
                     cachedSettings = settings
-                    mainHandler.post {
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                        if (!settings.autoLedgerEnabled) {
+                            windowGeneration.incrementAndGet()
+                            debounceJob?.cancel()
+                        }
                         shakeTrigger?.setEnabled(settings.autoLedgerEnabled && settings.shakeToOcrEnabled)
                         syncServiceInfo(settings)
                     }
@@ -234,12 +241,15 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         val settings = cachedSettings
         if (!settings.autoLedgerEnabled) return InspectOutcome.DEFINITELY_NON_PAYMENT
 
-        val root = rootInActiveWindow ?: return InspectOutcome.CONTINUE_WAIT
-        val rootPkg = root.packageName?.toString().orEmpty()
-        if (rootPkg.isNotEmpty() && rootPkg != pkg) return InspectOutcome.DEFINITELY_NON_PAYMENT
-
         val texts = ArrayList<String>(40)
-        collectVisibleTexts(root, texts, depth = 0, maxDepth = MAX_DEPTH, maxNodes = MAX_NODES)
+        val root = rootInActiveWindow ?: return InspectOutcome.CONTINUE_WAIT
+        root.useNode {
+            val rootPkg = root.packageName?.toString().orEmpty()
+            if (rootPkg.isNotEmpty() && rootPkg != pkg) return InspectOutcome.DEFINITELY_NON_PAYMENT
+            collectVisibleTexts(root, texts, depth = 0, maxDepth = MAX_DEPTH, maxNodes = MAX_NODES)
+        }
+        currentCoroutineContext().ensureActive()
+        if (windowGeneration.get() != expectedGen) return InspectOutcome.DEFINITELY_NON_PAYMENT
 
         // Skip redundant re-parsing when the active window text tree & rule generation haven't changed,
         // EXCEPT when allowAutoOcr is true on the final shot (so sparse WebView/Lynx payment results can still trigger OCR!)
@@ -284,6 +294,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             }
         )
 
+        currentCoroutineContext().ensureActive()
+        if (windowGeneration.get() != expectedGen) return InspectOutcome.DEFINITELY_NON_PAYMENT
         if (candidate != null) {
             app.coordinator.onCandidateCaptured(candidate, pkg)
             return InspectOutcome.MATCHED
@@ -444,10 +456,15 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             delay(560L)
             val app = applicationContext as? AutoLedgerApp ?: return@launch
             val root = rootInActiveWindow
-            val pkg = root?.packageName?.toString().orEmpty()
+            val texts = ArrayList<String>(48)
+            val pkg = root?.useNode {
+                val name = root.packageName?.toString().orEmpty()
+                if (name != this@AutoLedgerAccessibilityService.packageName) {
+                    collectVisibleTexts(root, texts, depth = 0, maxDepth = 18, maxNodes = 160)
+                }
+                name
+            }.orEmpty()
             if (root != null && pkg != packageName) {
-                val texts = ArrayList<String>(48)
-                collectVisibleTexts(root, texts, depth = 0, maxDepth = 18, maxNodes = 160)
                 val a11yCandidate = DynamicRuleEngine.matchScreen(pkg, texts) ?: when {
                     pkg == WeChatScreenParser.PACKAGE_NAME ->
                         WeChatScreenParser.parse(texts, allowBillDetail = true)
@@ -517,8 +534,13 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
             ocrCaptureInFlight.set(false)
             return
         }
-        val livePkg = rootInActiveWindow?.packageName?.toString().orEmpty()
-        if (strictContext && sourcePackageHint.isNotBlank() && livePkg.isNotBlank() && livePkg != sourcePackageHint) {
+        val livePkg = try {
+            rootInActiveWindow?.useNode { packageName?.toString() }.orEmpty()
+        } catch (e: RuntimeException) {
+            ocrCaptureInFlight.set(false)
+            return
+        }
+        if (strictContext && (livePkg.isBlank() || livePkg != sourcePackageHint)) {
             ocrCaptureInFlight.set(false)
             return
         }
@@ -567,6 +589,9 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
                                     sourcePackage = activePkg,
                                     strictPaymentContext = strictContext
                                 )
+                                if (strictContext && (windowGeneration.get() != captureGen ||
+                                        !cachedSettings.autoLedgerEnabled || !cachedSettings.autoOcrFallbackEnabled)
+                                ) return@launch
                                 if (candidate != null) {
                                     app.coordinator.onCandidateCaptured(
                                         candidate = candidate,
@@ -624,9 +649,11 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
     fun dumpCurrentWindowToLog() {
         serviceScope.launch {
             val root = rootInActiveWindow ?: return@launch
-            val pkg = root.packageName?.toString().orEmpty()
             val lines = mutableListOf<String>()
-            collectVisibleTexts(root, lines, depth = 0, maxDepth = 20, maxNodes = 180, includeViewId = true)
+            val pkg = root.useNode {
+                collectVisibleTexts(root, lines, depth = 0, maxDepth = 20, maxNodes = 180, includeViewId = true)
+                packageName?.toString().orEmpty()
+            }
             val app = applicationContext as? AutoLedgerApp ?: return@launch
             app.repository.logCapture(
                 source = CaptureSource.ACCESSIBILITY.name,
@@ -638,7 +665,15 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun collectVisibleTexts(
+    @Suppress("DEPRECATION")
+    private inline fun <T> AccessibilityNodeInfo.useNode(block: AccessibilityNodeInfo.() -> T): T =
+        try {
+            block()
+        } finally {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) recycle()
+        }
+
+    private suspend fun collectVisibleTexts(
         node: AccessibilityNodeInfo?,
         out: MutableList<String>,
         depth: Int,
@@ -647,7 +682,8 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         includeViewId: Boolean = false,
         visitedBudget: IntArray = intArrayOf(MAX_VISITED_NODES)
     ) {
-        if (node == null || depth > maxDepth || out.size >= maxNodes || visitedBudget[0] <= 0 || !serviceScope.isActive) return
+        currentCoroutineContext().ensureActive()
+        if (node == null || depth > maxDepth || out.size >= maxNodes || visitedBudget[0] <= 0) return
         visitedBudget[0]--
         // Skip hidden/off-screen subtrees to slash Binder IPC and prevent off-screen ads eating node budget
         if (depth > 0 && !node.isVisibleToUser) return
@@ -665,11 +701,14 @@ class AutoLedgerAccessibilityService : AccessibilityService() {
         if (depth >= maxDepth) return
         val count = node.childCount
         for (i in 0 until count) {
-            if (out.size >= maxNodes || visitedBudget[0] <= 0 || !serviceScope.isActive) break
+            currentCoroutineContext().ensureActive()
+            if (out.size >= maxNodes || visitedBudget[0] <= 0) break
             // Deduct Binder IPC budget BEFORE calling getChild(i), even when child is null
             visitedBudget[0]--
             val child = node.getChild(i) ?: continue
-            collectVisibleTexts(child, out, depth + 1, maxDepth, maxNodes, includeViewId, visitedBudget)
+            child.useNode {
+                collectVisibleTexts(child, out, depth + 1, maxDepth, maxNodes, includeViewId, visitedBudget)
+            }
         }
     }
 

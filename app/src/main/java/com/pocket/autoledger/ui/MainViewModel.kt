@@ -95,6 +95,65 @@ data class MonthlySummary(
     val totalAllCents: Long get() = expenseCents + incomeCents + otherCents
 }
 
+internal data class LedgerSection(
+    val label: String,
+    val subtotal: String,
+    val entries: List<TransactionEntity>
+)
+
+internal data class LedgerSections(
+    val snapshot: MonthSnapshot,
+    val pinned: List<TransactionEntity> = emptyList(),
+    val days: List<LedgerSection> = emptyList()
+)
+
+// null keeps the rows and total from the same month snapshot while the book changes.
+// An empty list represents a search with no visible results.
+internal fun resolveLedgerMatches(
+    monthBookId: String,
+    searchBookId: String,
+    matches: List<TransactionEntity>?
+): List<TransactionEntity>? = if (matches == null || monthBookId == searchBookId) matches else emptyList()
+
+private val dayLabel = java.time.format.DateTimeFormatter.ofPattern("yyyy年MM月dd日 EEEE", Locale.CHINA)
+
+// The database returns pinned rows first, then normal rows in descending time order.
+// Include pinned amounts in the same day's subtotal without displaying a row twice.
+internal fun groupLedgerEntries(
+    snapshot: MonthSnapshot,
+    matches: List<TransactionEntity>?,
+    filter: BillTypeFilter,
+    zone: ZoneId = ZoneId.systemDefault()
+): LedgerSections {
+    val type = filter.txType?.name
+    val pinned = mutableListOf<TransactionEntity>()
+    val totals = mutableMapOf<java.time.LocalDate, LongArray>()
+    val days = linkedMapOf<java.time.LocalDate, MutableList<TransactionEntity>>()
+    for (entry in matches ?: snapshot.transactions) {
+        val visible = type == null || entry.type == type
+        // Search totals include only the filtered matches, monthly totals include every type.
+        if (!visible && matches != null) continue
+        val day = java.time.Instant.ofEpochMilli(entry.timestamp).atZone(zone).toLocalDate()
+        val sums = totals.getOrPut(day) { LongArray(3) }
+        when (entry.type) {
+            TransactionType.EXPENSE.name -> sums[0] += entry.amountCents
+            TransactionType.INCOME.name -> sums[1] += entry.amountCents
+            TransactionType.TRANSFER.name -> sums[2] += entry.amountCents
+        }
+        if (!visible) continue
+        if (entry.isPinned) pinned += entry else days.getOrPut(day) { mutableListOf() }.add(entry)
+    }
+    return LedgerSections(snapshot, pinned, days.map { (day, entries) ->
+        val (expense, income, other) = totals.getValue(day)
+        val subtotal = buildList {
+            if (expense > 0) add("支 ¥" + MoneyFormat.centsToYuanString(expense))
+            if (income > 0) add("收 ¥" + MoneyFormat.centsToYuanString(income))
+            if (other > 0) add("他 ¥" + MoneyFormat.centsToYuanString(other))
+        }.joinToString(" · ")
+        LedgerSection(day.format(dayLabel), subtotal, entries)
+    })
+}
+
 data class AssistantBillDraft(
     val id: String = UUID.randomUUID().toString(),
     val amountCents: Long,
@@ -302,10 +361,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (total <= 0L) BigInteger.ZERO else
             BigInteger.valueOf(part).multiply(BigInteger.valueOf(100L))
                 .divide(BigInteger.valueOf(total))
-    // 仅观察当前月流水用于日小计，避免搜索首次键入即拉取全库流水导致主线程卡顿。
-    val ledgerDayRows: StateFlow<List<TransactionEntity>> = monthlyTransactions
+    private data class LedgerSearch(val bookId: String, val matches: List<TransactionEntity>?)
+
     @OptIn(FlowPreview::class)
-    private val baseTransactions = combine(
+    private val searchResults = combine(
         _searchQuery
             .map { it.trim() }
             .distinctUntilChanged()
@@ -313,17 +372,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         activeBookId
     ) { q, bookId -> q to bookId }
         .flatMapLatest { (q, bookId) ->
-            if (q.isEmpty()) monthlyTransactions else repository.searchTransactionsInBook(bookId, q)
+            if (q.isEmpty()) kotlinx.coroutines.flow.flowOf(LedgerSearch(bookId, null))
+            else repository.searchTransactionsInBook(bookId, q).map { LedgerSearch(bookId, it) }
         }
 
-    val displayedTransactions: StateFlow<List<TransactionEntity>> = combine(
-        baseTransactions,
-        _ledgerFilter
-    ) { list, filter ->
-        val targetType = filter.txType?.name
-        if (targetType == null) list else list.filter { it.type == targetType }
+    internal val ledgerSections = combine(monthSnapshot, searchResults, _ledgerFilter) { month, search, filter ->
+        val matches = resolveLedgerMatches(month.bookId, search.bookId, search.matches)
+        groupLedgerEntries(month, matches, filter)
     }.flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LedgerSections(monthSnapshot.value))
 
     val monthlySummary: StateFlow<MonthlySummary> = monthSnapshot.map { it.summary }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MonthlySummary())
@@ -358,7 +415,7 @@ private fun launchChecked(
     }
 
     fun refreshPermissions() {
-        viewModelScope.launch(Dispatchers.IO) {
+        launchChecked(Dispatchers.IO) {
             _permissionHealth.value = HyperOsHelper.inspectHealth(app)
             _canScheduleExactAlarms.value = ScheduledBillScheduler.canScheduleExactAlarms(app)
         }
@@ -699,7 +756,10 @@ private fun launchChecked(
                 repository.hasUnsyncedChangesForBook(bookId) ||
                     bookId in _syncingBookIds.value ||
                     autoSyncJobs[bookId]?.isActive == true
-            }.getOrDefault(false)
+            }.getOrElse { error ->
+                if (error is CancellationException) throw error
+                true // Require confirmation when it is unsafe to assume all changes were synced.
+            }
             withContext(Dispatchers.Main) { onResult(dirty) }
         }
     }
@@ -711,11 +771,11 @@ private fun launchChecked(
                 autoSyncJobs.remove(bookId)?.cancel()
                 pendingSyncBooks.remove(bookId)
                 sharedSyncManager.syncSharedBook(bookId)
+                val target = repository.getLedgerBook(bookId)
+                repository.deleteSharedBookLocally(bookId, requireSynced = true)
                 if (settingsStore.current().activeBookId == bookId) {
                     settingsStore.update { it.copy(activeBookId = LedgerBookEntity.PERSONAL_BOOK_ID) }
                 }
-                val target = repository.getLedgerBook(bookId)
-                repository.deleteSharedBookLocally(bookId)
                 postToast("已同步最新改动并退出「${target?.name ?: "共享账本"}」")
                 withContext(Dispatchers.Main) { onDone(Result.success(Unit)) }
             } catch (ce: CancellationException) {
@@ -802,9 +862,9 @@ private fun launchChecked(
     }
 
     fun syncActiveSharedBookIfStale(minIntervalMs: Long = 20_000L) {
-        viewModelScope.launch(Dispatchers.IO) {
+        launchChecked(Dispatchers.IO) {
             val book = currentActiveBook()
-            if (!book.isShared) return@launch
+            if (!book.isShared || book.bookId in _syncingBookIds.value) return@launchChecked
             val elapsed = System.currentTimeMillis() - book.lastSyncAt
             if (elapsed >= minIntervalMs) {
                 syncSharedBook(book.bookId, silent = true)
@@ -889,7 +949,7 @@ private fun launchChecked(
                     onResult(true)
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
-                                        postToast("规则热更新失败：${err.message ?: "网络异常"}")
+                    postToast("规则热更新失败：${err.message ?: "网络异常"}")
                     onResult(false)
                 }
             } finally {
@@ -910,7 +970,7 @@ private fun launchChecked(
                     onResult(true)
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
-                                        postToast("规则 JSON 格式无效：${err.message ?: "请检查语法"}")
+                    postToast("规则 JSON 格式无效：${err.message ?: "请检查语法"}")
                     onResult(false)
                 }
             } finally {
@@ -947,7 +1007,7 @@ private fun launchChecked(
                     onResult(true)
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
-                                        postToast(err.message ?: "新增规则失败")
+                    postToast(err.message ?: "新增规则失败")
                     onResult(false)
                 }
             } finally {
@@ -967,7 +1027,7 @@ private fun launchChecked(
                     onResult(true)
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
-                                        postToast("恢复默认失败：${err.message ?: "文件占用"}")
+                    postToast("恢复默认失败：${err.message ?: "文件占用"}")
                     onResult(false)
                 }
             } finally {
@@ -983,8 +1043,14 @@ private fun launchChecked(
         }
     }
 
+    private var galleryOcrJob: Job? = null
+
     fun recognizeScreenshotUri(uri: Uri) {
-        viewModelScope.launch {
+        if (galleryOcrJob?.isActive == true) {
+            postToast("正在识别上一张图片，请稍后再试")
+            return
+        }
+        galleryOcrJob = viewModelScope.launch(Dispatchers.Default) {
             postToast("正在离线 OCR 识别账单截图…")
             runCatching {
                 val lines = app.ocrEngine.recognizeUri(app, uri)
@@ -1035,7 +1101,7 @@ private fun launchChecked(
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
-                                postToast("OCR 识图失败：${err.message}")
+                postToast("OCR 识图失败：${err.message}")
             }
         }
     }
@@ -1709,7 +1775,7 @@ private fun launchChecked(
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
-                                updateActionCard(messageId, actionId) { it.copy(status = AssistantActionStatus.PENDING) }
+                updateActionCard(messageId, actionId) { it.copy(status = AssistantActionStatus.PENDING) }
                 _assistantBanner.value = "执行失败：${err.message ?: "请重试"}"
             }
         }

@@ -123,9 +123,12 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
         ledgerBookDao.updateSyncStatus(bookId, syncAt, status)
     }
 
-    suspend fun deleteSharedBookLocally(bookId: String) {
+    suspend fun deleteSharedBookLocally(bookId: String, requireSynced: Boolean = false) {
         require(bookId != LedgerBookEntity.PERSONAL_BOOK_ID) { "默认个人账本不可删除" }
         db.withTransaction {
+            if (requireSynced) {
+                check(!hasUnsyncedChangesForBook(bookId)) { "同步期间产生了新账单，请再次同步后退出" }
+            }
             transactionDao.deleteAllForBook(bookId)
             ledgerBookDao.deleteById(bookId)
         }
@@ -161,18 +164,10 @@ class LedgerRepository(private val db: AutoLedgerDatabase) {
 
     suspend fun mergeIncomingSyncRecords(
         bookId: String,
-        incoming: List<SyncTransactionRecord>
+        bestByUuid: Map<String, SyncTransactionRecord>
     ): SyncMergeStats {
         ensureInitialized()
-        if (incoming.isEmpty()) return SyncMergeStats(0, 0, 0)
-        // Deduplicate multiple peer files in-memory first using unified strict total-order LWW comparator
-        val bestByUuid = LinkedHashMap<String, SyncTransactionRecord>()
-        for (rec in incoming) {
-            val prev = bestByUuid[rec.syncUuid]
-            if (prev == null || SharedBookMergeEngine.compareSyncRecords(rec, prev) > 0) {
-                bestByUuid[rec.syncUuid] = rec
-            }
-        }
+        if (bestByUuid.isEmpty()) return SyncMergeStats(0, 0, 0)
 
         return db.withTransaction {
             // Guard against concurrent deletion of the shared book (prevents orphan rows)

@@ -75,6 +75,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -174,14 +175,14 @@ fun SettingsScreen(
     val allMustReady = settings.autoLedgerEnabled && missingMust == 0
 
     // Core permissions auto-expand only when required permissions are missing; one-shot nav signal expands scheduled card
-    var permsExpanded by remember(missingMust > 0) { mutableStateOf(missingMust > 0) }
-    var hyperOsExpanded by remember(missingMust > 0) { mutableStateOf(missingMust > 0) }
-    var scheduledExpanded by remember { mutableStateOf(false) }
-    var captureExpanded by remember { mutableStateOf(false) }
-    var aiExpanded by remember { mutableStateOf(false) }
-    var rulesExpanded by remember { mutableStateOf(false) }
-    var backupExpanded by remember { mutableStateOf(false) }
-    var advancedExpanded by remember { mutableStateOf(false) }
+    var permsExpanded by rememberSaveable(missingMust > 0) { mutableStateOf(missingMust > 0) }
+    var hyperOsExpanded by rememberSaveable(missingMust > 0) { mutableStateOf(missingMust > 0) }
+    var scheduledExpanded by rememberSaveable { mutableStateOf(false) }
+    var captureExpanded by rememberSaveable { mutableStateOf(false) }
+    var aiExpanded by rememberSaveable { mutableStateOf(false) }
+    var rulesExpanded by rememberSaveable { mutableStateOf(false) }
+    var backupExpanded by rememberSaveable { mutableStateOf(false) }
+    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
 
     var showScheduledEditor by remember { mutableStateOf(false) }
     var editingScheduledBill by remember { mutableStateOf<ScheduledBillEntity?>(null) }

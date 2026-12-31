@@ -67,7 +67,20 @@ data class CaptureRulePack(
     val genericMerchantNames: Set<String> = emptySet(),
     val notificationRules: List<DynamicNotificationRule> = emptyList(),
     val screenRules: List<DynamicScreenRule> = emptyList()
-)
+) {
+    // Rebuild the package index only when a new rule pack is published.
+    internal val screenPackages = buildSet {
+        addAll(extraEcommercePackages.keys)
+        screenRules.filter { it.enabled }.forEach { addAll(it.packageNames) }
+    }
+    internal val notificationPackages = buildSet {
+        addAll(extraSmsPackages)
+        addAll(extraBankPackages)
+        notificationRules.filter { it.enabled }.forEach { rule ->
+            addAll(rule.packagePatterns.filter { '.' in it })
+        }
+    }
+}
 
 data class RuleEngineStatus(
     val version: Int = 1,
@@ -94,7 +107,14 @@ data class RuleEngineStatus(
 object DynamicRuleEngine {
 
     const val DEFAULT_RULE_FEED_URL =
+        "https://raw.githubusercontent.com/suakitsu/harvestbill/main/app/src/main/assets/default_capture_rules.json"
+    private const val OLD_RULE_FEED_URL =
         "https://raw.githubusercontent.com/suakitsu/harvestbill/main/auto-ledger/app/src/main/assets/default_capture_rules.json"
+
+    internal fun resolveRuleFeedUrl(saved: String?): String {
+        val url = saved.orEmpty().trim()
+        return if (url.isEmpty() || url == OLD_RULE_FEED_URL) DEFAULT_RULE_FEED_URL else url
+    }
 
     private const val ASSET_FILE = "default_capture_rules.json"
     private const val REMOTE_FILE = "remote_capture_rules.json"
@@ -134,20 +154,8 @@ object DynamicRuleEngine {
     fun currentPack(): CaptureRulePack = activePack
 
     fun extraEcommercePackages(): Map<String, PaymentChannel> = activePack.extraEcommercePackages
-    fun allScreenRulePackages(): Set<String> = buildSet {
-        addAll(activePack.extraEcommercePackages.keys)
-        activePack.screenRules.filter { it.enabled }.forEach { addAll(it.packageNames) }
-    }
-    fun allNotificationRulePackages(): Set<String> {
-        val pack = activePack
-        return buildSet {
-            addAll(pack.extraSmsPackages)
-            addAll(pack.extraBankPackages)
-            pack.notificationRules.filter { it.enabled }.forEach { rule ->
-                addAll(rule.packagePatterns.filter { '.' in it })
-            }
-        }
-    }
+    fun allScreenRulePackages(): Set<String> = activePack.screenPackages
+    fun allNotificationRulePackages(): Set<String> = activePack.notificationPackages
     fun extraSmsPackages(): Set<String> = activePack.extraSmsPackages
     fun extraBankPackages(): Set<String> = activePack.extraBankPackages
     fun extraScreenAllowClasses(): List<String> = activePack.extraScreenAllowClasses
@@ -188,7 +196,7 @@ object DynamicRuleEngine {
 
     suspend fun hotUpdateFromUrl(context: Context, url: String): Result<RuleEngineStatus> =
         withContext(Dispatchers.IO) {
-            val trimmed = url.trim().ifBlank { DEFAULT_RULE_FEED_URL }
+            val trimmed = resolveRuleFeedUrl(url)
             if (!trimmed.startsWith("https://", ignoreCase = true)) {
                 return@withContext Result.failure(IllegalArgumentException("规则热更新地址必须使用 HTTPS 协议"))
             }

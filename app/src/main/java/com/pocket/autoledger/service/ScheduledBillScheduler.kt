@@ -26,7 +26,6 @@ object ScheduledBillScheduler {
     const val ACTION_RUN_DUE_BILLS = "com.pocket.autoledger.ACTION_RUN_SCHEDULED_BILLS"
     private const val MAIN_ALARM_REQUEST_CODE = 4201
     private const val BACKUP_ALARM_REQUEST_CODE = 4202
-    private const val RECOVERY_DELAY_MS = 10 * 60_000L
     private const val BACKUP_OFFSET_MS = 5 * 60_000L
     private const val CONTINUATION_DELAY_MS = 8_000L
     private val runMutex = Mutex()
@@ -63,7 +62,7 @@ object ScheduledBillScheduler {
      * DB-independent fallback wakeup registered when execution or rescheduling fails,
      * ensuring a single transient error never permanently breaks the alarm chain.
      */
-    private fun scheduleRecoveryAlarm(context: Context, delayMs: Long = RECOVERY_DELAY_MS) {
+    private fun scheduleRecoveryAlarm(context: Context, delayMs: Long = ScheduledBillPlanner.RECOVERY_DELAY_MS) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val backupPi = buildAlarmPendingIntent(context, BACKUP_ALARM_REQUEST_CODE)
         val triggerAt = System.currentTimeMillis() + delayMs
@@ -115,7 +114,7 @@ object ScheduledBillScheduler {
                 // Continue remaining catch-up batch shortly without risking BroadcastReceiver ANR
                 scheduleRecoveryAlarm(app, CONTINUATION_DELAY_MS)
             } else {
-                rescheduleNextAlarmLocked(app, ZonedDateTime.now(), hasFailures = report.failedTaskIds.isNotEmpty())
+                rescheduleNextAlarmLocked(app, ZonedDateTime.now(), report.failedTaskIds.toSet())
             }
             report.executed.size
         } catch (ce: CancellationException) {
@@ -130,7 +129,7 @@ object ScheduledBillScheduler {
     suspend fun rescheduleOnly(context: Context) = runMutex.withLock {
         val app = context.applicationContext as? AutoLedgerApp ?: return
         try {
-            rescheduleNextAlarmLocked(app, ZonedDateTime.now(), hasFailures = false)
+            rescheduleNextAlarmLocked(app, ZonedDateTime.now())
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -143,13 +142,13 @@ object ScheduledBillScheduler {
     private suspend fun rescheduleNextAlarmLocked(
         app: AutoLedgerApp,
         now: ZonedDateTime,
-        hasFailures: Boolean
+        failedTaskIds: Set<Long> = emptySet()
     ) {
         val alarmManager = app.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val enabledTasks = app.repository.getEnabledScheduledBills()
         val mainPi = buildAlarmPendingIntent(app, MAIN_ALARM_REQUEST_CODE)
         val backupPi = buildAlarmPendingIntent(app, BACKUP_ALARM_REQUEST_CODE)
-        val nextTriggerMs = ScheduledBillPlanner.earliestNextAlarmMillis(enabledTasks, now)
+        val nextTriggerMs = ScheduledBillPlanner.earliestNextAlarmMillis(enabledTasks, now, failedTaskIds)
         if (nextTriggerMs == null) {
             runCatching { alarmManager.cancel(mainPi) }
             runCatching { alarmManager.cancel(backupPi) }
@@ -169,11 +168,7 @@ object ScheduledBillScheduler {
 
         if (scheduledMain) {
             // Register a non-exact backup alarm that survives Android 12+ exact-alarm revocation
-            val backupAt = if (hasFailures) {
-                minOf(nextTriggerMs + BACKUP_OFFSET_MS, System.currentTimeMillis() + RECOVERY_DELAY_MS)
-            } else {
-                nextTriggerMs + BACKUP_OFFSET_MS
-            }
+            val backupAt = nextTriggerMs + BACKUP_OFFSET_MS
             runCatching {
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, backupAt, backupPi)
             }.onFailure { err ->
@@ -182,12 +177,7 @@ object ScheduledBillScheduler {
         } else {
             // Exact alarm unavailable or failed -> use non-exact alarm as primary and clear redundant backup
             runCatching { alarmManager.cancel(backupPi) }
-            val triggerAt = if (hasFailures) {
-                minOf(nextTriggerMs, System.currentTimeMillis() + RECOVERY_DELAY_MS)
-            } else {
-                nextTriggerMs
-            }
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, mainPi)
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, nextTriggerMs, mainPi)
         }
     }
 }

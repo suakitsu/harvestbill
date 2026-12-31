@@ -229,7 +229,9 @@ class SharedLedgerSyncManager(
             var peerFilesRead = 0
             var peerFilesFailed = 0
             var ownRemoteFailed = false
-            val incomingRecords = mutableListOf<SyncTransactionRecord>()
+            // Shards usually contain the same history. Retain only one winner per
+            // UUID as each file arrives, before downloading the next snapshot.
+            val incomingRecords = LinkedHashMap<String, SyncTransactionRecord>()
             for (fileName in remoteFiles) {
                 val envelope = transport.downloadFile(config, book.bookId, fileName) ?: continue
                 val parsed = runCatching {
@@ -237,7 +239,7 @@ class SharedLedgerSyncManager(
                     SharedBookMergeEngine.parseSnapshot(decrypted, book.bookId)
                 }
                 parsed.onSuccess { snapshot ->
-                    incomingRecords += snapshot.records
+                    SharedBookMergeEngine.mergeShard(incomingRecords, snapshot.records)
                     if (fileName != myFileName) peerFilesRead++
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
@@ -261,9 +263,9 @@ class SharedLedgerSyncManager(
 
             // 3. Export merged local snapshot for this device and upload encrypted envelope.
             //    If the remote directory was removed externally (404/409), recreate it once and retry PUT.
+            val nowMs = System.currentTimeMillis()
             val allLocal = repository.getAllTransactionsForBookIncludingDeleted(book.bookId)
             val syncRecords = allLocal.mapNotNull { SharedBookMergeEngine.toSyncRecord(it) }
-            val nowMs = System.currentTimeMillis()
             val snapshotJson = SharedBookMergeEngine.serializeSnapshot(
                 bookId = book.bookId,
                 deviceId = deviceId,

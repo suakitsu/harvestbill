@@ -21,7 +21,7 @@ class KeepAliveForegroundService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    private fun promoteToForeground() {
         val notification = NotificationHelper.buildKeepAliveNotification(
             context = this,
             accessibilityAlive = AutoLedgerAccessibilityService.isRunning
@@ -34,6 +34,18 @@ class KeepAliveForegroundService : Service() {
             )
         } else {
             startForeground(NotificationHelper.KEEP_ALIVE_NOTIF_ID, notification)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            promoteToForeground()
+        } catch (e: RuntimeException) {
+            // The OS can revoke background start eligibility between startForegroundService
+            // and startForeground. Stop this start instead of crashing or retrying forever.
+            android.util.Log.w("KeepAlive", "无法启动前台守护：${e.javaClass.simpleName}")
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
 
         if (intent?.action == ACTION_RECOGNIZE_CURRENT_SCREEN) {
@@ -67,7 +79,14 @@ class KeepAliveForegroundService : Service() {
         fun refreshIfNeeded(context: Context) {
             val app = context.applicationContext as? AutoLedgerApp ?: return
             CoroutineScope(Dispatchers.IO).launch {
-                val settings = app.settingsStore.current()
+                val settings = try {
+                    app.settingsStore.current()
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    android.util.Log.w("KeepAlive", "读取守护设置失败：${e.javaClass.simpleName}")
+                    return@launch
+                }
                 if (settings.keepAliveNotification && settings.autoLedgerEnabled) {
                     syncState(context, true)
                 }

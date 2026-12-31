@@ -12,6 +12,7 @@ import java.util.Locale
 
 object ScheduledBillPlanner {
 
+    const val RECOVERY_DELAY_MS = 10 * 60_000L
     const val DEFAULT_MAX_CATCH_UP_OCCURRENCES = 31
     const val WEEKDAYS_WORKDAYS_MASK = 0b0011111 // Mon..Fri (1..5)
     const val WEEKDAYS_WEEKEND_MASK = 0b1100000  // Sat..Sun (6..7)
@@ -369,10 +370,19 @@ object ScheduledBillPlanner {
         return triggerDateTime(date, task.hour, task.minute, now.zone).toInstant().toEpochMilli()
     }
 
-    fun earliestNextAlarmMillis(tasks: List<ScheduledBillEntity>, now: ZonedDateTime): Long? {
-        val minTrigger = tasks.mapNotNull { nextTriggerMillis(it, now) }.minOrNull() ?: return null
-        val minFloor = now.toInstant().toEpochMilli() + 5_000L
-        return maxOf(minTrigger, minFloor)
+    fun earliestNextAlarmMillis(
+        tasks: List<ScheduledBillEntity>,
+        now: ZonedDateTime,
+        failedTaskIds: Set<Long> = emptySet()
+    ): Long? {
+        val nowMs = now.toInstant().toEpochMilli()
+        // A rolled-back task keeps its overdue cursor. Back off just that task so
+        // it cannot trigger another wakeup every five seconds or delay other bills.
+        return tasks.asSequence().mapNotNull { task ->
+            val trigger = nextTriggerMillis(task, now) ?: return@mapNotNull null
+            val delay = if (task.id in failedTaskIds) RECOVERY_DELAY_MS else 5_000L
+            maxOf(trigger, nowMs + delay)
+        }.minOrNull()
     }
 
     fun formatCycleBadge(

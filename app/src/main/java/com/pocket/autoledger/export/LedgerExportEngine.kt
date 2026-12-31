@@ -542,7 +542,7 @@ object LedgerExportEngine {
         doc.finishPage(page)
         openPage = null
 
-            FileOutputStream(outFile).use { fos -> doc.writeTo(fos) }
+        FileOutputStream(outFile).use { fos -> doc.writeTo(fos) }
         } finally {
             try {
                 openPage?.let { doc.finishPage(it) }

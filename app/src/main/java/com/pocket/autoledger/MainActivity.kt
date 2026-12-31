@@ -64,10 +64,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,13 +78,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import com.pocket.autoledger.data.db.AiAssistantMode
 import com.pocket.autoledger.data.db.TransactionEntity
@@ -108,7 +106,6 @@ import com.pocket.autoledger.ui.theme.GlassCanvasBg
 import com.pocket.autoledger.ui.theme.GlassPrimary
 import com.pocket.autoledger.ui.theme.GlassPrimarySoft
 import com.pocket.autoledger.ui.theme.InkSecondary
-import kotlin.math.abs
 
 private val SilkyOutEasing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
 
@@ -171,7 +168,7 @@ private fun AutoLedgerRoot(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val safeSelectedTab = selectedTab.coerceIn(0, 2)
     if (safeSelectedTab != selectedTab) selectedTab = safeSelectedTab
-    val visitedTabs = remember { mutableStateListOf(*listOf(0, safeSelectedTab).distinct().toTypedArray()) }
+    val tabStateHolder = rememberSaveableStateHolder()
     var showQuickAdd by rememberSaveable { mutableStateOf(false) }
     var showQuickScheduledEditor by rememberSaveable { mutableStateOf(false) }
     var showBookManager by rememberSaveable { mutableStateOf(false) }
@@ -195,7 +192,6 @@ private fun AutoLedgerRoot(
     val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
     val missingMustCount = countMissingRequiredAutoPermissions(settings, health)
     val farmState by farmViewModel.uiState.collectAsState()
-    val density = LocalDensity.current
 
     fun openVoiceAi(initialMode: AiAssistantMode? = null) {
         editingAssistantDraft = null
@@ -217,17 +213,9 @@ private fun AutoLedgerRoot(
     )
     fun switchTab(target: Int) {
         if (target == selectedTab) return
-        if (target !in visitedTabs) visitedTabs.add(target)
         selectedTab = target
         if (target == 2) viewModel.refreshPermissions()
     }
-
-    // Continuous non-bouncing position (0f..3f): zero 1-frame snapTo jump, silky decelerated cross-glide!
-    val animatedTabPos by animateFloatAsState(
-        targetValue = selectedTab.toFloat(),
-        animationSpec = tween(durationMillis = 250, easing = SilkyOutEasing),
-        label = "silkyTabPos"
-    )
 
     LaunchedEffect(toastMsg) {
         val msg = toastMsg
@@ -242,7 +230,7 @@ private fun AutoLedgerRoot(
             .fillMaxSize()
             .background(GlassCanvasBg)
     ) {
-        // Keep-alive Tab Host: centered with max-width on foldables & tablets, full-width on phones
+        // Keep each tab's saved state without rendering inactive pages.
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -258,37 +246,10 @@ private fun AutoLedgerRoot(
                     .widthIn(max = 760.dp)
                     .fillMaxSize()
             ) {
-                // Solid opaque backdrop between inactive tabs (z=0) and transitioning/active tabs blocks background touches
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .zIndex(0.5f)
-                        .background(GlassCanvasBg)
-                        .pointerInput(Unit) {}
-                )
-
-                val glideDistancePx = with(density) { 26.dp.toPx() }
-
-                visitedTabs.forEach { tab ->
-                    val isActive = tab == selectedTab
-                    val delta = tab - animatedTabPos
-                    val visibility = (1f - abs(delta)).coerceIn(0f, 1f)
-                    val layerZ = when {
-                        isActive -> 2f
-                        visibility > 0.01f -> 1f
-                        else -> 0f
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .zIndex(layerZ)
-                            .graphicsLayer {
-                                alpha = visibility
-                                translationX = delta.coerceIn(-1f, 1f) * glideDistancePx
-                            }
-                    ) {
-                        when (tab) {
-                            0 -> LedgerScreen(
+                tabStateHolder.SaveableStateProvider(safeSelectedTab) {
+                    when (safeSelectedTab) {
+                        0 -> {
+                            LedgerScreen(
                                 viewModel = viewModel,
                                 farmState = farmState,
                                 farmEnabled = settings.farmEnabled,
@@ -302,11 +263,15 @@ private fun AutoLedgerRoot(
                                 onOpenBookManager = { showBookManager = true },
                                 showHeaderAiShortcut = false
                             )
-                            1 -> StatsScreen(
+                        }
+                        1 -> {
+                            StatsScreen(
                                 viewModel = viewModel,
                                 onOpenBookManager = { showBookManager = true }
                             )
-                            2 -> SettingsScreen(
+                        }
+                        2 -> {
+                            SettingsScreen(
                                 viewModel = viewModel,
                                 autoExpandScheduledSignal = expandScheduledSignal,
                                 onScheduledNavigationConsumed = { expandScheduledSignal = 0 },

@@ -19,7 +19,9 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.pocket.autoledger.classifier.AiCategoryClient
 import com.pocket.autoledger.data.model.RecordMode
 import com.pocket.autoledger.parser.DynamicRuleEngine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.security.KeyStore
@@ -196,8 +198,7 @@ class SettingsStore(private val context: Context) {
             debugDumpOverlayEnabled = prefs[Keys.DEBUG_DUMP_OVERLAY] ?: false,
             aiEnabled = prefs[Keys.AI_ENABLED] ?: false,
             aiFallbackBillParseEnabled = prefs[Keys.AI_FALLBACK_BILL_PARSE] ?: true,
-            customRuleFeedUrl = prefs[Keys.CUSTOM_RULE_FEED_URL]?.takeIf { it.isNotBlank() }
-                ?: DynamicRuleEngine.DEFAULT_RULE_FEED_URL,
+            customRuleFeedUrl = DynamicRuleEngine.resolveRuleFeedUrl(prefs[Keys.CUSTOM_RULE_FEED_URL]),
             aiUseCustomProvider = useCustom,
             aiBaseUrl = prefs[Keys.AI_BASE_URL] ?: AiCategoryClient.DEFAULT_BASE_URL,
             aiApiKey = apiKey,
@@ -215,7 +216,8 @@ class SettingsStore(private val context: Context) {
         )
     }
 
-    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map(::decode)
+    // Decoding a configured API key may make blocking calls to Android Keystore.
+    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map(::decode).flowOn(Dispatchers.IO)
 
     suspend fun current(): AppSettings = settingsFlow.first()
 

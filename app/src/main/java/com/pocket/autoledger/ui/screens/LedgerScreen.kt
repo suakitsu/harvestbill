@@ -70,6 +70,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -171,22 +172,16 @@ fun LedgerScreen(
     onOpenBookManager: () -> Unit = {},
     showHeaderAiShortcut: Boolean = false
 ) {
-    val snap by viewModel.monthSnapshot.collectAsStateWithLifecycle()
-    val (selectedMonth, monthlyTransactions, summary) = snap
+    val sections by viewModel.ledgerSections.collectAsStateWithLifecycle()
+    val (selectedMonth, monthlyTransactions, summary) = sections.snapshot
     val activeBook by viewModel.activeBook.collectAsStateWithLifecycle()
     val isSyncingBook by viewModel.isSyncingBook.collectAsStateWithLifecycle()
-    val searchRows by viewModel.displayedTransactions.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val ledgerFilter by viewModel.ledgerFilter.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val health by viewModel.permissionHealth.collectAsStateWithLifecycle()
-val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledgerFilter) {
-    if (searchQuery.isNotBlank()) searchRows else monthlyTransactions.filter {
-        ledgerFilter.txType == null || it.type == ledgerFilter.txType?.name
-    }
-}
-    var showSearch by remember { mutableStateOf(false) }
+    var showSearch by rememberSaveable { mutableStateOf(searchQuery.isNotBlank()) }
     var editingTx by remember { mutableStateOf<TransactionEntity?>(null) }
     var openedSwipeTxId by remember { mutableStateOf<Long?>(null) }
     var longPressMenuTxId by remember { mutableStateOf<Long?>(null) }
@@ -198,37 +193,9 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
     }
 
     val categoryMap = remember(categories) { categories.associateBy { it.id } }
-    val dayFmt = remember { SimpleDateFormat("yyyy年MM月dd日 EEEE", Locale.CHINA) }
     val pinnedFmt = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA) }
-    val subtotalSource = if (searchQuery.isBlank()) monthlyTransactions else searchRows
-    val daySubtotalTextByLabel = remember(subtotalSource) {
-        val byDay = subtotalSource.groupBy { dayFmt.format(Date(it.timestamp)) }
-        byDay.mapValues { (_, rows) ->
-            var exp = 0L
-            var inc = 0L
-            var oth = 0L
-            for (r in rows) {
-                when (r.type) {
-                    TransactionType.EXPENSE.name -> exp += r.amountCents
-                    TransactionType.INCOME.name -> inc += r.amountCents
-                    TransactionType.TRANSFER.name -> oth += r.amountCents
-                }
-            }
-            buildList {
-                if (exp > 0) add("支 ¥${MoneyFormat.centsToYuanString(exp)}")
-                if (inc > 0) add("收 ¥${MoneyFormat.centsToYuanString(inc)}")
-                if (oth > 0) add("他 ¥${MoneyFormat.centsToYuanString(oth)}")
-            }.joinToString(" · ")
-        }
-    }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
-
-    val pinnedItems = remember(transactions) {
-        transactions.filter { it.isPinned }
-    }
-    val grouped = remember(transactions) {
-        transactions.filterNot { it.isPinned }.groupBy { dayFmt.format(Date(it.timestamp)) }
-    }
+    val pinnedItems = sections.pinned
 
     val elapsedDays = remember(selectedMonth) {
         val nowYm = YearMonth.now()
@@ -543,7 +510,7 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
             )
         }
 
-        if (transactions.isEmpty()) {
+        if (pinnedItems.isEmpty() && sections.days.isEmpty()) {
             item(key = "empty_ledger_${ledgerFilter.name}") {
                 Card(
                     shape = RoundedCornerShape(24.dp),
@@ -573,7 +540,7 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                         )
                         Spacer(Modifier.height(5.dp))
                         Text(
-                            text = "点击底部中央「+」快速记一笔，或前往「自动」页开启微信/支付宝/京东/美团自动记账",
+                            text = "点击底部中央「+」快速记一笔，或前往「设置」页开启微信/支付宝/京东/美团自动记账",
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center,
                             color = InkSecondary,
@@ -644,8 +611,7 @@ val transactions = remember(searchRows, monthlyTransactions, searchQuery, ledger
                 }
             }
 
-            grouped.forEach { (dayLabel, dayItems) ->
-                val daySubtotalText = daySubtotalTextByLabel[dayLabel].orEmpty()
+            sections.days.forEach { (dayLabel, daySubtotalText, dayItems) ->
 
                 item(key = "header_$dayLabel", contentType = "day_header") {
                     Row(

@@ -51,6 +51,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -138,8 +139,14 @@ val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
     )
 
     // Smooth GPU sweep/growth reveal whenever user switches filter or month
-    val chartReveal = remember { Animatable(0f) }
-    LaunchedEffect(statsFilter, selectedMonth, grandTotal) {
+    var revealed by rememberSaveable(statsFilter, selectedMonth, activeBook.bookId, grandTotal) {
+        mutableStateOf(false)
+    }
+    val chartReveal = remember { Animatable(if (revealed) 1f else 0.08f) }
+    LaunchedEffect(statsFilter, selectedMonth, activeBook.bookId, grandTotal) {
+        if (revealed) return@LaunchedEffect
+        revealed = true
+        if (grandTotal <= 0L) return@LaunchedEffect
         chartReveal.snapTo(0.08f)
         chartReveal.animateTo(
             targetValue = 1f,
@@ -399,7 +406,7 @@ val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
                                 categoryMap = categoryMap,
                                 grandTotal = grandTotal,
                                 highlightedCategoryId = highlightedCategoryId,
-                                sweepProgress = chartReveal.value,
+                                sweepProgress = { chartReveal.value },
                                 modifier = Modifier.fillMaxSize()
                             )
                             AnimatedContent(
@@ -446,7 +453,7 @@ val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
                     DailyBarChart(
                         dailyCents = dailyTotals,
                         barColor = accentColor,
-                        growthProgress = chartReveal.value,
+                        growthProgress = { chartReveal.value },
                         modifier = Modifier.fillMaxWidth().height(128.dp)
                     )
                     Spacer(Modifier.height(6.dp))
@@ -480,7 +487,7 @@ val grandTotal = remember(totals) { totals.sumOf { it.totalCents } }
                     animationSpec = tween(durationMillis = 340, easing = FastOutSlowInEasing),
                     label = "rank_bar_ratio"
                 )
-                val pct = String.format("%.1f%%", ratio * 100f)
+                val pct = String.format(java.util.Locale.CHINA, "%.1f%%", ratio * 100f)
                 val isSelected = highlightedCategoryId == (item.type to item.categoryId)
                 val cardBg by animateColorAsState(
                     targetValue = if (isSelected) GlassPrimarySoft else GlassCardBg,
@@ -607,7 +614,7 @@ private fun DonutChart(
     categoryMap: Map<Long, CategoryEntity>,
     grandTotal: Long,
     highlightedCategoryId: Pair<String, Long>?,
-    sweepProgress: Float = 1f,
+    sweepProgress: () -> Float,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier.padding(12.dp)) {
@@ -618,7 +625,7 @@ private fun DonutChart(
 
         var startAngle = -90f
         totals.forEach { item ->
-            val sweep = (item.totalCents.toFloat() / grandTotal.toFloat()) * 360f * sweepProgress
+            val sweep = (item.totalCents.toFloat() / grandTotal.toFloat()) * 360f * sweepProgress()
             val baseColor = Color(categoryMap[item.categoryId]?.colorHex ?: 0xFF2563EB)
             val isHighlighted = highlightedCategoryId == null || highlightedCategoryId == (item.type to item.categoryId)
             drawArc(
@@ -642,7 +649,7 @@ private fun DonutChart(
 private fun DailyBarChart(
     dailyCents: List<Long>,
     barColor: Color,
-    growthProgress: Float = 1f,
+    growthProgress: () -> Float,
     modifier: Modifier = Modifier
 ) {
     val maxVal = (dailyCents.maxOrNull() ?: 0L).coerceAtLeast(100L)
@@ -651,7 +658,7 @@ private fun DailyBarChart(
         val slotWidth = size.width / count
         val barWidth = (slotWidth * 0.62f).coerceAtLeast(2.dp.toPx())
         dailyCents.forEachIndexed { index, cents ->
-            val ratio = (cents.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f) * growthProgress
+            val ratio = (cents.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f) * growthProgress()
             val barHeight = (size.height * ratio).coerceAtLeast(if (cents > 0) 5.dp.toPx() else 2.dp.toPx())
             val x = index * slotWidth + (slotWidth - barWidth) / 2f
             val y = size.height - barHeight

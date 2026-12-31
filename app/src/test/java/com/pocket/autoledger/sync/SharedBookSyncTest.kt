@@ -21,6 +21,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SharedBookSyncTest {
+    @Test
+    fun mergeShardsKeepsOnlyLatestRecordAcrossDuplicateDeviceHistories() {
+        val original = SyncTransactionRecord(
+            "a", 100L, "EXPENSE", "餐饮", "早餐", "WECHAT", "", "", 10L,
+            "MANUAL", false, "Alice", "dev_a", 10L, 0L
+        )
+        val edited = original.copy(updatedAt = 11L, amountCents = 200L)
+        val deleted = original.copy(updatedAt = 11L, deletedAt = 11L)
+        val other = original.copy(syncUuid = "b")
+        val winners = linkedMapOf<String, SyncTransactionRecord>()
+        repeat(50) {
+            SharedBookMergeEngine.mergeShard(winners, listOf(original, other, edited, deleted))
+        }
+        assertEquals(mapOf("a" to deleted, "b" to other), winners)
+    }
+
 
     @Test
     fun crypto_roundTrip_andTamperDetection() {

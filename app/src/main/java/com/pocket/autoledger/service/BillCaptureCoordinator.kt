@@ -214,8 +214,8 @@ class BillCaptureCoordinator(
             sourcePackage == WeChatScreenParser.PACKAGE_NAME -> settings.listenWechat
             sourcePackage == AlipayScreenParser.PACKAGE_NAME -> settings.listenAlipay
             QQScreenParser.isSupportedPackage(sourcePackage) -> settings.listenWechat || settings.listenEcommerce
-            EcommerceScreenParser.isSupportedPackage(sourcePackage) &&
-                (source == CaptureSource.ACCESSIBILITY || source == CaptureSource.OCR) -> settings.listenEcommerce
+            (source == CaptureSource.ACCESSIBILITY || source == CaptureSource.OCR) &&
+                EcommerceScreenParser.isSupportedPackage(sourcePackage) -> settings.listenEcommerce
             else -> true
         }
     }

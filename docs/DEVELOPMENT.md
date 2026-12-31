@@ -1,6 +1,6 @@
 # HarvestBill 开发者文档与二次拓展指南
 
-本文档面向希望阅读 **HarvestBill（v2.4.0，MIT License）** 源码、二次开发、编写外置捕获规则、适配新支付渠道或拓展 Android / iOS 双端同步功能的开发者。
+本文档面向希望阅读 **HarvestBill（v2.4.1，MIT License）** 源码、二次开发、编写外置捕获规则、适配新支付渠道或拓展 Android / iOS 双端同步功能的开发者。
 
 ---
 
@@ -16,7 +16,7 @@
 | 定时调度 | `AlarmManager`（精确主闹钟 + 非精确备份闹钟）+ `BroadcastReceiver` 多事件恢复 |
 | 网络与同步 | OkHttp (`4.12.0`，仅用户主动开启 AI、规则热更新或多人共享 WebDAV 同步时按需调用) |
 | 依赖注入 | 轻量手动容器，统一在 `AutoLedgerApp` 初始化 |
-| 构建与测试 | Gradle 8.11.1 (JDK 17+) / JUnit 4 + `kotlinx-coroutines-test`（76 项单元测试） |
+| 构建与测试 | Gradle 8.11.1 (JDK 17+) / JUnit 4 + `kotlinx-coroutines-test`（85 项单元测试） |
 
 ---
 
@@ -170,7 +170,7 @@ flowchart TD
 ## 6. 本地开发、测试与真机调试
 
 ```bash
-# 运行全部 76 项 Android 单元测试（解析防重 47 + 定时周期 12 + 农场 9 + 共享同步 8）
+# 运行全部 85 项 Android 单元测试（解析与规则 48 + 定时周期 13 + 农场 9 + 共享同步 9 + 界面分组 6）
 ./gradlew :app:testDebugUnitTest
 
 # 编译 Debug / Release APK

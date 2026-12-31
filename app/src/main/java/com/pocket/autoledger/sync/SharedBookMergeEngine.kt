@@ -191,7 +191,20 @@ object SharedBookMergeEngine {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
+    internal fun mergeShard(
+        bestByUuid: MutableMap<String, SyncTransactionRecord>,
+        records: List<SyncTransactionRecord>
+    ) {
+        for (record in records) {
+            val previous = bestByUuid[record.syncUuid]
+            if (previous == null || compareSyncRecords(record, previous) > 0) {
+                bestByUuid[record.syncUuid] = record
+            }
+        }
+    }
+
     fun compareSyncRecords(a: SyncTransactionRecord, b: SyncTransactionRecord): Int {
+        if (a == b) return 0
         val verA = maxOf(a.updatedAt, a.deletedAt)
         val verB = maxOf(b.updatedAt, b.deletedAt)
         if (verA != verB) return verA.compareTo(verB)

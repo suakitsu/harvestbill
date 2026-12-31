@@ -12,7 +12,7 @@ Android 免 Root 无障碍与通知双引擎 · iOS 原生 SwiftUI 伴侣版 · 
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
 [![Local First](https://img.shields.io/badge/Privacy-100%25%20本地优先%20%7C%20零自建服务器-0F766E)](#隐私与安全承诺)
 
-[下载最新 Android APK](https://github.com/suakitsu/harvestbill/releases/latest/download/harvestbill.apk) · [下载最新 iOS 无签 IPA](https://github.com/suakitsu/harvestbill/releases/download/v2.4.0/HarvestBill-unsigned.ipa) · [全部版本 (Releases)](https://github.com/suakitsu/harvestbill/releases) · [iOS 安装指南](ios/README.md) · [开发者文档](docs/DEVELOPMENT.md)
+[下载最新 Android APK](https://github.com/suakitsu/harvestbill/releases/latest/download/harvestbill.apk) · [下载最新 iOS 无签 IPA](https://github.com/suakitsu/harvestbill/releases/latest/download/HarvestBill-unsigned.ipa) · [全部版本 (Releases)](https://github.com/suakitsu/harvestbill/releases) · [iOS 安装指南](ios/README.md) · [开发者文档](docs/DEVELOPMENT.md)
 
 </div>
 
@@ -25,7 +25,7 @@ Android 免 Root 无障碍与通知双引擎 · iOS 原生 SwiftUI 伴侣版 · 
 | 维度 | 当前状态 | 说明 |
 | :--- | :--- | :--- |
 | **开源协议** | **MIT License** | 见根目录 [LICENSE](LICENSE)，可自由学习、二次开发与自建部署 |
-| **最新发布版本** | **`v2.4.0`** | 同时提供 [harvestbill.apk](https://github.com/suakitsu/harvestbill/releases/download/v2.4.0/harvestbill.apk) 与 [HarvestBill-unsigned.ipa](https://github.com/suakitsu/harvestbill/releases/download/v2.4.0/HarvestBill-unsigned.ipa) |
+| **最新发布版本** | **`v2.4.1`** | 同时提供 [harvestbill.apk](https://github.com/suakitsu/harvestbill/releases/latest/download/harvestbill.apk) 与 [HarvestBill-unsigned.ipa](https://github.com/suakitsu/harvestbill/releases/latest/download/HarvestBill-unsigned.ipa) |
 | **Android 平台** | **已正式发布** | `minSdk 26` / `targetSdk 35`（Android 8.0–15），免 Root，含完整自动记账与农场模块 |
 | **iOS 平台** | **已发布无签测试包** | 最低 **iOS 17.0**，原生 SwiftUI + SwiftData + Vision；无签 `.ipa` 可通过 SideStore / AltStore / Sideloadly / Feather 自签安装 |
 | **服务端 / 后端组件** | **无（零自建服务器）** | 100% 本地 SQLite / SwiftData 持久化；多人同步直接走用户自绑定的 HTTPS WebDAV（默认引导坚果云免费版） |
@@ -148,7 +148,7 @@ Android 免 Root 无障碍与通知双引擎 · iOS 原生 SwiftUI 伴侣版 · 
 > **小米 HyperOS / MIUI 用户提示**：应用内置「小米 HyperOS 专属解锁与防掉线 4 步向导」，支持一键跳转解锁 Android 13+ 受限制的设置、开启「后台弹出界面」、设置「自启动」与省电策略「无限制」。
 
 ### iOS 无签包安装（无需 99 美元苹果开发者账号）
-1. 前往 [v2.4.0 Release](https://github.com/suakitsu/harvestbill/releases/tag/v2.4.0) 下载 `HarvestBill-unsigned.ipa`（要求 **iOS 17.0+**，SHA-256 见 Release 说明）。
+1. 前往 [Releases 页面](https://github.com/suakitsu/harvestbill/releases/latest) 下载 `HarvestBill-unsigned.ipa`（要求 **iOS 17.0+**，SHA-256 见 Release 说明）。
 2. 该包为无签 `.ipa`，不能在浏览器直接点击安装，请使用 **SideStore**（推荐，免费 Apple ID 首次配对后可手机端 7 天自续签）、**AltStore**、**Sideloadly** 或 **Feather** 等工具自签安装。
 3. 详细说明与快捷指令配置请见 [ios/README.md](ios/README.md)。
 
@@ -192,7 +192,7 @@ Android 免 Root 无障碍与通知双引擎 · iOS 原生 SwiftUI 伴侣版 · 
 # 1. 在项目根目录创建 local.properties 并配置本地 Android SDK 路径
 # sdk.dir=/path/to/your/android-sdk
 
-# 2. 运行全部单元测试（76 项覆盖解析、防重、定时周期、共享加密同步与农场核心逻辑）
+# 2. 运行全部单元测试（85 项覆盖解析、防重、定时周期、共享加密同步、界面分组与农场核心逻辑）
 ./gradlew :app:testDebugUnitTest
 
 # 3. 编译 Debug / Release APK

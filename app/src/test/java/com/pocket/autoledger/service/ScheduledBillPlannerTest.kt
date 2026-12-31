@@ -239,6 +239,21 @@ class ScheduledBillPlannerTest {
     }
 
     @Test
+    fun failedOverdueTaskBacksOffWithoutDelayingHealthyTasks() {
+        val now = ZonedDateTime.of(2026, 12, 12, 8, 1, 0, 0, zone)
+        val overdue = sampleTask(id = 1, hour = 8, nextTriggerDate = "2026-12-12")
+        val healthy = sampleTask(id = 2, hour = 8, minute = 3, nextTriggerDate = "2026-12-12")
+        val failed = setOf(overdue.id)
+        assertEquals(now.plusMinutes(10).toInstant().toEpochMilli(),
+            ScheduledBillPlanner.earliestNextAlarmMillis(listOf(overdue), now, failed))
+        assertEquals(now.plusMinutes(2).toInstant().toEpochMilli(),
+            ScheduledBillPlanner.earliestNextAlarmMillis(listOf(overdue, healthy), now, failed))
+        assertEquals(now.plusSeconds(5).toInstant().toEpochMilli(),
+            ScheduledBillPlanner.earliestNextAlarmMillis(listOf(overdue), now))
+        assertNull(ScheduledBillPlanner.earliestNextAlarmMillis(listOf(overdue.copy(enabled = false)), now, failed))
+    }
+
+    @Test
     fun labelsAndFingerprints_formatCleanlyAcrossCyclesAndYearBoundary() {
         val d1 = LocalDate.of(2026, 12, 12)
         val d2 = LocalDate.of(2026, 12, 13)
