@@ -25,7 +25,7 @@ Android 免 Root 无障碍与通知双引擎 · iOS 原生 SwiftUI 伴侣版 · 
 | 维度 | 当前状态 | 说明 |
 | :--- | :--- | :--- |
 | **开源协议** | **MIT License** | 见根目录 [LICENSE](LICENSE)，可自由学习、二次开发与自建部署 |
-| **最新发布版本** | **`v2.4.1`** | 同时提供 [harvestbill.apk](https://github.com/suakitsu/harvestbill/releases/latest/download/harvestbill.apk) 与 [HarvestBill-unsigned.ipa](https://github.com/suakitsu/harvestbill/releases/latest/download/HarvestBill-unsigned.ipa) |
+| **最新发布版本** | **`v2.4.2`** | 同时提供 [harvestbill.apk](https://github.com/suakitsu/harvestbill/releases/latest/download/harvestbill.apk) 与 [HarvestBill-unsigned.ipa](https://github.com/suakitsu/harvestbill/releases/latest/download/HarvestBill-unsigned.ipa) |
 | **Android 平台** | **已正式发布** | `minSdk 26` / `targetSdk 35`（Android 8.0–15），免 Root，含完整自动记账与农场模块 |
 | **iOS 平台** | **已发布无签测试包** | 最低 **iOS 17.0**，原生 SwiftUI + SwiftData + Vision；无签 `.ipa` 可通过 SideStore / AltStore / Sideloadly / Feather 自签安装 |
 | **服务端 / 后端组件** | **无（零自建服务器）** | 100% 本地 SQLite / SwiftData 持久化；多人同步直接走用户自绑定的 HTTPS WebDAV（默认引导坚果云免费版） |
@@ -192,7 +192,7 @@ Android 免 Root 无障碍与通知双引擎 · iOS 原生 SwiftUI 伴侣版 · 
 # 1. 在项目根目录创建 local.properties 并配置本地 Android SDK 路径
 # sdk.dir=/path/to/your/android-sdk
 
-# 2. 运行全部单元测试（85 项覆盖解析、防重、定时周期、共享加密同步、界面分组与农场核心逻辑）
+# 2. 运行全部单元测试（90 项覆盖解析、防重、定时周期、共享加密同步、应用内更新校验、界面分组与农场核心逻辑）
 ./gradlew :app:testDebugUnitTest
 
 # 3. 编译 Debug / Release APK

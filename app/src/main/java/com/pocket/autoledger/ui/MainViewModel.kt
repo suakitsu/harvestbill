@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pocket.autoledger.AutoLedgerApp
+import com.pocket.autoledger.BuildConfig
 import com.pocket.autoledger.classifier.AiChatTurn
 import com.pocket.autoledger.classifier.AiStewardActionProposal
 import com.pocket.autoledger.classifier.StewardActionKind
@@ -39,6 +40,10 @@ import com.pocket.autoledger.service.ScheduledBillPlanner
 import com.pocket.autoledger.service.ScheduledBillScheduler
 import com.pocket.autoledger.sync.AaSettlementSummary
 import com.pocket.autoledger.sync.SharedBookMergeEngine
+import com.pocket.autoledger.util.ApkInstallResult
+import com.pocket.autoledger.util.AppReleaseInfo
+import com.pocket.autoledger.util.AppUpdateManager
+import com.pocket.autoledger.util.AppUpdateState
 import com.pocket.autoledger.util.HyperOsHelper
 import com.pocket.autoledger.util.PermissionHealth
 import kotlinx.coroutines.CancellationException
@@ -308,6 +313,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val ruleEngineStatus: StateFlow<RuleEngineStatus> = DynamicRuleEngine.status
     private val _ruleUpdating = MutableStateFlow(false)
     val ruleUpdating: StateFlow<Boolean> = _ruleUpdating.asStateFlow()
+
+    private val _appUpdateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val appUpdateState: StateFlow<AppUpdateState> = _appUpdateState.asStateFlow()
+    private var appUpdateJob: Job? = null
 
     private fun snapshot(
         month: YearMonth,
@@ -1040,6 +1049,91 @@ private fun launchChecked(
         launchChecked {
             val json = DynamicRuleEngine.exportActiveJson(app)
             onReady(json)
+        }
+    }
+
+    fun checkForAppUpdate(onFoundNewVersion: () -> Unit = {}) {
+        val current = _appUpdateState.value
+        if (current is AppUpdateState.Checking || current is AppUpdateState.Downloading) return
+        appUpdateJob?.cancel()
+        appUpdateJob = launchChecked(Dispatchers.IO) {
+            _appUpdateState.value = AppUpdateState.Checking
+            AppUpdateManager.fetchLatestRelease().onSuccess { latest ->
+                if (latest == null || AppUpdateManager.compareVersions(latest.versionName, BuildConfig.VERSION_NAME) <= 0) {
+                    _appUpdateState.value = AppUpdateState.UpToDate(BuildConfig.VERSION_NAME)
+                    postToast("当前已是最新版本 v${BuildConfig.VERSION_NAME}")
+                } else {
+                    val cached = AppUpdateManager.findCachedValidApk(app, latest)
+                    _appUpdateState.value = if (cached != null) {
+                        AppUpdateState.ReadyToInstall(latest, cached.absolutePath)
+                    } else {
+                        AppUpdateState.UpdateAvailable(latest)
+                    }
+                    withContext(Dispatchers.Main) { onFoundNewVersion() }
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message ?: "检查更新失败，请检查网络"
+                _appUpdateState.value = AppUpdateState.Error(msg)
+                postToast(msg)
+            }
+        }
+    }
+
+    fun downloadAppUpdate(release: AppReleaseInfo) {
+        if (_appUpdateState.value is AppUpdateState.Downloading) return
+        appUpdateJob?.cancel()
+        appUpdateJob = viewModelScope.launch(Dispatchers.IO) {
+            _appUpdateState.value = AppUpdateState.Downloading(release, 0L, release.apkSizeBytes)
+            val result = try {
+                AppUpdateManager.downloadApk(app, release) { downloaded, total ->
+                    _appUpdateState.value = AppUpdateState.Downloading(release, downloaded, total)
+                }
+            } catch (ce: CancellationException) {
+                _appUpdateState.value = AppUpdateState.UpdateAvailable(release)
+                throw ce
+            }
+            result.onSuccess { apkFile ->
+                _appUpdateState.value = AppUpdateState.ReadyToInstall(release, apkFile.absolutePath)
+                withContext(Dispatchers.Main) {
+                    installDownloadedAppUpdate()
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                val msg = err.message ?: "下载安装包失败"
+                _appUpdateState.value = AppUpdateState.Error(msg, release)
+                postToast(msg)
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        val current = _appUpdateState.value
+        appUpdateJob?.cancel()
+        appUpdateJob = null
+        if (current is AppUpdateState.Downloading) {
+            _appUpdateState.value = AppUpdateState.UpdateAvailable(current.release)
+            postToast("已取消下载")
+        }
+    }
+
+    fun installDownloadedAppUpdate() {
+        val current = _appUpdateState.value
+        if (current !is AppUpdateState.ReadyToInstall) return
+        val file = File(current.apkPath)
+        when (AppUpdateManager.launchApkInstaller(app, file)) {
+            ApkInstallResult.LAUNCHED -> Unit
+            ApkInstallResult.NEEDS_PERMISSION -> {
+                val opened = AppUpdateManager.openInstallUnknownAppsSettings(app)
+                postToast(
+                    if (opened) "请允许「安装未知应用」后返回点击立即安装"
+                    else "请在系统设置中允许安装未知应用后再试"
+                )
+            }
+            ApkInstallResult.FILE_INVALID -> {
+                _appUpdateState.value = AppUpdateState.UpdateAvailable(current.release)
+                postToast("安装包缓存已失效，请重新下载")
+            }
         }
     }
 

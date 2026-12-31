@@ -3,6 +3,7 @@ package com.pocket.autoledger.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,14 +27,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BugReport
@@ -51,6 +55,7 @@ import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -89,6 +94,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pocket.autoledger.BuildConfig
 import com.pocket.autoledger.classifier.AiCategoryClient
 import com.pocket.autoledger.data.db.CategoryEntity
 import com.pocket.autoledger.data.db.MerchantRuleEntity
@@ -118,6 +124,9 @@ import com.pocket.autoledger.ui.theme.IncomeGreen
 import com.pocket.autoledger.ui.theme.InkPrimary
 import com.pocket.autoledger.ui.theme.InkSecondary
 import com.pocket.autoledger.ui.theme.TransferSlate
+import com.pocket.autoledger.util.AppReleaseInfo
+import com.pocket.autoledger.util.AppUpdateManager
+import com.pocket.autoledger.util.AppUpdateState
 import com.pocket.autoledger.util.HyperOsHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -161,6 +170,7 @@ fun SettingsScreen(
     val canScheduleExactAlarms by viewModel.canScheduleExactAlarms.collectAsStateWithLifecycle()
     val fetchedModels by viewModel.fetchedModels.collectAsStateWithLifecycle()
     val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
+    val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
 
     var useCustomProvider by remember(settings.aiUseCustomProvider) { mutableStateOf(settings.aiUseCustomProvider) }
     var baseUrl by remember(settings.aiBaseUrl, settings.aiUseCustomProvider) {
@@ -193,6 +203,7 @@ fun SettingsScreen(
     var showRulesDialog by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
     var showRuleManagerDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     fun writeBackup(uri: Uri, csv: Boolean) {
         scope.launch(Dispatchers.IO) {
@@ -1155,6 +1166,53 @@ fun SettingsScreen(
                 )
             }
         }
+
+        // 8. Version & Manual In-App Update Card (always at the bottom of Settings)
+        item(key = "version_update_card") {
+            VersionUpdateCard(
+                updateState = appUpdateState,
+                onCheckUpdate = {
+                    viewModel.checkForAppUpdate {
+                        showUpdateDialog = true
+                    }
+                },
+                onOpenUpdateDialog = { showUpdateDialog = true },
+                onCancelDownload = { viewModel.cancelAppUpdateDownload() },
+                onInstallNow = { viewModel.installDownloadedAppUpdate() }
+            )
+        }
+    }
+
+    if (showUpdateDialog) {
+        val activeRelease = when (val st = appUpdateState) {
+            is AppUpdateState.UpdateAvailable -> st.release
+            is AppUpdateState.Downloading -> st.release
+            is AppUpdateState.ReadyToInstall -> st.release
+            is AppUpdateState.Error -> st.release
+            else -> null
+        }
+        if (activeRelease != null) {
+            AppUpdateDialog(
+                release = activeRelease,
+                updateState = appUpdateState,
+                onDismiss = { showUpdateDialog = false },
+                onDownload = { viewModel.downloadAppUpdate(activeRelease) },
+                onCancelDownload = { viewModel.cancelAppUpdateDownload() },
+                onInstall = { viewModel.installDownloadedAppUpdate() },
+                onOpenBrowser = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(activeRelease.htmlUrl))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }.onFailure {
+                        viewModel.postToast("无法打开浏览器，请手动访问 GitHub Releases")
+                    }
+                }
+            )
+        } else {
+            showUpdateDialog = false
+        }
     }
 
     // All preserved dialogs
@@ -1774,4 +1832,412 @@ private fun ScheduledBillItemRow(
             )
         }
     }
+}
+
+@Composable
+private fun VersionUpdateCard(
+    updateState: AppUpdateState,
+    onCheckUpdate: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstallNow: () -> Unit
+) {
+    val hasRelease = when (updateState) {
+        is AppUpdateState.UpdateAvailable,
+        is AppUpdateState.Downloading,
+        is AppUpdateState.ReadyToInstall -> true
+        is AppUpdateState.Error -> updateState.release != null
+        else -> false
+    }
+
+    val (statusText, statusColor) = when (updateState) {
+        AppUpdateState.Idle -> "手动检查更新 · 不会后台自动联网" to InkSecondary
+        AppUpdateState.Checking -> "正在检查 GitHub 最新版本…" to GlassPrimary
+        is AppUpdateState.UpToDate -> "当前已是最新版本" to BadgeReadyInk
+        is AppUpdateState.UpdateAvailable -> "发现新版本 v${updateState.release.versionName}" to GlassPrimary
+        is AppUpdateState.Downloading -> {
+            val pctText = if (updateState.progress >= 0f) {
+                "${(updateState.progress * 100).toInt()}% · "
+            } else {
+                ""
+            }
+            val totalText = if (updateState.totalBytes > 0L) {
+                " / ${AppUpdateManager.formatBytes(updateState.totalBytes)}"
+            } else {
+                ""
+            }
+            "正在下载 v${updateState.release.versionName}（$pctText${AppUpdateManager.formatBytes(updateState.downloadedBytes)}$totalText）" to GlassPrimary
+        }
+        is AppUpdateState.ReadyToInstall -> "v${updateState.release.versionName} 已下载完成，点击立即安装" to BadgeReadyInk
+        is AppUpdateState.Error -> updateState.message to ExpenseRed
+    }
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = GlassCardBg),
+        border = BorderStroke(1.dp, GlassCardBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (hasRelease) Modifier.clickable { onOpenUpdateDialog() } else Modifier)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(GlassPrimarySoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = GlassPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "版本与更新",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = InkPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = GlassPrimarySoft
+                        ) {
+                            Text(
+                                text = "v${BuildConfig.VERSION_NAME}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = GlassPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = statusText,
+                        fontSize = 11.5.sp,
+                        color = statusColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                when (updateState) {
+                    AppUpdateState.Checking -> {
+                        OutlinedButton(
+                            onClick = {},
+                            enabled = false,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = GlassPrimary
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("检查中", fontSize = 12.sp)
+                        }
+                    }
+                    is AppUpdateState.UpdateAvailable -> {
+                        Button(
+                            onClick = onOpenUpdateDialog,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GlassPrimary,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("去更新", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    is AppUpdateState.Downloading -> {
+                        OutlinedButton(
+                            onClick = onCancelDownload,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("取消", fontSize = 12.sp)
+                        }
+                    }
+                    is AppUpdateState.ReadyToInstall -> {
+                        Button(
+                            onClick = onInstallNow,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = IncomeGreen,
+                                contentColor = Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("立即安装", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    is AppUpdateState.Error -> {
+                        if (updateState.release != null) {
+                            Button(
+                                onClick = onOpenUpdateDialog,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = GlassPrimary,
+                                    contentColor = Color.White
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("重试", fontSize = 12.sp)
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onCheckUpdate,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("重试", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    else -> {
+                        OutlinedButton(
+                            onClick = onCheckUpdate,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("检查更新", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            if (updateState is AppUpdateState.Downloading) {
+                if (updateState.progress >= 0f) {
+                    LinearProgressIndicator(
+                        progress = { updateState.progress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                        color = GlassPrimary,
+                        trackColor = GlassPrimarySoft
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                        color = GlassPrimary,
+                        trackColor = GlassPrimarySoft
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppUpdateDialog(
+    release: AppReleaseInfo,
+    updateState: AppUpdateState,
+    onDismiss: () -> Unit,
+    onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onInstall: () -> Unit,
+    onOpenBrowser: () -> Unit
+) {
+    val context = LocalContext.current
+    val isDownloading = updateState is AppUpdateState.Downloading
+    val isReady = updateState is AppUpdateState.ReadyToInstall
+    val needsInstallPerm = isReady && !AppUpdateManager.canInstallPackages(context)
+
+    AlertDialog(
+        onDismissRequest = { if (!isDownloading) onDismiss() },
+        containerColor = Color.White,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "发现新版本 v${release.versionName}",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = InkPrimary
+                )
+                Text(
+                    text = buildString {
+                        append("当前版本 v${BuildConfig.VERSION_NAME}")
+                        if (release.apkSizeBytes > 0L) {
+                            append(" · 安装包约 ${AppUpdateManager.formatBytes(release.apkSizeBytes)}")
+                        }
+                    },
+                    fontSize = 12.sp,
+                    color = InkSecondary
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = GlassCanvasBg,
+                    border = BorderStroke(1.dp, GlassStrokeSoft),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = release.releaseNotes.ifBlank { "包含性能优化与已知问题修复，覆盖安装保留全部本地数据。" },
+                        fontSize = 12.5.sp,
+                        lineHeight = 19.sp,
+                        color = InkPrimary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    )
+                }
+
+                if (updateState is AppUpdateState.Downloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (updateState.progress >= 0f) {
+                            LinearProgressIndicator(
+                                progress = { updateState.progress },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(7.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = GlassPrimary,
+                                trackColor = GlassPrimarySoft
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(7.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = GlassPrimary,
+                                trackColor = GlassPrimarySoft
+                            )
+                        }
+                        val pct = if (updateState.progress >= 0f) "${(updateState.progress * 100).toInt()}%" else "下载中"
+                        val totalText = if (updateState.totalBytes > 0L) {
+                            " / ${AppUpdateManager.formatBytes(updateState.totalBytes)}"
+                        } else {
+                            ""
+                        }
+                        Text(
+                            text = "已下载 ${AppUpdateManager.formatBytes(updateState.downloadedBytes)}$totalText（$pct）",
+                            fontSize = 12.sp,
+                            color = GlassPrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                if (isReady) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (needsInstallPerm) WarnCardBg else BadgeReadyBg,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (needsInstallPerm) {
+                                "安装包已校验完成。首次应用内更新需授权「允许安装未知应用」，点击立即安装后按提示开启并返回。"
+                            } else {
+                                "安装包已校验完成，覆盖安装会保留全部本地账单与设置。"
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = if (needsInstallPerm) WarnAmberInk else BadgeReadyInk,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                if (updateState is AppUpdateState.Error) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = BadgeMustBg,
+                        border = BorderStroke(1.dp, BadgeMustBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = updateState.message,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = BadgeMustInk,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                TextButton(
+                    onClick = onOpenBrowser,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                ) {
+                    Text("若下载较慢，可在浏览器中打开 GitHub Releases", fontSize = 11.5.sp, color = InkSecondary)
+                }
+            }
+        },
+        dismissButton = {
+            if (isDownloading) {
+                TextButton(onClick = onCancelDownload) {
+                    Text("取消下载", color = ExpenseRed)
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("稍后再说", color = InkSecondary)
+                }
+            }
+        },
+        confirmButton = {
+            when {
+                isDownloading -> {
+                    TextButton(onClick = onDismiss) {
+                        Text("后台下载", color = GlassPrimary)
+                    }
+                }
+                isReady -> {
+                    Button(
+                        onClick = onInstall,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = IncomeGreen,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("立即安装")
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = onDownload,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = GlassPrimary,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text(if (updateState is AppUpdateState.Error) "重试下载" else "应用内下载更新")
+                    }
+                }
+            }
+        }
+    )
 }

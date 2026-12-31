@@ -1,6 +1,6 @@
 # HarvestBill 开发者文档与二次拓展指南
 
-本文档面向希望阅读 **HarvestBill（v2.4.1，MIT License）** 源码、二次开发、编写外置捕获规则、适配新支付渠道或拓展 Android / iOS 双端同步功能的开发者。
+本文档面向希望阅读 **HarvestBill（v2.4.2，MIT License）** 源码、二次开发、编写外置捕获规则、适配新支付渠道或拓展 Android / iOS 双端同步功能的开发者。
 
 ---
 
@@ -16,7 +16,7 @@
 | 定时调度 | `AlarmManager`（精确主闹钟 + 非精确备份闹钟）+ `BroadcastReceiver` 多事件恢复 |
 | 网络与同步 | OkHttp (`4.12.0`，仅用户主动开启 AI、规则热更新或多人共享 WebDAV 同步时按需调用) |
 | 依赖注入 | 轻量手动容器，统一在 `AutoLedgerApp` 初始化 |
-| 构建与测试 | Gradle 8.11.1 (JDK 17+) / JUnit 4 + `kotlinx-coroutines-test`（85 项单元测试） |
+| 构建与测试 | Gradle 8.11.1 (JDK 17+) / JUnit 4 + `kotlinx-coroutines-test`（90 项单元测试） |
 
 ---
 
@@ -105,7 +105,7 @@ flowchart TD
 - `ui/screens/LedgerScreen.kt`、`StatsScreen.kt`、`SettingsScreen.kt`：三页核心界面（设置页已整合原自动中心，含健康仪表盘、必开权限标红、HyperOS 4 步向导、定时记账卡片与 5 组折叠设置）。
 - `ui/components/`：`QuickRecordSheet.kt`（顶部 `手动 | 语音AI | 识图 | 定时` 四合一入口 + 目标共享账本提示 + 计算器）、`SharedBookManagerSheet.kt`（多账本切换、3 步坚果云引导创建、剪贴板自动检测口令加入、内联错误提示、退出未同步改动保护）、`ScheduledBillEditorSheet.kt`（四周期定时器与快捷模板）、`AiVoiceAssistantSheet.kt`、`GlassSegmentedControl.kt`、`InAppFloatingAiOrb.kt`、`BrandMark.kt`。
 - `farm/`：独立 2.5D 丰收庄园模块（通过 `LedgerChangeListener` 订阅账单变更，与核心记账解耦）。
-- `util/HyperOsHelper.kt` & `NotificationHelper.kt` & `VoiceRecognizerHelper.kt`：小米 HyperOS 权限检测跳转、静音不折叠守护通知（`auto_ledger_keep_alive_v3`）与系统语音识别封装。
+- `util/HyperOsHelper.kt` & `NotificationHelper.kt` & `VoiceRecognizerHelper.kt` & `AppUpdateManager.kt`：小米 HyperOS 权限检测跳转、静音不折叠守护通知（`auto_ledger_keep_alive_v3`）、系统语音识别封装，以及手动应用内更新检查、SHA-256 与签名证书校验、APK 安装唤起。
 
 ### 3.5 iOS 原生伴侣端 (`ios/` & `.github/workflows/ios-ipa.yml`)
 独立于 Android 与 `farm/` 模块，采用 **SwiftUI + SwiftData + CryptoKit + Vision + AppIntents** 实现，最低系统 **iOS 17.0**，使用 **XcodeGen**（`ios/project.yml`）管理工程并通过 GitHub Actions `macos-15` 免费构建无签 `.ipa`（支持 SideStore / AltStore / Sideloadly / Feather 自签安装）：
@@ -170,7 +170,7 @@ flowchart TD
 ## 6. 本地开发、测试与真机调试
 
 ```bash
-# 运行全部 85 项 Android 单元测试（解析与规则 48 + 定时周期 13 + 农场 9 + 共享同步 9 + 界面分组 6）
+# 运行全部 90 项 Android 单元测试（解析与规则 48 + 定时周期 13 + 农场 9 + 共享同步 9 + 界面分组 6 + 更新校验 5）
 ./gradlew :app:testDebugUnitTest
 
 # 编译 Debug / Release APK
